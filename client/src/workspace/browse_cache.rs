@@ -57,6 +57,7 @@ pub(super) struct Details {
     pub bodies: Arc<BTreeMap<String, String>>,
     pub parents: Arc<Vec<ParentChangesGroup>>,
     pub contiguous: bool,
+    pub missing_parent: Option<crate::history::MissingCommitParent>,
     cacheable: bool,
 }
 
@@ -84,8 +85,20 @@ impl From<CommitChangesBundle> for Details {
             bodies: Arc::new(bundle.bodies),
             parents: Arc::new(bundle.parent_groups),
             contiguous: bundle.contiguous,
+            missing_parent: None,
             cacheable,
         }
+    }
+}
+
+impl From<crate::history::CommitChangesView> for Details {
+    fn from(view: crate::history::CommitChangesView) -> Self {
+        let mut details = Self::from(view.bundle);
+        details.missing_parent = view.missing_parent;
+        if details.missing_parent.is_some() {
+            details.cacheable = false;
+        }
+        details
     }
 }
 

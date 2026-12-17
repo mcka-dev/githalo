@@ -29,5 +29,6 @@ mod worktree_workspace;
 #[cfg(windows)]
 mod windows;
 
+mod clean_working_tree;
 #[cfg(windows)]
 mod wsl_live;

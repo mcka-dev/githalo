@@ -33,6 +33,48 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn selected_log_message_preserves_paragraphs_and_detects_remote_tracking_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "--initial-branch=main"]);
+    git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Заголовок",
+            "-m",
+            "Первый абзац\n\nSecond paragraph",
+        ],
+    );
+    let selected = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "New HEAD",
+        ],
+    );
+    let head = git(root, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        history::commit_message(root, &selected).unwrap(),
+        "Заголовок\n\nПервый абзац\n\nSecond paragraph"
+    );
+    assert!(history::commit_message(root, "--all").is_err());
+    assert!(!history::on_remote_tracking_branch(root, &head).unwrap());
+    git(root, &["update-ref", "refs/remotes/origin/main", &head]);
+    assert!(history::on_remote_tracking_branch(root, &selected).unwrap());
+    assert!(history::on_remote_tracking_branch(root, &head).unwrap());
+}
+
+#[test]
 fn file_history_blame_and_revision_comparison_work_accurately() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");

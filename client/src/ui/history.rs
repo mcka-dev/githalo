@@ -11,7 +11,8 @@ use std::sync::{Arc, Weak};
 
 use githalo::code_style;
 use githalo::history::{
-    format_commit_detail_time, format_commit_exact_datetime, format_commit_time,
+    MissingCommitParent, format_commit_detail_time, format_commit_exact_datetime,
+    format_commit_time,
 };
 use githalo::i18n::{
     COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, CommitTimeFormat,
@@ -42,6 +43,61 @@ use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
 mod preview;
+
+pub(super) fn missing_parent_panel<V: 'static>(
+    parent: &MissingCommitParent,
+    cx: &mut Context<V>,
+    retry: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let (title, detail) = if parent.shallow {
+        (
+            tr!(LOG_SHALLOW_BOUNDARY_TITLE),
+            tr!(LOG_SHALLOW_BOUNDARY_DETAIL),
+        )
+    } else {
+        (
+            tr!(LOG_MISSING_PARENT_TITLE),
+            tr!(LOG_MISSING_PARENT_DETAIL),
+        )
+    };
+    div()
+        .id("missing-commit-parent")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(12.))
+        .gap(px(8.))
+        .text_size(rems(0.8))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().text_color(rgb(theme().muted)).child(detail))
+        .child(
+            div()
+                .text_color(rgb(theme().subtle))
+                .child(parent.oid.chars().take(12).collect::<String>()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .when(parent.shallow, |row| {
+                    row.child(
+                        text_button("copy-fetch-command", tr!(LOG_COPY_DEEPEN_COMMAND), false)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    "git fetch --deepen=1".into(),
+                                ));
+                            })),
+                    )
+                })
+                .child(
+                    text_button("retry-commit-changes", tr!(COMMON_RETRY), false)
+                        .on_click(cx.listener(move |view, _, _, cx| retry(view, cx))),
+                ),
+        )
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SummaryMode {
@@ -685,7 +741,7 @@ impl DesktopView {
         indices
     }
 
-    fn cached_commit_graph(&self) -> Option<Rc<graph::Graph>> {
+    pub(super) fn cached_commit_graph(&self) -> Option<Rc<graph::Graph>> {
         let commits = &self.workspace.commits;
         if commits.is_empty() {
             return None;
@@ -986,7 +1042,7 @@ impl DesktopView {
                 )
             })
     }
-    fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let total = self.workspace.commits.len();
         let filtered = !self.search.read(cx).text().trim().is_empty();
         let visible = self.visible_commit_indices(cx);
@@ -1225,6 +1281,34 @@ impl DesktopView {
                 },
             )
             .children(self.ongoing_operation_banner(cx))
+            .when(
+                !filtered
+                    && (self.workspace.panel == super::Panel::Repositories || self.graph_worktree),
+                |col| {
+                    let count = self.sidebar_badge_counts().commit_files;
+                    col.child(
+                        div()
+                            .id("log-working-tree")
+                            .flex()
+                            .items_center()
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .when(self.graph_worktree, |row| row.bg(rgb(theme().active)))
+                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .child(tr!(COMMIT_WORKING_TREE))
+                            .child(format!("({count})"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if view.workspace.panel != super::Panel::Commit {
+                                    view.show_repo_view(super::Panel::Commit, cx);
+                                    view.graph_worktree = true;
+                                    view.refresh_app_menus(cx);
+                                }
+                            })),
+                    )
+                },
+            )
             .children(header_row)
             .child(content)
     }
@@ -1251,8 +1335,8 @@ impl DesktopView {
         file_count: usize,
         patch_open: bool,
     ) -> Div {
-        let file_count_label = (!self.history_details.selection.changes_loading
-            || self.history_details.holding)
+        let file_count_label = (self.workspace.missing_changes_parent.is_none()
+            && (!self.history_details.selection.changes_loading || self.history_details.holding))
             .then(|| super::daily::commit_file_count_suffix(file_count));
         div()
             .h(rems(1.9375))
@@ -1973,6 +2057,14 @@ impl DesktopView {
         scroll: &gpui::UniformListScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(parent) = &self.workspace.missing_changes_parent {
+            return missing_parent_panel(parent, cx, |view, cx| {
+                if let Some(oid) = view.workspace.selected_commit.clone() {
+                    view.dispatch(Action::SelectCommit(oid), cx);
+                }
+            })
+            .into_any_element();
+        }
         let frame = &self.history_details.frame;
         if frame.files.is_empty() && frame.parents.is_empty() {
             let is_multi = self.workspace.selected_commits.len() > 1;
@@ -1998,6 +2090,8 @@ impl DesktopView {
         let count = self.history_details.changes.rows.len();
         div()
             .id("changes")
+            .track_focus(&self.history_file_focus)
+            .key_context("HistoryFiles")
             .role(Role::Tree)
             .aria_label(tr!(LOG_CHANGED_FILES_SELECTED_COMMIT))
             .flex()
@@ -2075,6 +2169,36 @@ impl DesktopView {
             self.workspace.selected_commits.clone()
         } else {
             self.workspace.selected_commit.iter().cloned().collect()
+        }
+    }
+
+    fn file_menu_target(&self, file: ChangedFile, parent_oid: Option<String>) -> MenuKind {
+        MenuKind::CommitChangedFile(CommitChangeFileTarget {
+            local: Default::default(),
+            oids: self.active_selected_commit_oids(),
+            file,
+            parent_oid,
+            total_commit_files: self.workspace.changes.len(),
+        })
+    }
+
+    pub(super) fn selected_history_menu(&self, files: bool) -> Option<MenuKind> {
+        if self.history_details.holding {
+            return None;
+        }
+        if files {
+            let path = self.workspace.selected_file.as_ref()?;
+            let (order, changes) = self.commit_file_order();
+            let file = order.at(changes, *order.positions.get(path)?)?;
+            return Some(
+                self.file_menu_target(file.clone(), self.workspace.selected_file_parent.clone()),
+            );
+        }
+        let mut oids = self.active_selected_commit_oids();
+        match oids.len() {
+            0 => None,
+            1 => oids.pop().map(MenuKind::Commit),
+            _ => Some(MenuKind::Commits(oids)),
         }
     }
 
@@ -2296,7 +2420,7 @@ impl DesktopView {
                         if event.click_count() >= 2 && !file_changed {
                             view.expand_commit_diff(window, cx);
                         } else {
-                            view.focus.focus(window, cx);
+                            view.history_file_focus.focus(window, cx);
                             view.history_details.file_click = event.mouse_position();
                         }
                     }),
@@ -2305,19 +2429,8 @@ impl DesktopView {
                     MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        let target = CommitChangeFileTarget {
-                            local: Default::default(),
-                            oids: view.active_selected_commit_oids(),
-                            file: ctx_file.clone(),
-                            parent_oid: ctx_parent.clone(),
-                            total_commit_files: view.workspace.changes.len(),
-                        };
-                        view.open_menu(
-                            MenuKind::CommitChangedFile(target),
-                            event.position,
-                            window,
-                            cx,
-                        );
+                        let target = view.file_menu_target(ctx_file.clone(), ctx_parent.clone());
+                        view.open_menu(target, event.position, window, cx);
                     }),
                 )
             })
@@ -2865,7 +2978,7 @@ impl DesktopView {
             }))
     }
 
-    fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
+    pub(super) fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
         let path_suffix = path
             .map(|p| format!("  {}", p.display()))
             .unwrap_or_default();
@@ -2910,7 +3023,7 @@ impl DesktopView {
         (tr!(COMMON_BEFORE).to_owned(), tr!(LOG_AFTER).to_owned())
     }
 
-    fn jump_commit_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(super) fn jump_commit_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(patch) = self.history_details.patch.as_ref() else {
             return;
         };
@@ -3049,7 +3162,7 @@ impl DesktopView {
         self.history_details.changes.file_order(&self.workspace)
     }
 
-    fn navigate_commit_file(&mut self, next: bool, cx: &mut Context<Self>) {
+    pub(super) fn navigate_commit_file(&mut self, next: bool, cx: &mut Context<Self>) {
         let Some(path) = &self.workspace.selected_file else {
             return;
         };
@@ -9001,10 +9114,6 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(
-            containing_refs_summary(1, 1, githalo::i18n::Locale::ZhCn),
-            "所属分支 (1) · 标签 (1)"
-        );
     }
 
     #[test]

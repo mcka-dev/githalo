@@ -2,6 +2,7 @@
 
 pub mod branch_ops;
 pub mod cherry_pick;
+pub mod clean;
 pub mod code_style;
 pub mod conflict_ops;
 pub mod cross_history;

@@ -648,6 +648,20 @@ impl TextField {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn correct_word(
+        &mut self,
+        original: &str,
+        bytes: Range<usize>,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.text == original && !self.is_composing() && self.text.get(bytes.clone()).is_some() {
+            self.replace_text_in_range(Some(self.as_utf16(bytes)), value, window, cx);
+        }
+    }
+
     fn as_utf16(&self, bytes: Range<usize>) -> Range<usize> {
         self.text[..bytes.start].encode_utf16().count()
             ..self.text[..bytes.end].encode_utf16().count()

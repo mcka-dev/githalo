@@ -2300,7 +2300,7 @@ fn suggest_worktree_path(owner_root: &Path, branch_or_ref: &str) -> String {
         .into_owned()
 }
 
-fn open_in_terminal(dir: &Path) -> Result<(), String> {
+pub(super) fn open_in_terminal(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")

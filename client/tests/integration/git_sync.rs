@@ -274,6 +274,28 @@ fn discovery_and_reads_stay_with_the_registered_worktree() {
 }
 
 #[test]
+fn common_dir_resolves_relative_and_separate_git_directories() {
+    let fixture = Fixture::new();
+    let repo = fixture.clone("проект с пробелами", false);
+    let worktree = target(&repo, 1);
+    let root = &worktree.root;
+    assert_eq!(common_dir(root).unwrap(), root.join(".git"));
+
+    let separate_dir = fixture.root.join("данные Git");
+    git_output(
+        command(root)
+            .args(["init", "--quiet", "--separate-git-dir"])
+            .arg(githalo::platform::git_path(&separate_dir)),
+    );
+    assert!(root.join(".git").is_file());
+    assert_eq!(
+        common_dir(root).unwrap(),
+        separate_dir.canonicalize().unwrap()
+    );
+    assert_eq!(read_sync(&worktree).status.counts(), counts(0, 0));
+}
+
+#[test]
 fn refresh_fetches_only_the_bound_ref_and_preserves_head_index_and_files() {
     let fixture = Fixture::new();
     let repo = fixture.clone("project", true);

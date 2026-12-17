@@ -1,0 +1,951 @@
+use super::window_menu::{Item, MenuHost};
+use super::*;
+use githalo::history::{self as git_history, ChangedFile, Commit};
+use githalo::staging::DiffSide;
+use gpui::{TitlebarOptions, WindowBounds, WindowOptions, size, uniform_list};
+use std::sync::Arc;
+mod edit;
+mod find;
+
+pub(super) fn options(title: String, cx: &App) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::centered(size(px(1160.), px(760.)), cx)),
+        window_min_size: Some(size(px(680.), px(420.))),
+        ..Default::default()
+    }
+}
+
+impl DesktopView {
+    pub(super) fn open_compare(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let daily = &self.workspace.daily;
+        let source = if self.working_patch_open() {
+            daily
+                .diff
+                .as_ref()
+                .filter(|_| !daily.diff_loading && !daily.awaiting_validation())
+                .map(|diff| {
+                    let labels = match diff.side {
+                        DiffSide::Staged => (tr!(COMMIT_HEAD), tr!(COMMIT_INDEX)),
+                        DiffSide::Unstaged => (tr!(COMMIT_INDEX), tr!(COMMIT_WORKING_TREE)),
+                    };
+                    (
+                        diff.file.path.clone(),
+                        (labels.0.to_owned(), labels.1.to_owned()),
+                        Source::Working(diff.clone()),
+                    )
+                })
+        } else if self.workspace.panel == Panel::Repositories
+            && self.custom_tabs.active().is_none()
+            && self.workspace.active_project_file.is_none()
+            && !self.workspace.diff_loading
+            && !self.workspace.changes_loading
+        {
+            self.workspace
+                .selected_file
+                .clone()
+                .zip(self.workspace.diff.clone())
+                .map(|(path, diff)| {
+                    let labels = self.commit_diff_column_labels(Some(&path));
+                    (path, labels, Source::History(diff))
+                })
+        } else {
+            None
+        };
+        let Some((path, labels, source)) = source else {
+            self.notice = Some(tr!(WORKFLOW_SELECT).into());
+            cx.notify();
+            return;
+        };
+        self.show_comparison(path, labels, source, cx);
+    }
+
+    pub(super) fn compare_working_file(
+        &mut self,
+        snapshot: Arc<githalo::staging::ChangesSnapshot>,
+        side: DiffSide,
+        file: githalo::staging::FileChange,
+        cx: &mut Context<Self>,
+    ) {
+        let daily = &self.workspace.daily;
+        if self.working_patch_open()
+            && !daily.diff_loading
+            && daily.diff.as_ref().is_some_and(|d| {
+                d.file == file
+                    && d.side == side
+                    && d.head == snapshot.head
+                    && d.worktree == snapshot.worktree
+            })
+        {
+            self.open_compare(cx);
+            return;
+        }
+        let task =
+            cx.background_spawn(async move { githalo::staging::diff(&snapshot, side, &file) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |v, cx| match result {
+                Ok(diff) if Some(&diff.worktree) == v.active_worktree() => {
+                    let labels = match side {
+                        DiffSide::Staged => (tr!(COMMIT_HEAD), tr!(COMMIT_INDEX)),
+                        DiffSide::Unstaged => (tr!(COMMIT_INDEX), tr!(COMMIT_WORKING_TREE)),
+                    };
+                    v.show_comparison(
+                        diff.file.path.clone(),
+                        (labels.0.to_owned(), labels.1.to_owned()),
+                        Source::Working(Arc::new(diff)),
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    v.notice = Some(e);
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn show_comparison(
+        &mut self,
+        path: PathBuf,
+        labels: (String, String),
+        source: Source,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("{} · {} · GitHalo", path.display(), tr!(WORKFLOW_COMPARE));
+        let labels = (
+            format!("{} ({})", path.display(), labels.0),
+            format!("{} ({})", path.display(), labels.1),
+        );
+        let split = self.diff_side_by_side;
+        let options = options(title, cx);
+        let editing = match &source {
+            Source::Working(diff)
+                if diff.side == DiffSide::Unstaged
+                    && diff.file.kind == githalo::staging::ChangeKind::Modified =>
+            {
+                Some(edit::Working::new(cx.weak_entity(), diff.clone()))
+            }
+            _ => None,
+        };
+        let result = cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Inspector::new(None, split, window, cx);
+                view.edit = editing;
+                view.load_patch(path, labels, move || Ok(source), cx);
+                view
+            })
+        });
+        if let Ok(handle) = &result
+            && let Ok(entity) = handle.entity(cx)
+        {
+            self.compare_windows.retain(|w| w.upgrade().is_some());
+            self.compare_windows.push(entity.downgrade());
+        }
+        if let Err(e) = result {
+            self.notice = Some(e.to_string());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_log(&mut self, cx: &mut Context<Self>) {
+        self.show_log(None, None, cx);
+    }
+
+    pub(super) fn open_file_log(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.show_log(Some(path), None, cx);
+    }
+
+    pub(super) fn open_file_log_at(&mut self, path: PathBuf, oid: String, cx: &mut Context<Self>) {
+        self.show_log(Some(path), Some(oid), cx);
+    }
+
+    pub(super) fn compare_commit_path(
+        &mut self,
+        oids: Vec<String>,
+        parent: Option<String>,
+        file: ChangedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_worktree().cloned() else {
+            return;
+        };
+        let Some(oid) = oids.first().cloned() else {
+            return;
+        };
+        let labels = (
+            parent.clone().unwrap_or_else(|| format!("{oid}^")),
+            oid.clone(),
+        );
+        let task = cx.background_spawn(async move {
+            let result = if let Some(parent) = parent {
+                git_history::file_diff_to_parent(&target.root, &parent, &oid, &file)
+            } else {
+                git_history::file_diff_for_commits(&target.root, &oids, &file)
+            };
+            (target, file.path, result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (target, path, result) = task.await;
+            let _ = weak.update(cx, |v, cx| {
+                if v.active_worktree() != Some(&target) {
+                    return;
+                }
+                match result {
+                    Ok(text) => v.show_comparison(path, labels, Source::Log(text), cx),
+                    Err(e) => {
+                        v.notice = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_branch_log(&mut self, branch: String, cx: &mut Context<Self>) {
+        self.show_log(None, Some(branch), cx);
+    }
+
+    fn show_log(&mut self, path: Option<PathBuf>, branch: Option<String>, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let Some(repo) = self.active_worktree().cloned() else {
+            return;
+        };
+        let title = format!(
+            "{} · {} · GitHalo",
+            branch
+                .clone()
+                .filter(|_| path.is_none())
+                .unwrap_or_else(|| path
+                    .as_ref()
+                    .map_or_else(|| repo.root.clone(), |p| repo.root.join(p))
+                    .display()
+                    .to_string()),
+            tr!(WORKFLOW_GRAPH)
+        );
+        let log = Log {
+            root: repo.root,
+            commits: if path.is_some() || branch.is_some() {
+                Arc::default()
+            } else {
+                self.workspace.commits.clone()
+            },
+            graph: if path.is_some() || branch.is_some() {
+                None
+            } else {
+                self.cached_commit_graph()
+            },
+            path: path.clone(),
+            visible: None,
+            selected: None,
+            files: Vec::new(),
+            missing_parent: None,
+            file: None,
+        };
+        let initial = self
+            .workspace
+            .selected_commit
+            .as_deref()
+            .and_then(|oid| log.commits.iter().position(|c| c.oid == oid))
+            .unwrap_or(0);
+        let split = self.diff_side_by_side;
+        let options = options(title, cx);
+        let result = cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let mut view = Inspector::new(Some(log), split, window, cx);
+                if path.is_some() || branch.is_some() {
+                    view.load_history(path, branch, cx);
+                } else {
+                    view.select_commit(initial, cx);
+                }
+                view
+            })
+        });
+        if let Err(e) = result {
+            self.notice = Some(e.to_string());
+            cx.notify();
+        }
+    }
+}
+
+enum Source {
+    Working(Arc<githalo::staging::ChangeDiff>),
+    History(Arc<str>),
+    Log(String),
+}
+
+struct Log {
+    path: Option<PathBuf>,
+    visible: Option<Vec<usize>>,
+    root: PathBuf,
+    commits: Arc<Vec<Commit>>,
+    graph: Option<Rc<graph::Graph>>,
+    selected: Option<usize>,
+    files: Vec<ChangedFile>,
+    missing_parent: Option<git_history::MissingCommitParent>,
+    file: Option<usize>,
+}
+
+pub(super) struct Inspector {
+    menu: Option<window_menu::Popup>,
+    find: Entity<TextField>,
+    no_match: bool,
+    popup: Option<(Point<Pixels>, String)>,
+    edit: Option<edit::Working>,
+    query: Entity<TextField>,
+    focus: FocusHandle,
+    log: Option<Log>,
+    labels: (String, String),
+    patch: Option<Rc<history::ParsedPatch>>,
+    split: bool,
+    block: Option<usize>,
+    scroll: UniformListScrollHandle,
+    log_scroll: UniformListScrollHandle,
+    message: String,
+    pending: Option<gpui::Task<()>>,
+}
+
+impl Inspector {
+    fn new(log: Option<Log>, split: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
+        });
+        let query = cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
+        cx.subscribe(&query, |view, _, _: &text_field::Changed, cx| {
+            view.filter_log(cx)
+        })
+        .detach();
+        Self {
+            menu: None,
+            find: cx.new(|cx| TextField::search(msg::WORKFLOW_FIND, cx)),
+            no_match: false,
+            popup: None,
+            edit: None,
+            query,
+            focus,
+            log,
+            labels: Default::default(),
+            patch: None,
+            split,
+            block: None,
+            scroll: UniformListScrollHandle::new(),
+            log_scroll: UniformListScrollHandle::new(),
+            message: tr!(LOG_NO_COMMITS_YET_REPOSITORY).into(),
+            pending: None,
+        }
+    }
+
+    fn load_history(
+        &mut self,
+        path: Option<PathBuf>,
+        branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.log.as_ref().unwrap().root.clone();
+        self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
+        let task = cx.background_spawn(async move {
+            match path {
+                Some(path) => {
+                    git_history::file_history_at(&root, branch.as_deref().unwrap_or("HEAD"), &path)
+                }
+                None => git_history::recent_for_branch(&root, 1000, branch.as_deref()),
+            }
+        });
+        self.pending = Some(cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |v, cx| {
+                match result {
+                    Ok(commits) => {
+                        let log = v.log.as_mut().unwrap();
+                        log.graph = Some(Rc::new(graph::Graph::from_commits(&commits)));
+                        log.commits = Arc::new(commits);
+                        v.filter_log(cx);
+                    }
+                    Err(e) => v.message = e,
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn filter_log(&mut self, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_mut() else { return };
+        let query = self.query.read(cx).text().trim().to_lowercase();
+        log.visible = (!query.is_empty()).then(|| {
+            log.commits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    (c.subject.to_lowercase().contains(&query)
+                        || c.author.to_lowercase().contains(&query)
+                        || c.oid.contains(&query))
+                    .then_some(i)
+                })
+                .collect()
+        });
+        if !log.commits.is_empty() {
+            self.pending = None;
+        }
+        log.selected = None;
+        log.file = None;
+        log.files.clear();
+        self.patch = None;
+        self.message = tr!(LOG_NO_COMMITS_YET_REPOSITORY).into();
+        if let Some(index) = log.visible.as_ref().map_or(Some(0), |v| v.first().copied()) {
+            self.select_commit(index, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_mut() else { return };
+        let Some(commit) = log.commits.get(index) else {
+            return;
+        };
+        log.selected = Some(index);
+        log.files.clear();
+        log.missing_parent = None;
+        log.file = None;
+        let visible_index = log
+            .visible
+            .as_ref()
+            .and_then(|v| v.binary_search(&index).ok())
+            .unwrap_or(index);
+        self.log_scroll
+            .scroll_to_item(visible_index, ScrollStrategy::Center);
+        self.patch = None;
+        self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
+        let root = log.root.clone();
+        let oid = commit.oid.clone();
+        let task =
+            cx.background_spawn(
+                async move { git_history::changes_for_display(&root, &[oid], false) },
+            );
+        self.pending = Some(cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                match result {
+                    Ok(details) => {
+                        let log = view.log.as_mut().unwrap();
+                        let files = details.bundle.files;
+                        log.missing_parent = details.missing_parent;
+                        let initial = log
+                            .path
+                            .as_ref()
+                            .and_then(|path| files.iter().position(|f| f.path == *path))
+                            .unwrap_or(0);
+                        log.files = files;
+                        view.message = tr!(WORKFLOW_LOG_EMPTY).into();
+                        view.select_file(initial, cx);
+                    }
+                    Err(e) => view.message = e,
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_mut() else { return };
+        let Some(file) = log.files.get(index).cloned() else {
+            return;
+        };
+        let Some(commit) = log.selected.and_then(|i| log.commits.get(i)) else {
+            return;
+        };
+        log.file = Some(index);
+        let root = log.root.clone();
+        let oid = commit.oid.clone();
+        let parent = commit
+            .parents
+            .first()
+            .cloned()
+            .unwrap_or_else(|| tr!(COMMON_BEFORE).into());
+        self.load_patch(
+            file.path.clone(),
+            (parent, oid.clone()),
+            move || git_history::file_diff(&root, &oid, &file).map(Source::Log),
+            cx,
+        );
+    }
+
+    fn load_patch(
+        &mut self,
+        path: PathBuf,
+        labels: (String, String),
+        read: impl FnOnce() -> Result<Source, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.patch = None;
+        self.labels = labels;
+        self.popup = None;
+        self.no_match = false;
+        self.block = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
+        let task = cx.background_spawn(async move {
+            let source = read()?;
+            let text: &str = match &source {
+                Source::Working(diff) => &diff.text,
+                Source::History(text) => text,
+                Source::Log(text) => text,
+            };
+            Ok::<_, String>(history::PatchData::parse(
+                text,
+                Some(&path),
+                code_style::tab_size(),
+            ))
+        });
+        self.pending = Some(cx.spawn(async move |weak, cx| {
+            let data = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                match data {
+                    Ok(data) => {
+                        let (patch, job) = data.finish();
+                        let patch = Rc::new(patch);
+                        if let Some(job) = job {
+                            let old = Rc::downgrade(&patch);
+                            let highlight = cx.background_spawn(async move { job.run() });
+                            cx.spawn(async move |weak, cx| {
+                                let syntax = highlight.await;
+                                let _ = weak.update(cx, |_, cx| {
+                                    if let Some(patch) = old.upgrade() {
+                                        *patch.syntax.borrow_mut() = Some(syntax);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        view.patch = Some(patch);
+                    }
+                    Err(error) => view.message = error,
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn jump(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Some(patch) = &self.patch else { return };
+        let blocks = if self.split {
+            &patch.visible_diff_blocks
+        } else {
+            &patch.unified_diff_blocks
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        let i = match (self.block, next) {
+            (None, true) => 0,
+            (None, false) => blocks.len() - 1,
+            (Some(i), true) => (i + 1) % blocks.len(),
+            (Some(i), false) => (i + blocks.len() - 1) % blocks.len(),
+        };
+        self.block = Some(i);
+        self.scroll
+            .scroll_to_item(blocks[i].start_row, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn log_panel(&self, log: &Log, cx: &mut Context<Self>) -> Div {
+        let commits = uniform_list(
+            "inspector-history",
+            log.visible.as_ref().map_or(log.commits.len(), Vec::len),
+            cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+                let log = view.log.as_ref().unwrap();
+                let width = log.graph.as_ref().map_or(24., |g| g.width.min(180.));
+                range
+                    .map(|i| {
+                        let i = log.visible.as_ref().map_or(i, |v| v[i]);
+                        let commit = &log.commits[i];
+                        div()
+                            .id(("inspect-commit", i))
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .gap(px(8.))
+                            .when(log.selected == Some(i), |r| r.bg(rgb(theme().active)))
+                            .when(log.visible.is_none(), |r| {
+                                r.child(graph::cell(log.graph.clone(), i, width))
+                            })
+                            .child(elide(commit.subject.clone()).flex_1())
+                            .child(elide(commit.author.clone()).w(px(132.)))
+                            .on_click(cx.listener(move |v, _, _, cx| v.select_commit(i, cx)))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.log_scroll)
+        .flex_1()
+        .min_w_0()
+        .h_full();
+        let files = uniform_list(
+            "inspector-files",
+            log.files.len(),
+            cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+                let log = view.log.as_ref().unwrap();
+                range
+                    .map(|i| {
+                        let f = &log.files[i];
+                        div()
+                            .id(("inspect-file", i))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .when(log.file == Some(i), |r| r.bg(rgb(theme().active)))
+                            .child(elide(format!("{}  {}", f.status, f.path.display())))
+                            .on_click(cx.listener(move |v, _, _, cx| v.select_file(i, cx)))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0();
+        div()
+            .flex()
+            .h(gpui::relative(0.42))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(LOG_GRAPH)),
+                    )
+                    .child(commits),
+            )
+            .child(
+                div()
+                    .w(gpui::relative(0.34))
+                    .flex()
+                    .flex_col()
+                    .border_l_1()
+                    .border_color(rgb(theme().border))
+                    .when_some(log.selected, |col, i| {
+                        let commit = &log.commits[i];
+                        col.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .child(elide(commit.subject.clone()))
+                                .child(
+                                    elide(format!("{} · {}", commit.author, commit.date))
+                                        .text_color(rgb(theme().muted)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(LOG_CHANGED_FILES)),
+                    )
+                    .child(files),
+            )
+    }
+}
+
+impl MenuHost for Inspector {
+    fn active_menu(&mut self) -> &mut Option<window_menu::Popup> {
+        &mut self.menu
+    }
+    fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+        match item {
+            Item::Save => self.save_compare(w, cx),
+            Item::Reload => self.reload_working(cx),
+            Item::Close => {
+                if self.can_close(cx) {
+                    w.remove_window();
+                }
+            }
+            Item::Find => self.find.focus_handle(cx).focus(w, cx),
+            Item::FindNext => self.find_next(w, cx),
+            Item::TakeLeft => self.take_draft_block(0, w, cx),
+            Item::TakeRight => self.take_draft_block(1, w, cx),
+            Item::Undo | Item::Redo | Item::Cut | Item::Paste | Item::SelectAll => {
+                if let Some(editor) = self.edit.as_ref().and_then(|edit| edit.pane(edit.active)) {
+                    editor.focus_handle(cx).focus(w, cx);
+                    item.dispatch_editor(w, cx);
+                }
+            }
+            Item::Copy => {
+                if self
+                    .edit
+                    .as_ref()
+                    .and_then(|edit| edit.pane(edit.active))
+                    .is_some_and(|e| e.focus_handle(cx).is_focused(w))
+                {
+                    w.dispatch_action(Box::new(code_editor::Copy), cx);
+                } else if let Some(text) = self.patch.as_ref().and_then(|p| p.selected_text()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Item::Previous | Item::Next => {
+                if !self.jump_draft_block(item == Item::Next, w, cx) {
+                    self.jump(item == Item::Next, cx);
+                }
+            }
+            Item::Split => {
+                self.split = !self.split;
+                self.block = None;
+                if let Some(patch) = &self.patch {
+                    patch.selection.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for Inspector {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus.clone();
+        let weak = cx.weak_entity();
+        let selection = history::DiffSelectionHost {
+            on_activate: Rc::new(move |_, w, cx| focus.focus(w, cx)),
+            on_context_menu: Rc::new(move |patch, side, row, position, _, cx| {
+                let text = patch
+                    .selected_text()
+                    .or_else(|| row.and_then(|r| patch.code_line_at(side, r)));
+                let _ = weak.update(cx, |v, cx| {
+                    v.popup = text.map(|s| (position, s));
+                    cx.notify();
+                });
+            }),
+        };
+        let root = div()
+            .key_context("Inspector")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .text_size(px(13.))
+            .bg(rgb(theme().panel))
+            .text_color(rgb(theme().text))
+            .on_action(cx.listener(|v, _: &Quit, w, cx| {
+                if v.can_close(cx) {
+                    w.remove_window()
+                }
+            }))
+            .on_action(cx.listener(|v, _: &Dismiss, w, cx| {
+                if v.menu.take().is_some() || v.popup.take().is_some() {
+                    cx.notify();
+                } else if v.find.focus_handle(cx).is_focused(w) {
+                    v.focus.focus(w, cx);
+                } else if v.can_close(cx) {
+                    w.remove_window()
+                }
+            }))
+            .on_action(cx.listener(|v, _: &SaveFile, w, cx| v.save_compare(w, cx)))
+            .on_action(cx.listener(|v, _: &workflow::FocusDiffSearch, w, cx| {
+                v.find.focus_handle(cx).focus(w, cx)
+            }))
+            .on_action(cx.listener(|v, _: &workflow::FindNext, w, cx| v.find_next(w, cx)))
+            .on_action(cx.listener(|view, _: &DiffCopy, _, cx| {
+                if let Some(text) = view.patch.as_ref().and_then(|p| p.selected_text()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }));
+        window_menu::with_menu(
+            root,
+            self.menu,
+            false,
+            window_menu::Availability {
+                save: self.edit.as_ref().is_some_and(|edit| edit.can_save(cx)),
+                reload: self.can_reload_working(cx),
+                take_block: self.can_take_block(),
+                edit_text: self.edit.as_ref().is_some_and(|edit| edit.index.is_some()),
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .p(px(6.))
+                .gap(px(8.))
+                .when(self.log.is_none(), |bar| {
+                    bar.child(
+                        command_button(
+                            "compare-save",
+                            tr!(COMMON_SAVE),
+                            false,
+                            self.edit.as_ref().is_some_and(|edit| edit.can_save(cx)),
+                        )
+                        .on_click(cx.listener(|view, _, w, cx| view.save_compare(w, cx))),
+                    )
+                    .child(
+                        command_button(
+                            "compare-reload",
+                            tr!(WORKFLOW_RELOAD),
+                            false,
+                            self.can_reload_working(cx),
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| view.reload_working(cx))),
+                    )
+                })
+                .child(
+                    text_button("inspector-prev", tr!(COMMON_PREVIOUS_DIFFERENCE), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Previous, w, cx))),
+                )
+                .child(
+                    text_button("inspector-next", tr!(COMMON_NEXT_DIFFERENCE), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Next, w, cx))),
+                )
+                .when(
+                    self.edit.as_ref().is_none_or(|edit| edit.index.is_none()),
+                    |bar| {
+                        bar.child(
+                            text_button(
+                                "inspector-split",
+                                tr!(ACTION_TOGGLE_SPLIT_UNIFIED_DIFF),
+                                self.split,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Split, w, cx))),
+                        )
+                    },
+                )
+                .when_some(
+                    self.edit.as_ref().filter(|edit| edit.index.is_some()),
+                    |bar, edit| {
+                        let can_take = self.can_take_block();
+                        bar.child(
+                            command_button(
+                                "compare-take-left",
+                                tr!(COMPARE_TAKE_LEFT),
+                                false,
+                                can_take,
+                            )
+                            .when(can_take, |button| {
+                                button.on_click(
+                                    cx.listener(|v, _, w, cx| v.execute(Item::TakeLeft, w, cx)),
+                                )
+                            }),
+                        )
+                        .child(
+                            command_button(
+                                "compare-take-right",
+                                tr!(COMPARE_TAKE_RIGHT),
+                                false,
+                                can_take,
+                            )
+                            .when(can_take, |button| {
+                                button.on_click(
+                                    cx.listener(|v, _, w, cx| v.execute(Item::TakeRight, w, cx)),
+                                )
+                            }),
+                        )
+                        .when_some(edit.current_block, |bar, index| {
+                            bar.child(format!("{}/{}", index + 1, edit.blocks.len()))
+                        })
+                    },
+                )
+                .child(
+                    div()
+                        .key_context("DiffSearch")
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.find.clone()),
+                )
+                .when(self.no_match, |r| r.child(tr!(WORKFLOW_NOT_FOUND)))
+                .child(
+                    icon_button("diff-find", Icon::Search, tr!(WORKFLOW_NEXT))
+                        .on_click(cx.listener(|v, _, w, cx| v.find_next(w, cx))),
+                ),
+        )
+        .when_some(self.log.as_ref(), |root, log| {
+            root.child(div().h(px(32.)).flex_shrink_0().child(self.query.clone()))
+                .child(self.log_panel(log, cx))
+        })
+        .children(self.edit_controls(cx))
+        .child(self.render_draft_comparison(cx).unwrap_or_else(|| {
+            div().flex().flex_1().min_h_0().min_w_0().child(
+                div().flex().flex_col().flex_1().min_w_0().min_h_0().child(
+                    if let Some(patch) = &self.patch {
+                        history::render_patch_view_with_options(
+                            "inspector-diff",
+                            patch.clone(),
+                            self.split,
+                            &self.scroll,
+                            &self.labels.0,
+                            &self.labels.1,
+                            None,
+                            None,
+                            Some(selection),
+                        )
+                    } else if let Some(parent) = self
+                        .log
+                        .as_ref()
+                        .and_then(|log| log.missing_parent.as_ref())
+                    {
+                        history::missing_parent_panel(parent, cx, |view, cx| {
+                            if let Some(index) = view.log.as_ref().and_then(|log| log.selected) {
+                                view.select_commit(index, cx);
+                            }
+                        })
+                        .into_any_element()
+                    } else {
+                        empty(self.message.clone()).into_any_element()
+                    },
+                ),
+            )
+        }))
+        .when_some(self.popup.as_ref(), |root, (point, _)| {
+            root.child(
+                gpui::anchored()
+                    .position(*point)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("inspect-copy-popup")
+                            .occlude()
+                            .bg(rgb(theme().popup))
+                            .p(px(4.))
+                            .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                                v.popup = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                text_button("inspect-copy", tr!(COMMON_COPY), false).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        if let Some((_, text)) = v.popup.take() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+        })
+    }
+}

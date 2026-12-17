@@ -9,7 +9,7 @@ use githalo::worktree::{SyncStatus, WorktreeId, WorktreeTarget};
 use githalo::{cherry_pick, diff_apply, git, rebase_ops, tr_format};
 
 #[test]
-fn switch_languages_for_commit_previews_groups_and_access_errors() {
+fn legacy_languages_fall_back_to_english_for_commit_previews_groups_and_access_errors() {
     assert_eq!(current_locale(), Locale::EnUs);
     assert_eq!(GROUP_NAME.get(), "Group name");
     for unsupported in ["", "unknown", "qaa-ZZ", "C", "POSIX"] {
@@ -25,8 +25,8 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
     assert_eq!(tr_format!(DiffCount, diff_count = 1), "1 difference");
     assert_eq!(tr_format!(DiffCount, diff_count = 0), "0 differences");
     assert_eq!(
-        tr_format!(in Locale::ZhCn, DiffCount, diff_count = 2),
-        "2 处差异"
+        tr_format!(in Locale::EnUs, DiffCount, diff_count = 2),
+        "2 differences"
     );
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::open(&dir.path().join("workspace.sqlite3")).unwrap();
@@ -55,11 +55,11 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
 
     for language in [
         LanguagePreference::EnUs,
-        LanguagePreference::ZhCn,
-        LanguagePreference::EnUs,
+        LanguagePreference::from_key("zh-CN"),
+        LanguagePreference::System,
     ] {
         apply_preference(language);
-        let english = language == LanguagePreference::EnUs;
+        assert_eq!(current_locale(), Locale::EnUs);
         workspace.message = Some("Old message".into());
         workspace.daily.error = Some("pre-commit: 代码检查".into());
         workspace.on_language_changed();
@@ -68,48 +68,20 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
             workspace.daily.error.as_deref(),
             Some("pre-commit: 代码检查")
         );
-        assert_eq!(
-            workspace.groups[0].name,
-            if english { "Ungrouped" } else { "未分组" }
-        );
+        assert_eq!(workspace.groups[0].name, "Ungrouped");
         assert_eq!(workspace.groups[1].name, "未分组");
-        assert_eq!(
-            workspace.repos[0].issue.as_deref(),
-            Some(if english {
-                "Detached HEAD"
-            } else {
-                "分离 HEAD"
-            })
-        );
+        assert_eq!(workspace.repos[0].issue.as_deref(), Some("Detached HEAD"));
         let access = git::discover(&target.root).unwrap_err();
-        assert!(
-            access.starts_with(if english {
-                "Unable to access "
-            } else {
-                "无法访问 "
-            }),
-            "{access}"
-        );
+        assert!(access.starts_with("Unable to access "), "{access}");
         assert!(access.contains("中文路径"));
-        assert_eq!(
-            GROUP_NAME.get(),
-            if english {
-                "Group name"
-            } else {
-                "分组名称"
-            }
-        );
+        assert_eq!(GROUP_NAME.get(), "Group name");
         assert!(std::ptr::eq(
             GROUP_NAME.get(),
             GROUP_NAME.in_locale(current_locale())
         ));
         assert_eq!(
             registry.create_group("  ").unwrap_err().to_string(),
-            if english {
-                "Enter a group name"
-            } else {
-                "请输入分组名称"
-            }
+            "Enter a group name"
         );
         for label in [
             ResetMode::Soft.label(),
@@ -129,7 +101,7 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
                 .unwrap_err()
                 .as_str(),
         ] {
-            assert_eq!(label.is_ascii(), english, "{label}");
+            assert!(label.is_ascii(), "{label}");
         }
         assert!(!diff_apply::is_diff_applicable(&preview));
         assert!(diff_apply::apply_diff_block_to_bytes(b"new\n", &preview, 0, false).is_err());
@@ -143,13 +115,6 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
             name = "版本一"
         );
         assert_eq!(evaluations, 1);
-        assert_eq!(
-            message,
-            if english {
-                "Created tag 版本一 at abcd"
-            } else {
-                "已在 abcd 创建标签 版本一"
-            }
-        );
+        assert_eq!(message, "Created tag 版本一 at abcd");
     }
 }

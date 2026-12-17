@@ -24,16 +24,21 @@ mod app_menu;
 mod branches;
 mod change_menu;
 mod cherry_pick;
+mod clean_dialog;
 mod code_editor;
+mod commands;
+mod commit_dialog;
 mod components;
 mod cross_search;
 mod daily;
+mod detached;
 mod file_icons;
 mod file_search;
 mod file_viewer;
 mod graph;
 mod history;
 mod image_diff;
+mod index_editor;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod markdown_preview;
@@ -48,10 +53,14 @@ mod repository_note;
 mod scrollbar;
 mod shelf;
 mod sidebar;
+#[cfg(windows)]
+mod spelling;
 mod stash;
 mod text_field;
 mod toolbar;
 mod updater_ui;
+mod window_menu;
+mod workflow;
 mod worktrees;
 
 use githalo::i18n::msg;
@@ -289,8 +298,6 @@ pub fn bind_keys(cx: &mut App) {
             TriggerPush,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-t"), TriggerPull, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-l"), FocusSearch, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-b"), ToggleBranches, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-s"), SaveFile, Some("GitClient")),
         KeyBinding::new(
@@ -311,7 +318,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
         KeyBinding::new("shift-down", LogExtendNext, Some("CommitLog")),
         KeyBinding::new(&format!("{mod_key}-a"), LogSelectAll, Some("CommitLog")),
-        KeyBinding::new(&format!("{mod_key}-d"), ShowSelectedDiff, Some("GitClient")),
         KeyBinding::new(
             &format!("{mod_key}-down"),
             EditSelectedSource,
@@ -328,6 +334,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     app_menu::set_menus(cx, app_menu::AppMenuState::default());
+    workflow::bind_keys(cx);
+    window_menu::bind_keys(cx);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +374,8 @@ pub struct DesktopView {
     overlay: Option<Overlay>,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
+    #[cfg(windows)]
+    menu_titles: std::cell::RefCell<Vec<gpui::SharedString>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_visible: bool,
     popup_menu_seq: u64,
@@ -376,6 +386,16 @@ pub struct DesktopView {
     path_prompt_open: bool,
     sidebar_visible: bool,
     task_workspace_active: bool,
+    start_working_tree: bool,
+    workflow_keys: bool,
+    show_workflow_toolbar: bool,
+    working_files_height: Pixels,
+    working_files_drag: Option<(Pixels, Pixels)>,
+    working_focus: FocusHandle,
+    history_file_focus: FocusHandle,
+    file_positions: std::cell::RefCell<commands::FilePositions>,
+    index_windows: Vec<gpui::WeakEntity<index_editor::IndexWindow>>,
+    compare_windows: Vec<gpui::WeakEntity<detached::Inspector>>,
     compact_history_details: bool,
     remote_details_expanded: bool,
     sidebar_width: Option<Pixels>,
@@ -453,6 +473,7 @@ pub struct DesktopView {
     pub(super) multi_commit_details_height: Pixels,
     pub(super) multi_commit_details_drag: Option<(Pixels, Pixels)>,
     pub(super) pending_push_commit: Option<WorktreeTarget>,
+    pub(super) graph_worktree: bool,
     pub(super) pending_pull_after_switch: Option<(WorktreeTarget, OsString)>,
     hovered_hint_bar: Entity<HoveredHintBar>,
     allow_window_close: bool,
@@ -575,6 +596,9 @@ impl DesktopView {
             .filter_map(WorktreeId::new)
             .collect();
         workspace.prefer_initial_tabs(initial);
+        if prefs.start_working_tree {
+            workspace.panel = Panel::Commit;
+        }
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.daily.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
@@ -750,6 +774,8 @@ impl DesktopView {
             overlay: None,
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
+            #[cfg(windows)]
+            menu_titles: Default::default(),
             popup_menu: None,
             popup_menu_visible: false,
             popup_menu_seq: 0,
@@ -759,7 +785,17 @@ impl DesktopView {
             notice: None,
             path_prompt_open: false,
             sidebar_visible: true,
-            task_workspace_active: false,
+            task_workspace_active: prefs.start_working_tree,
+            start_working_tree: prefs.start_working_tree,
+            workflow_keys: prefs.workflow_keys,
+            show_workflow_toolbar: prefs.show_workflow_toolbar,
+            working_files_height: px(f32::from(prefs.working_files_height)),
+            working_files_drag: None,
+            working_focus: cx.focus_handle(),
+            history_file_focus: cx.focus_handle(),
+            file_positions: Default::default(),
+            index_windows: Vec::new(),
+            compare_windows: Vec::new(),
             compact_history_details: false,
             remote_details_expanded: false,
             sidebar_width: None,
@@ -839,6 +875,7 @@ impl DesktopView {
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
             pending_push_commit: None,
+            graph_worktree: false,
             pending_pull_after_switch: None,
             hovered_hint_bar,
             allow_window_close: false,
@@ -989,6 +1026,10 @@ impl DesktopView {
             markdown_view_mode: self.markdown_view_mode,
             markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
+            start_working_tree: self.start_working_tree,
+            workflow_keys: self.workflow_keys,
+            show_workflow_toolbar: self.show_workflow_toolbar,
+            working_files_height: f32::from(self.working_files_height).round() as u16,
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
             last_update_check_epoch: self.last_update_check_epoch,
@@ -1772,6 +1813,9 @@ impl DesktopView {
     }
 
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_index_window(cx) {
+            return false;
+        }
         match window_close_action(
             self.allow_window_close,
             self.fullscreen_diff.is_some(),
@@ -2278,6 +2322,7 @@ impl DesktopView {
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Action::ShowPanel(panel) = &action {
+            self.graph_worktree = false;
             self.set_hovered_hint(None, cx);
             self.dismiss_group_inspection(cx);
             self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
@@ -2518,6 +2563,9 @@ impl DesktopView {
     }
 
     pub(super) fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_index_window(cx) {
+            return;
+        }
         if self.file_viewer_ui.has_dirty_editors(cx) {
             self.open_confirmation(
                 Dialog::UnsavedChanges(PendingDirtyAction::QuitApp),
@@ -2538,6 +2586,9 @@ impl DesktopView {
     }
 
     pub(super) fn request_restart_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_index_window(cx) {
+            return;
+        }
         let needs_guard = matches!(
             &self.app_update,
             updater_ui::AppUpdateState::ReadyToRestart { prepared }
@@ -2862,6 +2913,7 @@ impl DesktopView {
     }
 
     fn sync_pending_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_remote_command(window, cx);
         if self.pending_open_new_branch && !self.workspace.daily.branches_loading {
             self.pending_open_new_branch = false;
             if self.overlay.is_none()
@@ -2990,6 +3042,7 @@ impl DesktopView {
 
             let pull_tip = format_remote_action_tip(
                 RemoteOperation::Pull,
+                self.workflow_keys,
                 active_branch,
                 active_write.filter(|_| pulling),
                 behind,
@@ -2999,6 +3052,7 @@ impl DesktopView {
 
             let push_tip = format_remote_action_tip(
                 RemoteOperation::Push,
+                self.workflow_keys,
                 active_branch,
                 active_write.filter(|_| pushing),
                 ahead,
@@ -3715,7 +3769,11 @@ impl Render for DesktopView {
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
-            .key_context("GitClient")
+            .key_context(if self.workflow_keys {
+                "GitClient WorkflowKeys"
+            } else {
+                "GitClient"
+            })
             .track_focus(&self.focus)
             .relative()
             .size_full()
@@ -3840,9 +3898,7 @@ impl Render for DesktopView {
             }))
             .on_action(cx.listener(|view, _: &OpenCommit, window, cx| {
                 if view.overlay.is_none() {
-                    view.dispatch(Action::ShowPanel(Panel::Commit), cx);
-                    view.focus_commit_message(window, cx);
-                    view.refresh_app_menus(cx);
+                    view.open_commit_dialog(window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &Quit, window, cx| {
@@ -3879,6 +3935,7 @@ impl Render for DesktopView {
                     view.toggle_markdown_preview(window, cx);
                 }
             }));
+        let root = self.attach_workflow_actions(root, cx);
         let root = self
             .attach_menu_actions(root, cx)
             .on_mouse_move(
@@ -3895,6 +3952,10 @@ impl Render for DesktopView {
                         let next =
                             (start_h + origin_y - event.position.y).clamp(px(140.), px(460.));
                         view.branches_drawer_height = next;
+                        cx.notify();
+                    } else if let Some((origin_y, start_h)) = view.working_files_drag {
+                        view.working_files_height =
+                            (start_h + event.position.y - origin_y).clamp(px(160.), px(900.));
                         cx.notify();
                     } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
                         let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
@@ -3944,7 +4005,10 @@ impl Render for DesktopView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
+                    if view.working_files_drag.take().is_some()
+                        || view.branches_ui.drag.is_some()
+                        || view.branches_drawer_drag.is_some()
+                    {
                         view.save_preferences();
                     }
                     view.sidebar_drag = None;
@@ -3963,7 +4027,10 @@ impl Render for DesktopView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
+                    if view.working_files_drag.take().is_some()
+                        || view.branches_ui.drag.is_some()
+                        || view.branches_drawer_drag.is_some()
+                    {
                         view.save_preferences();
                     }
                     view.sidebar_drag = None;
@@ -3982,13 +4049,36 @@ impl Render for DesktopView {
         let root = if let Some(source) = self.fullscreen_diff {
             root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {
-            root.child(self.titlebar(cx))
+            root.children(self.application_bar(cx))
+                .when(!cfg!(windows) || self.show_workflow_toolbar, |root| {
+                    root.child(if cfg!(windows) {
+                        self.workflow_toolbar(viewport, cx)
+                    } else {
+                        self.titlebar(cx)
+                    })
+                })
                 .children(self.remote_progress_banner())
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()
                 } else {
-                    self.navigation(viewport, viewport_height, sidebar_counts, cx)
-                        .into_any_element()
+                    self.navigation(
+                        viewport,
+                        viewport_height
+                            - px(if cfg!(windows) {
+                                let scale = self.ui_scale as f32 / 100.;
+                                let toolbar_height = if self.show_workflow_toolbar {
+                                    Self::workflow_toolbar_height(viewport, scale)
+                                } else {
+                                    0.
+                                };
+                                28. + toolbar_height - 16. * toolbar::TITLEBAR_HEIGHT * scale
+                            } else {
+                                0.
+                            }),
+                        sidebar_counts,
+                        cx,
+                    )
+                    .into_any_element()
                 })
                 .child(self.status_bar(cx))
         };
@@ -4008,6 +4098,7 @@ fn format_sync_badge_count(count: u64) -> Option<String> {
 
 fn format_remote_action_tip(
     op: RemoteOperation,
+    workflow_keys: bool,
     active_branch: Option<&str>,
     active_write: Option<&githalo::workspace::ActiveWrite>,
     count: u64,
@@ -4027,13 +4118,21 @@ fn format_remote_action_tip(
     let (base, shortcut, count_label, synced) = match op {
         RemoteOperation::Pull => (
             tr!(WINDOW_PULL_CURRENT_BRANCH),
-            concat!(primary_key!(), "T"),
+            if workflow_keys {
+                "Alt+PgDn"
+            } else {
+                concat!(primary_key!(), "T")
+            },
             tr!(WINDOW_PULL),
             tr!(WINDOW_UP_DATE),
         ),
         RemoteOperation::Push => (
             tr!(WINDOW_PUSH_CURRENT_BRANCH),
-            concat!(primary_key!(shift), "K"),
+            if workflow_keys {
+                "Alt+PgUp"
+            } else {
+                concat!(primary_key!(shift), "K")
+            },
             tr!(WINDOW_PUSH),
             tr!(WINDOW_NOTHING_PUSH),
         ),

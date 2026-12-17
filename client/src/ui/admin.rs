@@ -92,7 +92,15 @@ pub(super) struct InitRepoForm {
     pub(super) error: Option<SharedString>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RemoteCommand {
+    CopyUrl,
+    Properties,
+    Delete,
+}
+
 pub(super) struct RemotesDialog {
+    pending_command: Option<(String, RemoteCommand)>,
     pending_remove: Option<githalo::repo_admin::RemoteEntry>,
     pub(super) target: WorktreeTarget,
     pub(super) name_input: Entity<TextField>,
@@ -718,6 +726,60 @@ impl DesktopView {
         dir_input.focus_handle(cx).focus(window, cx);
     }
 
+    pub(super) fn request_remote_command(
+        &mut self,
+        target: WorktreeTarget,
+        name: String,
+        command: RemoteCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_worktree() != Some(&target) {
+            return;
+        }
+        self.workspace.repo_ops.remotes = None;
+        self.open_remotes_dialog(target, w, cx);
+        if let Some(Overlay::Dialog(Dialog::Remotes(form))) = &mut self.overlay {
+            form.pending_command = Some((name, command));
+        }
+    }
+
+    pub(super) fn sync_remote_command(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.repo_ops.remotes_loading {
+            return;
+        }
+        let Some(Overlay::Dialog(Dialog::Remotes(form))) = &mut self.overlay else {
+            return;
+        };
+        let Some((name, command)) = form.pending_command.take() else {
+            return;
+        };
+        let Some(remote) = self
+            .workspace
+            .repo_ops
+            .remotes
+            .as_ref()
+            .filter(|(target, _)| target == &form.target)
+            .and_then(|(_, remotes)| remotes.iter().find(|r| r.name == name))
+        else {
+            form.error = Some(tr!(WORKFLOW_REMOTE_CHANGED).into());
+            return;
+        };
+        match command {
+            RemoteCommand::Delete => form.pending_remove = Some(remote.clone()),
+            RemoteCommand::Properties => {
+                form.name_input
+                    .update(cx, |field, cx| field.set_text(name, cx));
+                form.url_input
+                    .update(cx, |field, cx| field.set_text(remote.fetch_url.clone(), cx));
+            }
+            RemoteCommand::CopyUrl => {
+                cx.write_to_clipboard(ClipboardItem::new_string(remote.fetch_url.clone()));
+                self.close_overlay(w, cx);
+            }
+        }
+    }
+
     pub(super) fn open_remotes_dialog(
         &mut self,
         target: WorktreeTarget,
@@ -742,6 +804,7 @@ impl DesktopView {
         });
         self.open_confirmation(
             Dialog::Remotes(RemotesDialog {
+                pending_command: None,
                 pending_remove: None,
                 target: target.clone(),
                 name_input,
@@ -5131,16 +5194,18 @@ impl DesktopView {
                     )
                     .into_any_element(),
             ))
-            .child(row(
-                tr!(SETTINGS_DISPLAY_LANGUAGE),
-                choices()
-                    .children(langs.enumerate().map(|(i, (value, label))| {
-                        text_button(("settings-lang", i), label, self.language_pref == value)
-                            .aria_selected(self.language_pref == value)
-                            .on_click(cx.listener(move |v, _, _, cx| v.set_language(value, cx)))
-                    }))
-                    .into_any_element(),
-            ))
+            .when(githalo::i18n::Locale::ALL.len() > 1, |form| {
+                form.child(row(
+                    tr!(SETTINGS_DISPLAY_LANGUAGE),
+                    choices()
+                        .children(langs.enumerate().map(|(i, (value, label))| {
+                            text_button(("settings-lang", i), label, self.language_pref == value)
+                                .aria_selected(self.language_pref == value)
+                                .on_click(cx.listener(move |v, _, _, cx| v.set_language(value, cx)))
+                        }))
+                        .into_any_element(),
+                ))
+            })
     }
 
     fn settings_code_diff_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -6850,6 +6915,35 @@ impl DesktopView {
                 .child(settings_section_label(tr!(SETTINGS_PANELS_COMMIT_LOG)))
                 .child(
                     settings_card()
+                        .child(settings_toggle_row(
+                            "start-working-tree",
+                            tr!(WORKFLOW_START),
+                            tr!(WORKFLOW_START_HINT),
+                            None,
+                            self.start_working_tree,
+                            false,
+                            cx.listener(|view, _, _, cx| {
+                                view.start_working_tree = !view.start_working_tree;
+                                view.save_preferences();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "workflow-keys",
+                            tr!(WORKFLOW_KEYS),
+                            tr!(WORKFLOW_KEYS_HINT),
+                            None,
+                            self.workflow_keys,
+                            true,
+                            cx.listener(|view, _, _, cx| {
+                                view.workflow_keys = !view.workflow_keys;
+                                view.save_preferences();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    settings_card()
                         .child(
                             settings_toggle_row(
                                 "settings-toggle-branches-drawer",
@@ -7009,7 +7103,17 @@ impl DesktopView {
 
         let nav_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
             (vec![m, shift, "P"], tr!(SETTINGS_FIND_ACTION_MORE_ACTIONS)),
-            (vec![m, "L"], tr!(SETTINGS_FOCUS_COMMIT_LOG_SEARCH)),
+            (
+                vec![m, "L"],
+                if self.workflow_keys {
+                    tr!(WORKFLOW_LOG)
+                } else {
+                    tr!(SETTINGS_FOCUS_COMMIT_LOG_SEARCH)
+                },
+            ),
+            (vec!["F4"], tr!(WORKFLOW_COMPARE)),
+            (vec!["F5"], tr!(CHANGE_REFRESH)),
+            (vec![m, opt, "T"], tr!(WORKFLOW_INDEX)),
             (
                 vec![m, "B"],
                 tr!(SETTINGS_TOGGLE_STANDALONE_BRANCHES_COLUMN),
@@ -7026,14 +7130,31 @@ impl DesktopView {
             (vec!["Esc"], tr!(SETTINGS_DISMISS_DIALOG_OR_MENU)),
         ];
 
-        let git_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
+        let mut git_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
             (vec![m, "K"], tr!(SETTINGS_OPEN_COMMIT_CHANGES_PANEL)),
-            (vec![m, "T"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
             (vec![m, shift, "K"], tr!(SETTINGS_PUSH_CURRENT_BRANCH)),
-            (vec![m, shift, "T"], tr!(SETTINGS_FETCH_REMOTE_UPDATES)),
             (vec!["F2"], tr!(SETTINGS_RENAME_SELECTED_BRANCH)),
             (vec!["⌫"], tr!(SETTINGS_DELETE_SELECTED_BRANCH)),
         ];
+        if self.workflow_keys {
+            git_shortcuts.extend([
+                (vec![m, "T"], tr!(COMMIT_STAGE_FILE)),
+                (vec![m, shift, "T"], tr!(COMMIT_UNSTAGE_FILE)),
+                (vec![opt, "PgDn"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
+                (vec![opt, "PgUp"], tr!(SETTINGS_PUSH_CURRENT_BRANCH)),
+                (vec!["F7"], tr!(COMMON_NEW_BRANCH)),
+                (vec![m, "G"], tr!(BRANCH_MENU_CHECKOUT)),
+                (vec![m, "M"], tr!(REMOTE_MERGE)),
+                (vec![m, "D"], tr!(REMOTE_REBASE)),
+                (vec![opt, "Insert"], tr!(COMMON_COPY_ABSOLUTE_PATH)),
+                (vec![opt, shift, "Insert"], tr!(COMMON_COPY_RELATIVE_PATH)),
+            ]);
+        } else {
+            git_shortcuts.extend([
+                (vec![m, "T"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
+                (vec![m, shift, "T"], tr!(SETTINGS_FETCH_REMOTE_UPDATES)),
+            ]);
+        }
 
         let render_group = |title: &'static str, rows: Vec<(Vec<&'static str>, &'static str)>| {
             div()

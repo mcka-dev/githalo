@@ -1105,7 +1105,11 @@ impl DesktopView {
                        badge_count: usize,
                        badge_style: TabBadgeStyle,
                        tip: Option<String>| {
-            let active = target == panel;
+            let active = if self.graph_worktree && panel == Panel::Commit {
+                target == Panel::Repositories
+            } else {
+                target == panel
+            };
             div()
                 .id(id)
                 .role(Role::Tab)
@@ -1184,7 +1188,7 @@ impl DesktopView {
             ))
             .child(seg_tab(
                 "repositories-tab",
-                tr!(NAV_HISTORY),
+                tr!(WORKFLOW_GRAPH),
                 Panel::Repositories,
                 0,
                 repos_badge_style,
@@ -1193,7 +1197,7 @@ impl DesktopView {
             .child(vertical_rule())
             .child(seg_tab(
                 "commit-tab",
-                "Commit",
+                tr!(COMMIT_WORKING_TREE),
                 Panel::Commit,
                 counts.commit_files,
                 commit_badge_style,
@@ -1201,7 +1205,7 @@ impl DesktopView {
             ))
             .child(seg_tab(
                 "worktree-tab",
-                "Worktree",
+                tr!(WORKFLOW_LINKED),
                 Panel::Worktrees,
                 counts.worktree_linked,
                 worktree_badge_style,
@@ -1231,7 +1235,13 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(self.branch_placement_button(cx))
             .child(vertical_rule())
-            .child(buttons);
+            .child(buttons)
+            .when(width >= px(700. * scale), |row| {
+                row.child(
+                    icon_button("open-log-window", Icon::HistoryClock, tr!(WORKFLOW_LOG))
+                        .on_click(cx.listener(|v, _, _, cx| v.open_log(cx))),
+                )
+            });
         if panel != Panel::Repositories {
             return row.child(div().flex_1());
         }
@@ -3192,6 +3202,25 @@ impl DesktopView {
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
                     view.request_tab(id, Some(group), event.click_count() >= 2, None, window, cx);
+                },
+            ))
+            .key_context("RepositoryRow")
+            .on_action(window.listener_for(
+                entity,
+                move |view, _: &super::workflow::FilePopup, window, cx| {
+                    if view.overlay.is_none() {
+                        cx.stop_propagation();
+                        view.open_menu(
+                            MenuKind::Repository {
+                                id,
+                                group,
+                                nested_parent,
+                            },
+                            gpui::point(px(100.), px(164.)),
+                            window,
+                            cx,
+                        );
+                    }
                 },
             ))
             .on_aux_click(window.listener_for(

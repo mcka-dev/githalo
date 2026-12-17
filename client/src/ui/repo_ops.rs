@@ -102,6 +102,8 @@ pub(super) struct RollbackDialog {
 }
 
 pub(super) struct AmendDialog {
+    pub(super) back: Option<Box<super::commit_dialog::CommitDialog>>,
+    push_after: bool,
     pub(super) target: WorktreeTarget,
     pub(super) snapshot: Arc<ChangesSnapshot>,
     pub(super) head: ChangesHead,
@@ -2343,6 +2345,7 @@ impl DesktopView {
         scope_summary: String,
         message: String,
         options: CommitOptions,
+        push_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2352,8 +2355,19 @@ impl DesktopView {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
+        let back = if matches!(self.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))) {
+            match self.overlay.take() {
+                Some(Overlay::Dialog(Dialog::Commit(form))) => Some(Box::new(form)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let previous_focus = self.previous_focus.clone();
         self.open_confirmation(
             Dialog::AmendCommit(AmendDialog {
+                back,
+                push_after,
                 target,
                 snapshot,
                 head,
@@ -2366,6 +2380,10 @@ impl DesktopView {
             window,
             cx,
         );
+        if matches!(&self.overlay, Some(Overlay::Dialog(Dialog::AmendCommit(dialog))) if dialog.back.is_some())
+        {
+            self.previous_focus = previous_focus;
+        }
     }
 
     pub(super) fn resolve_conflict_dialog(
@@ -2941,13 +2959,33 @@ impl DesktopView {
             )
     }
 
+    pub(super) fn confirm_amend(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::AmendCommit(dialog))) = &self.overlay else {
+            return;
+        };
+        if !self.can_start_repo_op() || self.active_worktree() != Some(&dialog.target) {
+            return;
+        }
+        let target = dialog.target.clone();
+        let action = RepoOpAction::AmendCommit {
+            target: target.clone(),
+            snapshot: dialog.snapshot.clone(),
+            head_oid: dialog.head_oid.clone(),
+            scope: dialog.scope.clone(),
+            message: dialog.message.clone(),
+            options: dialog.options,
+        };
+        let push_after = dialog.push_after;
+        if let Some(Overlay::Dialog(Dialog::AmendCommit(dialog))) = &mut self.overlay {
+            dialog.back = None;
+        }
+        self.close_overlay(w, cx);
+        self.pending_push_commit = push_after.then_some(target);
+        self.dispatch_repo_op(action, cx);
+    }
+
     pub(super) fn amend_dialog(&self, dialog: &AmendDialog, cx: &mut Context<Self>) -> Div {
         let enabled = self.can_start_repo_op() && self.active_worktree() == Some(&dialog.target);
-        let target = dialog.target.clone();
-        let snapshot = dialog.snapshot.clone();
-        let head_oid = dialog.head_oid.clone();
-        let scope = dialog.scope.clone();
-        let message = dialog.message.clone();
         let options = dialog.options;
         let branch = branch_label(
             dialog.head.branch_ref.as_deref(),
@@ -3025,20 +3063,7 @@ impl DesktopView {
                             enabled,
                         )
                         .when(enabled, |btn| {
-                            btn.on_click(cx.listener(move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_repo_op(
-                                    RepoOpAction::AmendCommit {
-                                        target: target.clone(),
-                                        snapshot: snapshot.clone(),
-                                        head_oid: head_oid.clone(),
-                                        scope: scope.clone(),
-                                        message: message.clone(),
-                                        options,
-                                    },
-                                    cx,
-                                );
-                            }))
+                            btn.on_click(cx.listener(|view, _, w, cx| view.confirm_amend(w, cx)))
                         }),
                     ),
             )

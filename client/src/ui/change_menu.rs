@@ -483,15 +483,63 @@ impl DesktopView {
         } else {
             "Ctrl+D"
         };
-        let shortcut_edit = if cfg!(target_os = "macos") {
-            "⌘↓"
-        } else {
-            "F4"
-        };
-
         let mut items = Vec::with_capacity(20);
 
         // --- Group 1: View & Compare ---
+        {
+            use super::commands::Command;
+            let repo = target.clone();
+            let revisions = oids.clone();
+            let selected = file.clone();
+            let parent = parent_oid.clone();
+            items.push(ctx_item(
+                "chg-compare-window",
+                Command::Show.label(),
+                Some("F4"),
+                None,
+                !oids.is_empty(),
+                None,
+                cx,
+                move |view, _, w, cx| {
+                    view.close_overlay(w, cx);
+                    if view.active_worktree() == Some(&repo) {
+                        view.compare_commit_path(
+                            revisions.clone(),
+                            parent.clone(),
+                            selected.clone(),
+                            cx,
+                        );
+                    }
+                },
+            ));
+            for c in [Command::HistoryLog, Command::Blame] {
+                let path = file.path.clone();
+                let repo = target.clone();
+                let oid = primary_oid.clone();
+                let enabled = is_single && (c != Command::Blame || !is_deleted_in_commit);
+                items.push(ctx_item(
+                    ("chg-query", c as usize),
+                    c.label(),
+                    self.workflow_keys.then(|| c.hint(true)),
+                    None,
+                    enabled,
+                    None,
+                    cx,
+                    move |view, _, w, cx| {
+                        view.close_overlay(w, cx);
+                        if view.active_worktree() != Some(&repo) {
+                            return;
+                        }
+                        if c == Command::Blame {
+                            view.open_file_inspect_dialog(oid.clone(), path.clone(), w, cx);
+                        } else {
+                            view.open_file_log_at(path.clone(), oid.clone(), cx);
+                        }
+                    },
+                ));
+            }
+            items.push(menu_rule());
+        }
         {
             let p = file.path.clone();
             let p_oid = parent_oid.clone();
@@ -613,7 +661,7 @@ impl DesktopView {
             items.push(ctx_item(
                 "chg-edit-source",
                 tr!(CHANGE_EDIT_SOURCE),
-                Some(shortcut_edit),
+                cfg!(target_os = "macos").then_some("⌘↓"),
                 sub,
                 enabled,
                 None,
@@ -857,7 +905,7 @@ impl DesktopView {
             items.push(ctx_item(
                 "chg-copy-rel-path",
                 tr!(COMMON_COPY_RELATIVE_PATH),
-                None,
+                self.workflow_keys.then_some("Alt+Shift+Insert"),
                 None,
                 true,
                 None,
@@ -871,11 +919,14 @@ impl DesktopView {
         }
 
         {
-            let abs = target.root.join(&file.path).display().to_string();
+            let abs = target.root.join(&file.path);
+            #[cfg(windows)]
+            let abs = githalo::platform::shell_path(&abs);
+            let abs = abs.display().to_string();
             items.push(ctx_item(
                 "chg-copy-abs-path",
-                tr!(COMMON_COPY_ABSOLUTE_PATH),
-                None,
+                tr!(WORKFLOW_COPY_PATH),
+                self.workflow_keys.then_some("Alt+Insert"),
                 None,
                 true,
                 None,

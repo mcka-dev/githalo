@@ -1,7 +1,5 @@
 # Interaction performance and the lesson from #19
 
-[简体中文](interaction-performance_ZH.md) · [Focused regression tests](../CONTRIBUTING.md#interaction-performance)
-
 **Inspect three moments in a transition.** Capture the view before input, while the read is pending, and after the result arrives. The first and last frames alone would have missed both symptoms in [#19](https://github.com/chobitsX/githalo/issues/19).
 
 ## What users saw

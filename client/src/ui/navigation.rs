@@ -269,7 +269,12 @@ impl DesktopView {
                         ),
                 );
             }
-            center = center.child(
+            let wide_working = self.working_patch_open()
+                && project >= px(860. * scale)
+                && height >= px(640. * scale);
+            center = center.child(if wide_working {
+                self.working_layout(project, height, cx)
+            } else {
                 div()
                     .flex()
                     .flex_1()
@@ -277,8 +282,8 @@ impl DesktopView {
                     .min_w_0()
                     .overflow_hidden()
                     .when(task > px(0.), |row| row.child(self.task_sidebar(task, cx)))
-                    .child(self.history(available, h, cx)),
-            );
+                    .child(self.history(available, h, cx))
+            });
         } else {
             center = center.child(
                 div()

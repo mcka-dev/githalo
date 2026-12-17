@@ -644,6 +644,10 @@ impl CodeEditor {
         cx.notify();
     }
 
+    pub(super) fn matches_query(&self, query: &str) -> bool {
+        self.find_query == query && !self.find_case_sensitive
+    }
+
     pub(super) fn set_find_query(
         &mut self,
         query: String,
@@ -1079,6 +1083,47 @@ impl CodeEditor {
         cx.emit(EditorEvent::Changed);
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
+    }
+
+    pub(super) fn selected_text(&self) -> &str {
+        &self.text[self.selection()]
+    }
+
+    pub(super) fn replace_draft(
+        &mut self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(Some(0..self.text.encode_utf16().count()), value, window, cx);
+    }
+
+    pub(super) fn insert_selection(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(None, text, window, cx);
+    }
+
+    pub(super) fn replace_byte_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(replaced) = self.text.get(range.clone()) else {
+            return;
+        };
+        let start = self.text[..range.start].encode_utf16().count();
+        self.replace_text_in_range(
+            Some(start..start + replaced.encode_utf16().count()),
+            text,
+            window,
+            cx,
+        );
     }
 
     fn selection(&self) -> Range<usize> {

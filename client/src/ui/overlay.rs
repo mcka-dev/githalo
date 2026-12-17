@@ -15,7 +15,7 @@ use githalo::merge_ops::MergeStatus;
 use githalo::rebase_ops::RebaseStatus;
 use githalo::repo_admin::LinkedWorktreeInfo;
 use githalo::workspace::{
-    Action, CherryPickAction, DailyAction, GroupId, RepoOpAction, WorktreeId,
+    Action, CherryPickAction, DailyAction, GroupId, Panel, RepoOpAction, WorktreeId,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -60,6 +60,12 @@ use super::{Confirm, DesktopView, Dismiss, TextField};
 
 #[derive(Clone)]
 pub(super) enum MenuKind {
+    RepositorySettings(WorktreeId),
+    Workflow(&'static [super::commands::Command]),
+    #[cfg(windows)]
+    Application(Rc<gpui::OwnedMenu>),
+    #[cfg(windows)]
+    Spelling(Rc<super::spelling::Report>),
     RepoTab(githalo::worktree::WorktreeId),
     BranchPlacement,
     EditorTools,
@@ -192,10 +198,16 @@ pub(super) enum Dialog {
     CheckoutAndRebase(CheckoutAndRebaseDialog),
     ProjectEntryName(ProjectEntryForm),
     DeleteProjectEntry(DeleteProjectEntryDialog),
+    IgnorePath {
+        snapshot: Arc<githalo::staging::ChangesSnapshot>,
+        path: PathBuf,
+    },
     GutterHunkPreview(GutterHunkPreviewDialog),
     ResolveConflict(ResolveConflictDialog),
     RollbackFile(RollbackDialog),
     AmendCommit(AmendDialog),
+    Commit(super::commit_dialog::CommitDialog),
+    Clean(super::clean_dialog::CleanDialog),
     Rebase(RebaseDialog),
     InteractiveRebase(InteractiveRebaseDialog),
     AbortRebase(Arc<RebaseStatus>),
@@ -241,13 +253,15 @@ pub(super) fn record_menu_height(height: f32) {
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
+        #[cfg(windows)]
+        MenuKind::Application(_) => 310.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(_) => 320.,
         MenuKind::BranchTreeSettings => 272.,
         MenuKind::ProjectEntry(_) => 264.,
         MenuKind::EditorGutter { .. } => 272.,
         MenuKind::EditorBlameCommit { .. } => 260.,
-        MenuKind::WorkingChange(_) => 268.,
+        MenuKind::Workflow(_) | MenuKind::WorkingChange(_) => 304.,
         MenuKind::CommitViewOptions => 260.,
         MenuKind::CommitHistory => 360.,
         MenuKind::CommitOptions => 286.,
@@ -693,6 +707,14 @@ impl Render for PopupMenuWindow {
         div()
             .id("native-popup-menu")
             .key_context("GitClient")
+            .on_key_down(|e, w, cx| {
+                match e.keystroke.key.as_str() {
+                    "up" => w.focus_prev(cx),
+                    "down" => w.focus_next(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.hide_or_close(window, cx);
@@ -736,6 +758,18 @@ fn path_prompt_launch_mode(
 }
 
 impl DesktopView {
+    #[cfg(all(test, windows))]
+    pub(super) fn visible_menu<'a>(&'a self, cx: &'a gpui::App) -> Option<&'a MenuKind> {
+        if self.popup_menu_visible {
+            let popup = self.popup_menu?.read(cx).ok()?;
+            return popup.visible.then_some(&popup.kind);
+        }
+        match &self.overlay {
+            Some(Overlay::Menu { kind, .. }) => Some(kind),
+            _ => None,
+        }
+    }
+
     /// Hide the currently visible popup menu immediately (reusing the native panel on macOS for
     /// instant zero-ghosting re-opening).
     pub(super) fn close_popup_menu(&mut self, cx: &mut Context<Self>) {
@@ -1165,6 +1199,9 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_commit_subdialog(window, cx) {
+            return;
+        }
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
@@ -1469,6 +1506,25 @@ impl DesktopView {
                             .child(
                                 div()
                                     .id("popup-menu")
+                                    .on_key_down(cx.listener(
+                                        |view, event: &gpui::KeyDownEvent, w, cx| {
+                                            match event.keystroke.key.as_str() {
+                                                "up" | "down" => view.advance_focus(
+                                                    event.keystroke.key == "up",
+                                                    w,
+                                                    cx,
+                                                ),
+                                                #[cfg(windows)]
+                                                "left" | "right" => view.step_main_menu(
+                                                    event.keystroke.key == "right",
+                                                    w,
+                                                    cx,
+                                                ),
+                                                _ => return,
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    ))
                                     .role(Role::Menu)
                                     .track_focus(&self.overlay_focus)
                                     .tab_group()
@@ -1513,6 +1569,83 @@ impl DesktopView {
 
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
+            #[cfg(windows)]
+            MenuKind::Application(menu) => super::workflow::application_items(self, menu, cx),
+            MenuKind::Workflow(items) => self.workflow_items(&[items], cx),
+            #[cfg(windows)]
+            MenuKind::Spelling(report) => super::spelling::items(report, cx),
+            &MenuKind::RepositorySettings(id) => {
+                let Some(repo) = self.workspace.repo(id) else {
+                    return vec![];
+                };
+                let mut settings = vec![
+                    {
+                        let repo_name = repo.name.clone();
+                        let repo_root = repo.target.root.clone();
+                        let has_custom = self.lookup_repo_git_override(&repo_root).is_some();
+                        menu_item(
+                            "configure-repo-git-path",
+                            if has_custom {
+                                tr!(DIALOG_CONFIGURE_GIT_VERSION_CUSTOM_ACTION)
+                            } else {
+                                tr!(DIALOG_CONFIGURE_GIT_VERSION_ACTION)
+                            },
+                            None,
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.open_git_path_dialog(
+                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                    },
+                    {
+                        let repo_name = repo.name.clone();
+                        let repo_root = repo.target.root.clone();
+                        let proxy_label = match self.lookup_repo_proxy_override(&repo_root) {
+                            Some((_, githalo::proxy::RepoProxyRule::Direct)) => {
+                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_DIRECT_ACTION)
+                            }
+                            Some((_, githalo::proxy::RepoProxyRule::Custom(_))) => {
+                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_CUSTOM_ACTION)
+                            }
+                            None => tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
+                        };
+                        menu_item(
+                            "configure-repo-proxy",
+                            proxy_label,
+                            None,
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.open_proxy_dialog(
+                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                    },
+                ];
+                if self.active_worktree() == Some(&repo.target) {
+                    let target = repo.target.clone();
+                    settings.push(menu_item(
+                        "repository-remotes",
+                        tr!(MENU_MANAGE_REMOTES_ACTION),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.open_remotes_dialog(target.clone(), w, cx);
+                        },
+                    ));
+                }
+                settings
+            }
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
             MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
@@ -1703,7 +1836,108 @@ impl DesktopView {
                     .nested
                     .get(&id)
                     .is_some_and(|n| !n.children.is_empty());
-                let mut items = vec![menu_item(
+                use super::commands::{Command, disabled_item};
+                let root = repo.target.root.clone();
+                let mut items = vec![
+                    menu_item(
+                        "workflow-open",
+                        tr!(WORKFLOW_OPEN),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            v.select_repo(id, Some(group), w, cx);
+                        },
+                    ),
+                    disabled_item(
+                        "workflow-new-window",
+                        tr!(WORKFLOW_NEW_WINDOW).into(),
+                        "",
+                        true,
+                    ),
+                ];
+                for (i, name) in [
+                    tr!(WORKFLOW_OPEN_FOLDER),
+                    tr!(WORKTREE_OPEN_TERMINAL),
+                    tr!(WORKFLOW_EXPLORER),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let root = root.clone();
+                    items.push(menu_item(
+                        ("repo-open", i),
+                        name,
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            let result = match i {
+                                0 => super::file_viewer::open_with_default_app(&root, cx),
+                                1 => super::worktrees::open_in_terminal(&root),
+                                _ => super::file_viewer::reveal_in_file_manager(&root, cx),
+                            };
+                            if let Err(e) = result {
+                                v.notice = Some(e);
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
+                if self.repo_tabs.contains(id) {
+                    items.push(menu_item(
+                        "workflow-close",
+                        tr!(WORKFLOW_CLOSE_REPO),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            v.close_repo_tab(id, false, w, cx);
+                        },
+                    ));
+                }
+                items.push(menu_rule());
+                items.push(super::branches::menu_item_shortcut(
+                    "repo-commit",
+                    Command::Commit.label(),
+                    "Ctrl+K",
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        v.open_repo_panel(id, group, Panel::Commit, w, cx);
+                        if v.overlay.is_none()
+                            && v.active_worktree().is_some_and(|target| target.id == id)
+                        {
+                            v.open_commit_dialog(w, cx);
+                        }
+                    },
+                ));
+                let active = self.active_worktree() == Some(&repo.target);
+                for c in [
+                    Command::Log,
+                    Command::Pull,
+                    Command::Push,
+                    Command::Sync,
+                    Command::Refresh,
+                ] {
+                    if active {
+                        let cmd = if c == Command::Log {
+                            Command::RepoLog
+                        } else {
+                            c
+                        };
+                        items.push(self.application_command(c.label().into(), cmd, cx));
+                    } else {
+                        items.push(disabled_item(
+                            ("inactive-repo", c as usize),
+                            c.label().into(),
+                            c.hint(self.workflow_keys),
+                            c == Command::Sync,
+                        ));
+                    }
+                }
+                items.push(menu_rule());
+                items.push(menu_item(
                     "refresh-repo",
                     tr!(DIALOG_FETCH_REPOSITORY),
                     None,
@@ -1712,7 +1946,7 @@ impl DesktopView {
                         view.close_overlay(window, cx);
                         view.dispatch(Action::FetchRepo(id), cx);
                     },
-                )];
+                ));
                 if has_nested {
                     items.push(menu_item(
                         "refresh-with-nested",
@@ -1800,58 +2034,19 @@ impl DesktopView {
                             view.select_path(PathOperation::Repair(id), window, cx);
                         },
                     ),
-                    {
-                        let repo_name = repo.name.clone();
-                        let repo_root = repo.target.root.clone();
-                        let has_custom = self.lookup_repo_git_override(&repo_root).is_some();
-                        menu_item(
-                            "configure-repo-git-path",
-                            if has_custom {
-                                tr!(DIALOG_CONFIGURE_GIT_VERSION_CUSTOM_ACTION)
-                            } else {
-                                tr!(DIALOG_CONFIGURE_GIT_VERSION_ACTION)
-                            },
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.open_git_path_dialog(
-                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                    },
-                    {
-                        let repo_name = repo.name.clone();
-                        let repo_root = repo.target.root.clone();
-                        let proxy_label = match self.lookup_repo_proxy_override(&repo_root) {
-                            Some((_, githalo::proxy::RepoProxyRule::Direct)) => {
-                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_DIRECT_ACTION)
-                            }
-                            Some((_, githalo::proxy::RepoProxyRule::Custom(_))) => {
-                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_CUSTOM_ACTION)
-                            }
-                            None => tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
-                        };
-                        menu_item(
-                            "configure-repo-proxy",
-                            proxy_label,
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.open_proxy_dialog(
-                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                    },
+                    super::branches::menu_item_shortcut(
+                        "repo-settings",
+                        format!("{}  ›", tr!(WORKFLOW_REPO_SETTINGS)),
+                        if self.workflow_keys && active {
+                            "Alt+Enter"
+                        } else {
+                            ""
+                        },
+                        cx,
+                        move |view, _, _, cx| {
+                            view.replace_menu(MenuKind::RepositorySettings(id), cx);
+                        },
+                    ),
                 ]);
                 if let Some(parent_id) = nested_parent {
                     items.push(menu_item(
@@ -2623,6 +2818,42 @@ impl DesktopView {
                     .w(px(460.))
                     .child(self.project_entry_form_dialog(form, cx));
             }
+            Dialog::IgnorePath { snapshot, path } => {
+                let expected = snapshot.clone();
+                let path = path.clone();
+                container = container
+                    .aria_label(tr!(COMMIT_ADD_GITIGNORE))
+                    .child(dialog_heading(tr!(COMMIT_ADD_GITIGNORE)))
+                    .child(elide(path.display().to_string()))
+                    .child(buttons.child(
+                        text_button("confirm-ignore", tr!(COMMIT_ADD_GITIGNORE), true).on_click(
+                            cx.listener(move |v, _, w, cx| {
+                                v.close_overlay(w, cx);
+                                if v.daily_can_write()
+                                    && !v.workspace.daily.changes_loading
+                                    && !v.workspace.daily.awaiting_validation()
+                                    && v.active_worktree() == Some(&expected.worktree)
+                                    && v.workspace
+                                        .daily
+                                        .changes
+                                        .as_ref()
+                                        .is_some_and(|s| Arc::ptr_eq(s, &expected))
+                                {
+                                    v.dispatch_daily(
+                                        DailyAction::AddToGitignore {
+                                            target: expected.worktree.clone(),
+                                            paths: vec![path.clone()],
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    v.notice = Some(tr!(WORKFLOW_UNAVAILABLE).into());
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ));
+            }
             Dialog::DeleteProjectEntry(dialog) => {
                 container = container
                     .aria_label(tr!(DIALOG_DELETE_FILE_OR_FOLDER))
@@ -2646,6 +2877,18 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_ROLLBACK_LOCAL_CHANGES))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
+            }
+            Dialog::Clean(dialog) => {
+                container = container
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(560.)))
+                    .aria_label(tr!(CLEAN_DIALOG))
+                    .child(self.render_clean_dialog(dialog, viewport_height, cx));
+            }
+            Dialog::Commit(dialog) => {
+                container = container
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(800.)))
+                    .aria_label(tr!(COMMON_COMMIT_MESSAGE))
+                    .child(self.render_commit_dialog(dialog, viewport_height, cx));
             }
             Dialog::AmendCommit(dialog) => {
                 container = container

@@ -126,6 +126,150 @@ impl Fixture {
     }
 }
 
+#[test]
+fn compare_requires_a_current_unstaged_diff_and_regular_text() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("a", "base\n")]);
+    repo.write("a", "stage\n");
+    repo.git(&["add", "a"]);
+    repo.write("a", "working\n");
+    let diff = repo.diff(DiffSide::Unstaged, "a");
+    assert_eq!(diff.editable_working_text().unwrap(), "working\n");
+    assert!(
+        repo.diff(DiffSide::Staged, "a")
+            .editable_working_text()
+            .is_err()
+    );
+    repo.write("a", "external\n");
+    assert!(diff.editable_working_text().is_err());
+    assert_eq!(repo.git(&["show", ":a"]), "stage\n");
+}
+
+#[test]
+fn compare_draft_blocks_transfer_insertions_deletions_and_unicode_in_both_directions() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("a.txt", "base\n")]);
+    let left = "removed\nfirst\nsecond\nиндекс\nfourth\nfifth\nlast\n";
+    let right = "first\nsecond\nфайл\nfourth\nfifth\nlast\nadded";
+    let blocks = staging::compare_drafts(&repo.target, left, right).unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert!(blocks[0].bytes[1].is_empty());
+    assert!(blocks[2].bytes[0].is_empty());
+    let mut drafts = [left.to_owned(), right.to_owned()];
+    for (from, to) in [(0, 1), (1, 0)] {
+        let originals = [left, right];
+        for block in blocks.iter().rev() {
+            drafts[to].replace_range(
+                block.bytes[to].clone(),
+                &originals[from][block.bytes[from].clone()],
+            );
+        }
+        assert_eq!(drafts[to], originals[from]);
+    }
+    assert!(
+        staging::compare_drafts(&repo.target, left, left)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(repo.read("a.txt"), b"base\n");
+    assert_eq!(repo.git(&["show", ":a.txt"]), "base\n");
+}
+
+#[test]
+fn compare_index_save_after_working_save_checks_current_bytes_and_index() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("a.txt", "base\n"), ("b.txt", "other\n")]);
+    repo.write("a.txt", "рабочий файл\n");
+    let diff = repo.diff(DiffSide::Unstaged, "a.txt");
+    let mut document = diff.editable_compare().unwrap();
+    assert_eq!(document.index, "base\n");
+    assert_eq!(document.working, "рабочий файл\n");
+    repo.write("a.txt", "saved working\n");
+    assert!(diff.editable_compare().is_err());
+    assert!(document.revision.save("index draft\n".into()).is_err());
+    document.revision.working_saved("saved working\n");
+    repo.write("b.txt", "other staged\n");
+    repo.git(&["add", "b.txt"]);
+    document.revision.save("index draft\n".into()).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), "index draft\n");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "other staged\n");
+    assert_eq!(repo.read("a.txt"), b"saved working\n");
+    assert!(document.revision.save("stale draft\n".into()).is_err());
+}
+
+#[test]
+fn index_editor_updates_only_selected_blob_and_preserves_line_endings() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("a.txt", "original\r\n"), ("b.txt", "other")]);
+    repo.write("a.txt", "staged\r\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "рабочий файл\r\n");
+    let doc = staging::IndexDocument::load(&repo.changes(), Path::new("a.txt")).unwrap();
+    assert_eq!(doc.head, "original\r\n");
+    assert_eq!(doc.staged, "staged\r\n");
+    assert_eq!(doc.working, "рабочий файл\r\n");
+    repo.write("b.txt", "external");
+    repo.git(&["add", "b.txt"]);
+    let next = doc.revision.save("строка\r\nend".into()).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), "строка\r\nend");
+    assert!(doc.revision.save("stale".into()).is_err());
+    next.save("second edit".into()).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), "second edit");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "external");
+    assert_eq!(repo.read("a.txt"), "рабочий файл\r\n".as_bytes());
+}
+
+#[test]
+fn index_editor_rejects_stale_worktree_lock_and_external_stage() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("x", "base")]);
+    repo.write("x", "first");
+    let doc = staging::IndexDocument::load(&repo.changes(), Path::new("x")).unwrap();
+    repo.write("x", "second");
+    assert!(doc.revision.save("draft".into()).is_err());
+    assert_eq!(repo.git(&["show", ":x"]), "base");
+    repo.git(&["add", "x"]);
+    repo.write("x", "first");
+    assert!(doc.revision.save("draft".into()).is_err());
+    let current = staging::IndexDocument::load(&repo.changes(), Path::new("x")).unwrap();
+    repo.write(".git/index.lock", "other client");
+    assert!(current.revision.save("draft".into()).is_err());
+    assert_eq!(repo.read(".git/index.lock"), b"other client");
+    assert_eq!(repo.git(&["show", ":x"]), "second");
+    assert_eq!(repo.read("x"), b"first");
+}
+
+#[test]
+fn index_editor_rejects_changed_head_and_index_flags_even_with_the_same_blob() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("x", "base")]);
+    repo.write("x", "next");
+    let rev = staging::IndexDocument::load(&repo.changes(), Path::new("x"))
+        .unwrap()
+        .revision;
+    repo.git(&["update-index", "--assume-unchanged", "x"]);
+    assert!(rev.save("draft".into()).is_err());
+    repo.git(&["update-index", "--no-assume-unchanged", "x"]);
+    repo.git(&["commit", "--allow-empty", "-qm", "move head"]);
+    assert!(rev.save("draft".into()).is_err());
+    assert_eq!(repo.git(&["show", ":x"]), "base");
+    assert_eq!(repo.read("x"), b"next");
+}
+
+#[test]
+fn index_editor_rejects_binary_lossy_and_truncated_files() {
+    let repo = Fixture::empty("sha1");
+    repo.seed(&[("x", "base")]);
+    for bytes in [
+        vec![0],
+        vec![255],
+        vec![b'a'; githalo::project_files::MAX_PREVIEW_BYTES + 1],
+    ] {
+        repo.write("x", bytes);
+        assert!(staging::IndexDocument::load(&repo.changes(), Path::new("x")).is_err());
+    }
+}
+
 fn install_hook(dir: &Path, name: &str, contents: &str) {
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);

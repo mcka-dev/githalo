@@ -209,10 +209,10 @@ impl DesktopView {
                 },
             ));
             let reset_oid = commit.oid.clone();
-            items.push(menu_item(
+            items.push(super::branches::menu_item_shortcut(
                 "context-reset",
                 tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
-                Some(tr!(CHERRY_PICK_DIALOG_CHOOSE_SOFT_MIXED_HARD_KEEP).into()),
+                if self.workflow_keys { "Ctrl+R" } else { "" },
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);

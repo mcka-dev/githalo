@@ -425,6 +425,48 @@ fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
 }
 
 #[test]
+fn shallow_commit_details_retry_after_history_is_downloaded() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let source = bare_remote(&root);
+    let shallow = root.join("shallow");
+    successful_git(
+        git_command(&root)
+            .args([
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--depth=1",
+                "--branch",
+                "local",
+            ])
+            .arg(githalo::platform::git_path(&source))
+            .arg(githalo::platform::git_path(&shallow)),
+    );
+    let shallow = shallow.canonicalize().unwrap();
+    let db = root.join("workspace.sqlite3");
+    Registry::open(&db)
+        .unwrap()
+        .register(&shallow, None)
+        .unwrap();
+    let mut h = Harness::open(&db);
+    h.wait("recognize the shallow boundary", |w| {
+        !w.changes_loading
+            && w.missing_changes_parent
+                .as_ref()
+                .is_some_and(|parent| parent.shallow)
+    });
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert!(h.workspace.changes.is_empty());
+    assert_eq!(h.workspace.message, None);
+
+    git(&shallow, &["fetch", "--deepen=1", "origin"]);
+    h.open_main_diff(h.workspace.selected.unwrap(), LOCAL);
+    assert!(h.workspace.missing_changes_parent.is_none());
+    assert_eq!(h.workspace.message, None);
+}
+
+#[test]
 fn warm_history_navigation_is_immediate_and_scoped_to_the_worktree() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

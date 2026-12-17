@@ -121,7 +121,6 @@ pub(super) enum BranchMenuTarget {
         name: String,
         oid: String,
         upstream: Option<String>,
-        ahead: usize,
         behind: usize,
         upstream_gone: bool,
         is_current: bool,
@@ -1561,6 +1560,129 @@ impl DesktopView {
             )
     }
 
+    fn selected_reference(&self) -> Option<&std::ffi::OsStr> {
+        Some(std::ffi::OsStr::new(
+            self.branches_ui
+                .selected_key
+                .as_deref()?
+                .strip_prefix("ref:")?,
+        ))
+    }
+
+    pub(super) fn branch_command_available(&self, action: Command) -> bool {
+        let Some(reference) = self.selected_reference() else {
+            return false;
+        };
+        let Some(snapshot) = self.active_branch_snapshot() else {
+            return false;
+        };
+        if self.workspace.daily.branches_loading {
+            return false;
+        }
+        let local = snapshot
+            .branches()
+            .iter()
+            .find(|b| b.reference == reference);
+        let remote = snapshot
+            .remote_branches()
+            .iter()
+            .any(|b| b.reference == reference);
+        if local.is_none() && !remote {
+            return false;
+        }
+        match action {
+            Command::CopyBranch | Command::BranchLog => true,
+            Command::BranchPush => self.daily_can_write() && local.is_some(),
+            Command::Reset => self.can_start_repo_op(),
+            Command::Checkout => {
+                self.daily_can_write()
+                    && snapshot.branch_ref() != Some(reference)
+                    && local
+                        .and_then(|b| b.worktree_path.as_ref())
+                        .is_none_or(|p| p == &snapshot.worktree().root)
+            }
+            Command::Rebase | Command::Merge => {
+                self.can_start_repo_op() && snapshot.branch_ref() != Some(reference)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn run_selected_branch(
+        &mut self,
+        action: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || !self.branch_command_available(action) {
+            return;
+        }
+        let Some(snapshot) = self.active_branch_snapshot() else {
+            return;
+        };
+        let Some(reference) = self.selected_reference() else {
+            return;
+        };
+        let local = snapshot
+            .branches()
+            .iter()
+            .find(|b| b.reference == reference);
+        let remote = snapshot
+            .remote_branches()
+            .iter()
+            .find(|b| b.reference == reference);
+        match action {
+            Command::BranchLog => {
+                self.open_branch_log(reference.to_string_lossy().into_owned(), cx)
+            }
+            Command::BranchPush => {
+                let target =
+                    (snapshot.branch_ref() != Some(reference)).then(|| reference.to_owned());
+                self.prepare_remote_for_branch(RemoteOperation::Push, target, window, cx);
+            }
+            Command::CopyBranch => {
+                if let Some(name) = local
+                    .map(|b| b.name.to_string_lossy().into_owned())
+                    .or_else(|| remote.map(|b| b.name.clone()))
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(name));
+                }
+            }
+            Command::Reset => {
+                if let Some(oid) = local.map(|b| &b.oid).or_else(|| remote.map(|b| &b.oid)) {
+                    self.open_reset_dialog(oid.clone(), window, cx);
+                }
+            }
+            Command::Checkout => {
+                if let Some(b) = remote {
+                    self.open_checkout_remote_dialog(
+                        snapshot.clone(),
+                        b.reference.clone(),
+                        b.name.clone(),
+                        b.short_name.clone(),
+                        window,
+                        cx,
+                    );
+                } else if let Some(b) = local
+                    && b.worktree_path
+                        .as_ref()
+                        .is_none_or(|p| p == &snapshot.worktree().root)
+                {
+                    self.dispatch_daily(
+                        DailyAction::SwitchBranch {
+                            snapshot: snapshot.clone(),
+                            reference: b.reference.clone(),
+                        },
+                        cx,
+                    );
+                }
+            }
+            Command::Merge => self.open_merge_dialog(reference.to_owned(), window, cx),
+            Command::Rebase => self.open_rebase_dialog(reference.to_owned(), window, cx),
+            _ => {}
+        }
+    }
+
     fn trigger_rename_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() || !self.daily_can_write() {
             return;
@@ -1817,11 +1939,115 @@ impl DesktopView {
     }
 
     /// Context menu for a node in the Branches tree (matching Figure 3).
+    pub(super) fn selected_branch_menu(&self) -> Option<MenuKind> {
+        let cache = self.branches_ui.tree_cache.borrow();
+        let snapshot = cache.snapshot.as_ref()?;
+        if !self
+            .active_branch_snapshot()
+            .is_some_and(|s| Arc::ptr_eq(&s, snapshot))
+        {
+            return None;
+        }
+        let target = match self.selected_branch_row(&cache.rows)? {
+            BranchTreeRow::LocalBranch {
+                reference,
+                ref_str,
+                full_name,
+                oid,
+                upstream,
+                behind,
+                upstream_gone,
+                is_current,
+                occupied_path,
+                ..
+            } => BranchMenuTarget::Local {
+                snapshot: snapshot.clone(),
+                reference: reference.clone(),
+                ref_str: ref_str.clone(),
+                name: full_name.clone(),
+                oid: oid.clone(),
+                upstream: upstream.clone(),
+                behind: *behind,
+                upstream_gone: *upstream_gone,
+                is_current: *is_current,
+                occupied: occupied_path.is_some(),
+            },
+            BranchTreeRow::RemoteBranch {
+                reference,
+                ref_str,
+                full_name,
+                remote,
+                short_name,
+                oid,
+                ..
+            } => BranchMenuTarget::Remote {
+                snapshot: snapshot.clone(),
+                reference: reference.clone(),
+                ref_str: ref_str.clone(),
+                full_name: full_name.clone(),
+                remote: remote.clone(),
+                short_name: short_name.clone(),
+                oid: oid.clone(),
+            },
+            BranchTreeRow::Head { branch_label, .. } => BranchMenuTarget::Head {
+                snapshot: snapshot.clone(),
+                current_label: branch_label.clone(),
+            },
+            BranchTreeRow::Tag {
+                ref_str,
+                full_name,
+                oid,
+                ..
+            } => BranchMenuTarget::Tag {
+                target: snapshot.worktree().clone(),
+                ref_str: ref_str.clone(),
+                name: full_name.clone(),
+                oid: oid.clone(),
+            },
+            BranchTreeRow::Section { key, .. } if key == "section:local" => {
+                return Some(MenuKind::Workflow(&[Command::NewBranch]));
+            }
+            BranchTreeRow::Section {
+                is_remote_section: true,
+                ..
+            } => BranchMenuTarget::RemoteRoot {
+                target: snapshot.worktree().clone(),
+                remote_name: None,
+            },
+            BranchTreeRow::Folder {
+                remote_name: Some(name),
+                ..
+            } => BranchMenuTarget::RemoteRoot {
+                target: snapshot.worktree().clone(),
+                remote_name: Some(name.clone()),
+            },
+            _ => return None,
+        };
+        Some(MenuKind::BranchTreeItem(target))
+    }
+
     pub(super) fn branch_tree_item_menu(
         &self,
         target: &BranchMenuTarget,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if let BranchMenuTarget::Local {
+            snapshot,
+            reference,
+            ..
+        }
+        | BranchMenuTarget::Remote {
+            snapshot,
+            reference,
+            ..
+        } = target
+            && (self.selected_reference() != Some(reference.as_os_str())
+                || !self
+                    .active_branch_snapshot()
+                    .is_some_and(|s| Arc::ptr_eq(&s, snapshot)))
+        {
+            return vec![];
+        }
         let writable = self.daily_can_write();
         let can_repo_op = self.can_start_repo_op();
         match target {
@@ -1872,8 +2098,76 @@ impl DesktopView {
                 target,
                 remote_name,
             } => {
+                if self.active_worktree() != Some(target) {
+                    return vec![];
+                }
+                use super::admin::RemoteCommand;
+                use super::commands::disabled_item;
                 let target_clone = target.clone();
-                let mut items = vec![menu_item(
+                let mut items = Vec::new();
+                if let Some(name) = remote_name {
+                    items.push(disabled_item(
+                        "remote-push-to",
+                        tr!(WORKFLOW_PUSH_TO).into(),
+                        "Alt+Shift+PgUp",
+                        true,
+                    ));
+                    items.push(disabled_item(
+                        "remote-pull",
+                        tr!(WORKFLOW_PULL).into(),
+                        "",
+                        true,
+                    ));
+                    items.push(disabled_item(
+                        "remote-fetch-more",
+                        tr!(WORKFLOW_FETCH_MORE).into(),
+                        "",
+                        true,
+                    ));
+                    items.push(menu_rule());
+                    items.push(disabled_item(
+                        "remote-rename",
+                        tr!(COMMON_RENAME_ACTION).into(),
+                        "F2",
+                        true,
+                    ));
+                    for (id, label, command) in [
+                        ("remote-delete", tr!(WORKFLOW_DELETE), RemoteCommand::Delete),
+                        ("remote-url", tr!(WORKFLOW_COPY_URL), RemoteCommand::CopyUrl),
+                        (
+                            "remote-properties",
+                            tr!(WORKFLOW_PROPERTIES),
+                            RemoteCommand::Properties,
+                        ),
+                    ] {
+                        let name = name.clone();
+                        let target = target.clone();
+                        if matches!(command, RemoteCommand::Properties) {
+                            items.push(disabled_item(
+                                "remote-depth",
+                                tr!(WORKFLOW_DEPTH).into(),
+                                "",
+                                true,
+                            ));
+                        }
+                        if !writable && matches!(command, RemoteCommand::Delete) {
+                            items.push(disabled_item(id, label.into(), "", false));
+                        } else {
+                            items.push(menu_item(id, label, None, cx, move |v, _, w, cx| {
+                                v.close_overlay(w, cx);
+                                v.request_remote_command(
+                                    target.clone(),
+                                    name.clone(),
+                                    command,
+                                    w,
+                                    cx,
+                                );
+                            }));
+                        }
+                    }
+                    items.push(menu_rule());
+                }
+                items.push(menu_item(
                     "bt-manage-remotes",
                     if let Some(name) = remote_name {
                         tr_format!(BranchMenuManageRemoteRemotesAction, name)
@@ -1885,7 +2179,7 @@ impl DesktopView {
                     move |view, _, window, cx| {
                         view.open_remotes_dialog(target_clone.clone(), window, cx);
                     },
-                )];
+                ));
                 if let Some(id) = self.workspace.selected {
                     items.push(menu_item(
                         "bt-fetch-remotes",
@@ -1907,7 +2201,6 @@ impl DesktopView {
                 name,
                 oid,
                 upstream,
-                ahead,
                 behind,
                 upstream_gone,
                 is_current,
@@ -1924,29 +2217,8 @@ impl DesktopView {
                 let is_fav = self.favorite_branches.contains(ref_str);
                 let is_filtered = self.workspace.branch_filter.as_deref() == Some(ref_str.as_str());
 
-                let mut items = Vec::new();
-
-                // Group 1: Checkout / New Branch / Checkout and Rebase
-                if enabled && !*is_current && !*occupied {
-                    let snap = snapshot.clone();
-                    let r = reference.clone();
-                    items.push(menu_item(
-                        "bt-checkout",
-                        tr!(BRANCH_MENU_CHECKOUT),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.dispatch_daily(
-                                DailyAction::SwitchBranch {
-                                    snapshot: snap.clone(),
-                                    reference: r.clone(),
-                                },
-                                cx,
-                            );
-                        },
-                    ));
-                }
+                let mut items = self.workflow_items(super::commands::BRANCH_MENU, cx);
+                items.push(menu_rule());
                 if enabled {
                     let oid_c = oid.clone();
                     let name_c = name.clone();
@@ -2038,33 +2310,6 @@ impl DesktopView {
                     ));
                 }
 
-                // Group 3: Rebase current onto branch / Merge branch into current
-                if enabled && !*is_current && can_repo_op {
-                    items.push(menu_rule());
-                    let r_rebase = reference.clone();
-                    let r_merge = reference.clone();
-                    items.push(menu_item(
-                        "bt-rebase-onto",
-                        tr_format!(BranchMenuRebaseOnto, current_name, name),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_rebase_dialog(r_rebase.clone(), window, cx);
-                        },
-                    ));
-                    items.push(menu_item(
-                        "bt-merge-into",
-                        tr_format!(BranchMenuMergeInto, name, current_name),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_merge_dialog(r_merge.clone(), window, cx);
-                        },
-                    ));
-                }
-
                 // Group 4: New Worktree from branch
                 items.push(menu_rule());
                 {
@@ -2090,7 +2335,9 @@ impl DesktopView {
                         items.push(menu_item_shortcut(
                             "bt-pull",
                             tr!(COMMON_PULL_ACTION),
-                            if cfg!(target_os = "macos") {
+                            if self.workflow_keys {
+                                "Alt+PgDn"
+                            } else if cfg!(target_os = "macos") {
                                 "⌘T"
                             } else {
                                 "Ctrl+T"
@@ -2128,46 +2375,6 @@ impl DesktopView {
                     }
                 }
                 if enabled {
-                    if *is_current {
-                        items.push(menu_item_shortcut(
-                            "bt-push",
-                            tr!(COMMON_PUSH_ACTION),
-                            if cfg!(target_os = "macos") {
-                                "⇧⌘K"
-                            } else {
-                                "Ctrl+Shift+K"
-                            },
-                            cx,
-                            |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.prepare_remote(RemoteOperation::Push, window, cx);
-                            },
-                        ));
-                    } else {
-                        let push_ref = reference.clone();
-                        let subtitle = if *ahead > 0 {
-                            tr_format!(CommonPushAheadNoCheckout, name, ahead)
-                        } else {
-                            tr_format!(CommonPushRemoteWithoutCheckout, name)
-                        };
-                        items.push(menu_item(
-                            "bt-push-branch",
-                            tr!(COMMON_PUSH_ACTION),
-                            Some(subtitle),
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.prepare_remote_for_branch(
-                                    RemoteOperation::Push,
-                                    Some(push_ref.clone()),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ));
-                    }
-                }
-                if enabled {
                     let up_snap = snapshot.clone();
                     let up_ref = reference.clone();
                     let up_name = name.clone();
@@ -2196,7 +2403,6 @@ impl DesktopView {
                     let filter_ref = ref_str.clone();
                     let jump_oid = oid.clone();
                     let fav_ref = ref_str.clone();
-                    let copy_name = name.clone();
                     items.push(menu_item(
                         "bt-filter-log",
                         if is_filtered {
@@ -2242,16 +2448,6 @@ impl DesktopView {
                             view.toggle_favorite_ref(&fav_ref, cx);
                         },
                     ));
-                    items.push(menu_item(
-                        "bt-copy-name",
-                        tr!(BRANCH_MENU_COPY_BRANCH_NAME),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_name.clone()));
-                            view.close_overlay(window, cx);
-                        },
-                    ));
                 }
 
                 // Group 6: Rename / Delete
@@ -2283,7 +2479,7 @@ impl DesktopView {
                         items.push(menu_item_shortcut(
                             "bt-delete",
                             tr!(BRANCH_MENU_DELETE),
-                            "⌫",
+                            if cfg!(windows) { "Delete" } else { "⌫" },
                             cx,
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
@@ -2302,7 +2498,7 @@ impl DesktopView {
             }
             BranchMenuTarget::Remote {
                 snapshot,
-                reference,
+                reference: _,
                 ref_str,
                 full_name,
                 remote,
@@ -2319,32 +2515,9 @@ impl DesktopView {
                 let is_fav = self.favorite_branches.contains(ref_str);
                 let is_filtered = self.workspace.branch_filter.as_deref() == Some(ref_str.as_str());
 
-                let mut items = Vec::new();
+                let mut items = self.workflow_items(super::commands::BRANCH_MENU, cx);
+                items.push(menu_rule());
                 if enabled {
-                    let c_snap = snapshot.clone();
-                    let c_ref = reference.clone();
-                    let c_full = full_name.clone();
-                    let c_short = short_name.clone();
-                    items.push(menu_item(
-                        "bt-remote-checkout",
-                        tr!(BRANCH_MENU_CHECKOUT_ACTION),
-                        Some(tr_format!(
-                            BranchMenuCreateLocalTrackingBranch,
-                            short_name,
-                            full_name
-                        )),
-                        cx,
-                        move |view, _, window, cx| {
-                            view.open_checkout_remote_dialog(
-                                c_snap.clone(),
-                                c_ref.clone(),
-                                c_full.clone(),
-                                c_short.clone(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ));
                     let n_oid = oid.clone();
                     let n_name = full_name.clone();
                     items.push(menu_item(
@@ -2404,40 +2577,6 @@ impl DesktopView {
                     ));
                 }
 
-                if enabled && can_repo_op {
-                    items.push(menu_rule());
-                    let r_rebase = reference.clone();
-                    let r_merge = reference.clone();
-                    items.push(menu_item(
-                        "bt-remote-rebase",
-                        tr_format!(
-                            BranchMenuRebaseOntoCurrentNameFullName,
-                            current_name,
-                            full_name
-                        ),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_rebase_dialog(r_rebase.clone(), window, cx);
-                        },
-                    ));
-                    items.push(menu_item(
-                        "bt-remote-merge",
-                        tr_format!(
-                            BranchMenuMergeIntoFullNameCurrentName,
-                            full_name,
-                            current_name
-                        ),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_merge_dialog(r_merge.clone(), window, cx);
-                        },
-                    ));
-                }
-
                 items.push(menu_rule());
                 {
                     let wt_branch = full_name.clone();
@@ -2457,7 +2596,6 @@ impl DesktopView {
                     let filter_ref = ref_str.clone();
                     let jump_oid = oid.clone();
                     let fav_ref = ref_str.clone();
-                    let copy_name = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-filter",
                         if is_filtered {
@@ -2503,16 +2641,6 @@ impl DesktopView {
                             view.toggle_favorite_ref(&fav_ref, cx);
                         },
                     ));
-                    items.push(menu_item(
-                        "bt-remote-copy",
-                        tr!(BRANCH_MENU_COPY_BRANCH_NAME),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_name.clone()));
-                            view.close_overlay(window, cx);
-                        },
-                    ));
                 }
 
                 if enabled {
@@ -2523,7 +2651,7 @@ impl DesktopView {
                     items.push(menu_item_shortcut(
                         "bt-remote-delete",
                         tr!(BRANCH_MENU_DELETE_REMOTE_BRANCH_ACTION),
-                        "⌫",
+                        if cfg!(windows) { "Delete" } else { "⌫" },
                         cx,
                         move |view, _, window, cx| {
                             view.open_delete_remote_branch_dialog(
@@ -2990,7 +3118,7 @@ impl DesktopView {
     }
 }
 
-fn menu_item_shortcut(
+pub(super) fn menu_item_shortcut(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     shortcut: &'static str,
@@ -3243,6 +3371,21 @@ fn render_branch_row(
                         ),
                     )
                     .into_any_element()
+            } else if key == "section:local" {
+                row_el
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        window.listener_for(entity, move |v, e: &gpui::MouseDownEvent, w, cx| {
+                            v.open_menu(
+                                MenuKind::Workflow(&[Command::NewBranch]),
+                                e.position,
+                                w,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element()
             } else {
                 row_el.into_any_element()
             }
@@ -3322,7 +3465,7 @@ fn render_branch_row(
             full_name,
             reference,
             ref_str,
-            oid,
+            oid: _,
             upstream,
             ahead,
             behind,
@@ -3340,7 +3483,6 @@ fn render_branch_row(
             } else {
                 (Icon::Branch, theme().muted)
             };
-            let menu_snap = snapshot.cloned();
             let occupied = occupied_path.is_some();
             let has_counts = !occupied && (behind > 0 || ahead > 0);
             let upstream_hint = upstream
@@ -3474,25 +3616,8 @@ fn render_branch_row(
                         entity,
                         move |view, event: &gpui::MouseDownEvent, window, cx| {
                             view.branches_ui.selected_key = Some(key.clone());
-                            if let Some(snap) = &menu_snap {
-                                view.open_menu(
-                                    MenuKind::BranchTreeItem(BranchMenuTarget::Local {
-                                        snapshot: snap.clone(),
-                                        reference: reference.clone(),
-                                        ref_str: ref_str.clone(),
-                                        name: full_name.clone(),
-                                        oid: oid.clone(),
-                                        upstream: upstream.clone(),
-                                        ahead,
-                                        behind,
-                                        upstream_gone,
-                                        is_current,
-                                        occupied,
-                                    }),
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
+                            if let Some(kind) = view.selected_branch_menu() {
+                                view.open_menu(kind, event.position, window, cx);
                             }
                             cx.stop_propagation();
                         },
@@ -3504,13 +3629,9 @@ fn render_branch_row(
             key,
             depth,
             label,
-            full_name,
-            remote,
-            short_name,
-            reference,
             ref_str,
-            oid,
             is_favorite,
+            ..
         } => {
             let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter == Some(ref_str.as_str());
@@ -3519,7 +3640,6 @@ fn render_branch_row(
             } else {
                 (Icon::Branch, theme().remote_text)
             };
-            let menu_snap = snapshot.cloned();
             base.pl(indent)
                 .child(icon(kind, icon_color))
                 .child(
@@ -3547,21 +3667,8 @@ fn render_branch_row(
                         entity,
                         move |view, event: &gpui::MouseDownEvent, window, cx| {
                             view.branches_ui.selected_key = Some(key.clone());
-                            if let Some(snap) = &menu_snap {
-                                view.open_menu(
-                                    MenuKind::BranchTreeItem(BranchMenuTarget::Remote {
-                                        snapshot: snap.clone(),
-                                        reference: reference.clone(),
-                                        ref_str: ref_str.clone(),
-                                        full_name: full_name.clone(),
-                                        remote: remote.clone(),
-                                        short_name: short_name.clone(),
-                                        oid: oid.clone(),
-                                    }),
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
+                            if let Some(kind) = view.selected_branch_menu() {
+                                view.open_menu(kind, event.position, window, cx);
                             }
                             cx.stop_propagation();
                         },
@@ -3681,6 +3788,8 @@ fn local_branch_sync_pill(
         .child(label)
         .into_any_element()
 }
+
+use super::commands::Command;
 
 #[cfg(test)]
 mod tests {

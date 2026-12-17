@@ -24,6 +24,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum DailyAction {
     ReloadChanges,
+    CleanWorkingTree(Arc<crate::clean::CleanPreview>),
     OpenChange {
         snapshot: Arc<ChangesSnapshot>,
         side: DiffSide,
@@ -531,6 +532,24 @@ impl Workspace {
             .run(move || event(DailyEvent::Prepared(serial, f())));
     }
 
+    pub fn save_index_document(
+        &mut self,
+        revision: staging::IndexRevision,
+        content: String,
+    ) -> async_channel::Receiver<Result<staging::IndexRevision, String>> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.write(revision.target().clone(), move || {
+            let result = revision.save(content);
+            let effect = result
+                .as_ref()
+                .map(|_| Effect::IndexChanged(tr!(WORKFLOW_SAVED).to_owned()))
+                .map_err(Clone::clone);
+            let _ = sender.try_send(result);
+            effect
+        });
+        receiver
+    }
+
     pub(super) fn write(
         &mut self,
         target: WorktreeTarget,
@@ -656,6 +675,16 @@ impl Workspace {
     pub(super) fn dispatch_daily(&mut self, action: DailyAction) {
         match action {
             DailyAction::ReloadChanges => self.load_working_changes(),
+            DailyAction::CleanWorkingTree(preview) => {
+                let target = preview.target().clone();
+                if self.active_target() != Some(&target) {
+                    return;
+                }
+                self.write(target, move || {
+                    crate::clean::execute(&preview)?;
+                    Ok(Effect::Changed(tr!(CLEAN_COMPLETE).into()))
+                });
+            }
             DailyAction::OpenChange {
                 snapshot,
                 side,

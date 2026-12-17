@@ -1,0 +1,578 @@
+use super::code_editor::CodeEditor;
+mod navigation;
+use super::window_menu::{Item, MenuHost};
+use super::*;
+use githalo::staging::{ChangesSnapshot, IndexDocument, IndexRevision};
+use gpui::WeakEntity;
+use navigation::Navigation;
+use std::sync::Arc;
+
+#[cfg(all(test, windows))]
+mod native_test;
+
+pub(super) struct IndexWindow {
+    menu: Option<window_menu::Popup>,
+    find: Entity<TextField>,
+    search_pane: usize,
+    owner: WeakEntity<DesktopView>,
+    revision: IndexRevision,
+    navigation: Navigation,
+    editors: [Entity<CodeEditor>; 3],
+    saving: bool,
+    confirm_close: bool,
+    message: Option<String>,
+}
+
+impl DesktopView {
+    pub(super) fn has_index_window(&mut self, cx: &mut Context<Self>) -> bool {
+        self.index_windows.retain(|w| w.upgrade().is_some());
+        self.compare_windows.retain(|w| w.upgrade().is_some());
+        if self.index_windows.is_empty()
+            && !self
+                .compare_windows
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .any(|w| w.read(cx).has_draft(cx))
+        {
+            return false;
+        }
+        self.notice = Some(tr!(WORKFLOW_CLOSE_EDITOR).to_owned());
+        cx.notify();
+        true
+    }
+
+    pub(super) fn open_selected_index(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || !self.working_patch_open() {
+            return;
+        }
+        let state = &self.workspace.daily;
+        if let (Some(snapshot), Some((_, path))) = (&state.changes, &state.selection) {
+            self.open_index(snapshot.clone(), path.clone(), cx);
+        }
+    }
+
+    pub(super) fn open_index(
+        &mut self,
+        snapshot: Arc<ChangesSnapshot>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .workspace
+            .daily
+            .changes
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &snapshot))
+            || self.workspace.daily.changes_loading
+            || !self.daily_can_write()
+        {
+            return;
+        }
+        let target = snapshot.worktree.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_index(&snapshot, &path) });
+        cx.spawn(async move |owner, cx| {
+            let result = task.await;
+            let _ = owner.update(cx, |view, cx| {
+                if view.active_worktree() != Some(&target) {
+                    return;
+                }
+                let result = result.and_then(|(doc, navigation)| {
+                    let title = format!(
+                        "{} · {} · GitHalo",
+                        doc.revision.path().display(),
+                        tr!(WORKFLOW_INDEX)
+                    );
+                    let options = super::detached::options(title, cx);
+                    let parent = cx.weak_entity();
+                    cx.open_window(options, |window, cx| {
+                        cx.new(|cx| IndexWindow::new(parent, doc, navigation, window, cx))
+                    })
+                    .map_err(|e| e.to_string())
+                });
+                match result {
+                    Ok(handle) => {
+                        if let Ok(entity) = handle.entity(cx) {
+                            view.index_windows.retain(|w| w.upgrade().is_some());
+                            view.index_windows.push(entity.downgrade());
+                        }
+                    }
+                    Err(error) => view.notice = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn load_index(
+    snapshot: &ChangesSnapshot,
+    path: &std::path::Path,
+) -> Result<(IndexDocument, Navigation), String> {
+    let doc = IndexDocument::load(snapshot, path)?;
+    Ok((doc, Navigation::load(snapshot, path)))
+}
+
+impl IndexWindow {
+    fn new(
+        owner: WeakEntity<DesktopView>,
+        doc: IndexDocument,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let path = doc.revision.path();
+        let editor = |content, read_only, cx: &mut Context<Self>| {
+            cx.new(|cx| CodeEditor::new(path.to_owned(), content, 0, None, read_only, cx))
+        };
+        let editors = [
+            editor(doc.head, true, cx),
+            editor(doc.staged, false, cx),
+            editor(doc.working, true, cx),
+        ];
+        editors[1].focus_handle(cx).focus(window, cx);
+        for (i, editor) in editors.iter().enumerate() {
+            cx.subscribe_in(
+                editor,
+                window,
+                move |view, _, event: &code_editor::EditorEvent, w, cx| {
+                    match event {
+                        code_editor::EditorEvent::OpenFind { initial_query, .. } => {
+                            if let Some(query) = initial_query {
+                                view.find
+                                    .update(cx, |field, cx| field.set_text(query.clone(), cx));
+                            }
+                        }
+                        code_editor::EditorEvent::OpenGotoLine => view
+                            .find
+                            .update(cx, |field, cx| field.set_text(":".into(), cx)),
+                        _ => return,
+                    }
+                    view.search_pane = i;
+                    view.find.focus_handle(cx).focus(w, cx);
+                },
+            )
+            .detach();
+        }
+        cx.observe(&editors[1], |view, _, cx| {
+            if !view.saving {
+                cx.notify();
+            }
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
+        });
+        Self {
+            menu: None,
+            find: cx.new(|cx| TextField::search(githalo::i18n::msg::WORKFLOW_FIND, cx)),
+            search_pane: 1,
+            owner,
+            revision: doc.revision,
+            navigation,
+            editors,
+            saving: false,
+            confirm_close: false,
+            message: None,
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if self.editors[1].read(cx).is_dirty() {
+            self.message = Some(tr!(WORKFLOW_RELOAD_INDEX).into());
+            return;
+        }
+        let target = self.revision.target().clone();
+        let path = self.revision.path().to_owned();
+        self.saving = true;
+        let task = cx.background_spawn(async move {
+            let snapshot = githalo::staging::changes(&target)?;
+            load_index(&snapshot, &path)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |v, cx| {
+                v.saving = false;
+                if v.editors[1].read(cx).is_dirty() {
+                    v.message = Some(tr!(WORKFLOW_RELOAD_INDEX).into());
+                } else {
+                    match result {
+                        Ok((doc, navigation)) => {
+                            v.revision = doc.revision;
+                            v.navigation = navigation;
+                            v.message = None;
+                            for (ed, text) in
+                                v.editors.iter().zip([doc.head, doc.staged, doc.working])
+                            {
+                                ed.update(cx, |ed, cx| {
+                                    ed.sync_saved_revision(
+                                        &text,
+                                        ed.base_revision() + 1,
+                                        None,
+                                        false,
+                                        true,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }
+                        Err(e) => v.message = Some(e),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.saving {
+            return false;
+        }
+        if !self.editors[1].read(cx).is_dirty() {
+            return true;
+        }
+        self.confirm_close = true;
+        cx.notify();
+        false
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editors[1].read(cx);
+        if self.saving || !editor.is_dirty() {
+            return;
+        }
+        let content = if editor.uses_crlf() {
+            editor.text().replace('\n', "\r\n")
+        } else {
+            editor.text().to_owned()
+        };
+        let Ok(receiver) = self.owner.update(cx, |owner, cx| {
+            let rx = owner
+                .workspace
+                .save_index_document(self.revision.clone(), content.clone());
+            cx.notify();
+            rx
+        }) else {
+            return;
+        };
+        self.saving = true;
+        self.message = None;
+        self.confirm_close = false;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = receiver
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(WORKFLOW_SAVE_ERROR).into()));
+            let _ = weak.update(cx, |view, cx| {
+                view.saving = false;
+                match result {
+                    Ok(revision) => {
+                        view.revision = revision;
+                        view.navigation = Navigation::default();
+                        view.editors[1].update(cx, |editor, cx| {
+                            editor.sync_saved_revision(
+                                &content,
+                                editor.base_revision() + 1,
+                                None,
+                                true,
+                                false,
+                                cx,
+                            )
+                        });
+                        view.message = Some(tr!(WORKFLOW_SAVED).into());
+                    }
+                    Err(e) => view.message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pane(&self, index: usize, title: &'static str, cx: &mut Context<Self>) -> Div {
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
+                    v.editors[index].focus_handle(cx).focus(w, cx);
+                    v.search_pane = index;
+                    v.menu = Some(window_menu::Popup::for_editor(index, event.position));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .border_r_1()
+            .border_color(rgb(theme().border))
+            .child(
+                div()
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.))
+                    .child(elide(format!("{} ({title})", self.revision.path().display())).flex_1())
+                    .when(index == 1, |row| {
+                        row.child(
+                            icon_button(
+                                "restore-index-head",
+                                Icon::Rollback,
+                                tr!(WORKFLOW_RESTORE),
+                            )
+                            .on_click(
+                                cx.listener(|view, _, w, cx| view.execute(Item::Restore, w, cx)),
+                            ),
+                        )
+                    }),
+            )
+            .child(self.editors[index].clone())
+    }
+}
+
+impl MenuHost for IndexWindow {
+    fn active_menu(&mut self) -> &mut Option<window_menu::Popup> {
+        &mut self.menu
+    }
+    fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+        let active = self
+            .editors
+            .iter()
+            .position(|editor| editor.focus_handle(cx).is_focused(w))
+            .unwrap_or(self.search_pane);
+        match item {
+            Item::Save => self.save(cx),
+            Item::Reload => self.reload(cx),
+            Item::Previous | Item::Next => {
+                if let Some(lines) = self.navigation.step(item == Item::Next) {
+                    for (editor, line) in self.editors.iter().zip(lines) {
+                        editor.update(cx, |ed, cx| ed.goto_line(line, w, cx));
+                    }
+                } else {
+                    self.message = Some(tr!(WORKFLOW_NO_HUNKS).into());
+                }
+            }
+            Item::Close => {
+                if self.can_close(cx) {
+                    w.remove_window();
+                }
+            }
+            Item::Head | Item::Index | Item::Working => {
+                self.search_pane = if item == Item::Head {
+                    0
+                } else if item == Item::Index {
+                    1
+                } else {
+                    2
+                };
+                self.editors[self.search_pane].focus_handle(cx).focus(w, cx);
+            }
+            Item::TakeHead | Item::TakeWorking | Item::Restore => {
+                let source = self.editors[if item == Item::TakeWorking { 2 } else { 0 }].read(cx);
+                let text = if item == Item::Restore {
+                    source.text()
+                } else {
+                    source.selected_text()
+                }
+                .to_owned();
+                if item == Item::Restore || !text.is_empty() {
+                    self.editors[1].update(cx, |ed, cx| {
+                        if item == Item::Restore {
+                            ed.replace_draft(&text, w, cx);
+                        } else {
+                            ed.insert_selection(&text, w, cx);
+                        }
+                    });
+                    self.editors[1].focus_handle(cx).focus(w, cx);
+                }
+            }
+            Item::Lines => {
+                let visible = !self.editors[1].read(cx).show_line_numbers();
+                for editor in &self.editors {
+                    editor.update(cx, |ed, cx| ed.set_show_line_numbers(visible, cx));
+                }
+            }
+            Item::Find => {
+                self.search_pane = active;
+                self.find.focus_handle(cx).focus(w, cx);
+            }
+            Item::FindNext => {
+                let query = self.find.read(cx).text().to_owned();
+                self.editors[self.search_pane].update(cx, |ed, cx| {
+                    if let Some(line) = query
+                        .strip_prefix(':')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        ed.goto_line(line, w, cx);
+                    } else if !query.is_empty() {
+                        if ed.matches_query(&query) {
+                            ed.step_find_match(1, w, cx);
+                        } else {
+                            ed.set_find_query(query, false, w, cx);
+                        }
+                    }
+                });
+            }
+            Item::Undo | Item::Redo | Item::Cut | Item::Copy | Item::Paste | Item::SelectAll => {
+                let target = if matches!(item, Item::Copy | Item::SelectAll) {
+                    active
+                } else {
+                    1
+                };
+                self.editors[target].focus_handle(cx).focus(w, cx);
+                item.dispatch_editor(w, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for IndexWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dirty = self.editors[1].read(cx).is_dirty();
+        let root = div()
+            .key_context("IndexWindow")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme().panel))
+            .text_color(rgb(theme().text))
+            .text_size(px(13.))
+            .on_action(cx.listener(|view, _: &SaveFile, _, cx| view.save(cx)))
+            .on_action(cx.listener(|view, _: &Dismiss, w, cx| {
+                if view.menu.take().is_none() {
+                    view.editors[view.search_pane].focus_handle(cx).focus(w, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &workflow::FindNext, w, cx| {
+                view.execute(Item::FindNext, w, cx)
+            }))
+            .on_action(cx.listener(|v, _: &Quit, w, cx| {
+                if v.can_close(cx) {
+                    w.remove_window();
+                }
+            }));
+        window_menu::with_menu(
+            root,
+            self.menu,
+            true,
+            window_menu::Availability {
+                save: dirty && !self.saving,
+                reload: !dirty && !self.saving,
+                take_block: false,
+                edit_text: true,
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .p(px(4.))
+                .gap(px(8.))
+                .child(
+                    command_button("save-index", tr!(COMMON_SAVE), true, dirty && !self.saving)
+                        .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
+                )
+                .child(
+                    icon_button("index-reload", Icon::Reload, tr!(WORKFLOW_RELOAD))
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Reload, w, cx))),
+                )
+                .child(
+                    icon_button(
+                        "index-previous",
+                        Icon::ChevronUp,
+                        tr!(COMMON_PREVIOUS_DIFFERENCE),
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Previous, w, cx))),
+                )
+                .child(
+                    icon_button(
+                        "index-next-change",
+                        Icon::ChevronDown,
+                        tr!(COMMON_NEXT_DIFFERENCE),
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Next, w, cx))),
+                )
+                .child(
+                    text_button("index-take-head", tr!(WORKFLOW_TAKE_HEAD), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::TakeHead, w, cx))),
+                )
+                .child(
+                    text_button("index-take-working", tr!(WORKFLOW_TAKE_WORKING), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::TakeWorking, w, cx))),
+                )
+                .child(
+                    text_button("index-undo", tr!(MENU_UNDO), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Undo, w, cx))),
+                )
+                .child(
+                    text_button("index-redo", tr!(MENU_REDO), false)
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::Redo, w, cx))),
+                )
+                .child(
+                    div()
+                        .key_context("DiffSearch")
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.find.clone()),
+                )
+                .child(
+                    icon_button("index-next", Icon::Search, tr!(WORKFLOW_NEXT))
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::FindNext, w, cx))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.pane(0, tr!(COMMIT_HEAD), cx))
+                .child(self.pane(1, tr!(COMMIT_INDEX), cx))
+                .child(self.pane(2, tr!(COMMIT_WORKING_TREE), cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(8.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.message.clone().unwrap_or_default()),
+                )
+                .when(dirty, |row| row.child(tr!(WORKFLOW_DIRTY)))
+                .when(self.confirm_close, |row| {
+                    row.child(
+                        text_button("discard-index", tr!(WORKFLOW_DISCARD), false)
+                            .on_click(cx.listener(|_, _, w, _| w.remove_window())),
+                    )
+                    .child(
+                        text_button("cancel-index", tr!(COMMON_CANCEL), false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.confirm_close = false;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                }),
+        )
+    }
+}

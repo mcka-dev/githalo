@@ -1,0 +1,691 @@
+use super::commands::{Command, Invoke};
+use super::*;
+actions!(
+    workflow,
+    [FocusDiffSearch, FindNext, NextFile, PreviousFile, FilePopup]
+);
+
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+struct MainMenu(usize);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings());
+}
+
+fn bindings() -> Vec<KeyBinding> {
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let original = Some("GitClient && !WorkflowKeys");
+    let files = Some("WorkingFiles");
+    let profile = Some("WorkflowKeys");
+    let mut keys = vec![
+        KeyBinding::new(&format!("{mod_key}-t"), TriggerPull, original),
+        KeyBinding::new(
+            &format!("{mod_key}-shift-t"),
+            app_menu::TriggerFetch,
+            original,
+        ),
+        KeyBinding::new(&format!("{mod_key}-l"), FocusSearch, original),
+        KeyBinding::new(
+            &format!("{mod_key}-d"),
+            ShowSelectedDiff,
+            Some("(GitClient && !WorkflowKeys) > CommitLog"),
+        ),
+        KeyBinding::new(
+            &format!("{mod_key}-d"),
+            ShowSelectedDiff,
+            Some("HistoryFiles"),
+        ),
+        KeyBinding::new("ctrl-s", SaveFile, Some("IndexWindow")),
+        KeyBinding::new("ctrl-s", SaveFile, Some("Inspector")),
+        KeyBinding::new("escape", Dismiss, Some("Inspector")),
+        KeyBinding::new("ctrl-c", DiffCopy, Some("Inspector")),
+        KeyBinding::new("ctrl-f", FocusDiffSearch, Some("Inspector")),
+        KeyBinding::new("enter", FindNext, Some("DiffSearch")),
+        KeyBinding::new("f3", FindNext, Some("Inspector")),
+        KeyBinding::new("up", PreviousFile, files),
+        KeyBinding::new("down", NextFile, files),
+        KeyBinding::new("f4", Invoke(Command::Show), Some("GitClient")),
+        KeyBinding::new("f5", Invoke(Command::Refresh), Some("GitClient")),
+        KeyBinding::new("ctrl-alt-t", Invoke(Command::Index), files),
+        KeyBinding::new("shift-f10", FilePopup, files),
+        KeyBinding::new("shift-f10", FilePopup, Some("BranchesTree")),
+        KeyBinding::new("shift-f10", FilePopup, Some("HistoryFiles")),
+        KeyBinding::new("shift-f10", FilePopup, Some("CommitLog")),
+        KeyBinding::new("shift-f10", FilePopup, Some("RepositoryRow")),
+        KeyBinding::new("up", PreviousFile, Some("HistoryFiles")),
+        KeyBinding::new("down", NextFile, Some("HistoryFiles")),
+    ];
+    for (context, bindings) in [
+        (
+            profile,
+            &[
+                ("ctrl-l", Command::Log),
+                ("f7", Command::NewBranch),
+                ("alt-pagedown", Command::Pull),
+                ("alt-pageup", Command::Push),
+                ("alt-enter", Command::RepoSettings),
+            ][..],
+        ),
+        (
+            Some("WorkflowKeys > WorkingFiles"),
+            &[
+                ("ctrl-t", Command::Stage),
+                ("ctrl-shift-t", Command::Unstage),
+                ("ctrl-shift-l", Command::Blame),
+                ("ctrl-z", Command::Discard),
+                ("ctrl-i", Command::Ignore),
+                ("enter", Command::Open),
+                ("delete", Command::Delete),
+                ("f2", Command::Rename),
+                ("alt-insert", Command::CopyPath),
+                ("alt-shift-insert", Command::CopyRelative),
+            ][..],
+        ),
+        (
+            Some("WorkflowKeys > HistoryFiles"),
+            &[
+                ("ctrl-shift-l", Command::Blame),
+                ("alt-insert", Command::CopyPath),
+                ("alt-shift-insert", Command::CopyRelative),
+                ("enter", Command::Show),
+            ][..],
+        ),
+        (
+            Some("WorkflowKeys > CommitLog"),
+            &[("ctrl-r", Command::ResetCommit)][..],
+        ),
+        (
+            Some("WorkflowKeys > BranchesTree"),
+            &[
+                ("ctrl-g", Command::Checkout),
+                ("ctrl-m", Command::Merge),
+                ("ctrl-d", Command::Rebase),
+                ("ctrl-r", Command::Reset),
+                ("ctrl-c", Command::CopyBranch),
+            ][..],
+        ),
+    ] {
+        keys.extend(
+            bindings
+                .iter()
+                .map(|&(key, c)| KeyBinding::new(key, Invoke(c), context)),
+        );
+    }
+    #[cfg(windows)]
+    {
+        keys.push(KeyBinding::new("f10", MainMenu(0), Some("GitClient")));
+        for (i, key) in [
+            "alt-r", "alt-e", "alt-v", "alt-m", "alt-l", "alt-b", "alt-q", "alt-t", "alt-i",
+            "alt-w", "alt-h",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            keys.push(KeyBinding::new(key, MainMenu(i), Some("GitClient")));
+        }
+    }
+    keys
+}
+
+fn files_height(preferred: Pixels, height: Pixels, scale: f32) -> Pixels {
+    preferred.min((height - px(352. * scale)).max(px(160.)))
+}
+
+impl DesktopView {
+    #[cfg(windows)]
+    pub(super) fn step_main_menu(&self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Menu {
+            kind: MenuKind::Application(menu),
+            ..
+        }) = &self.overlay
+        {
+            let names = self.menu_titles.borrow();
+            if let Some(i) = names.iter().position(|name| name == &menu.name) {
+                let next = (i + if forward { 1 } else { names.len() - 1 }) % names.len();
+                w.dispatch_action(Box::new(MainMenu(next)), cx);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    pub(super) fn application_bar(&self, _: &mut Context<Self>) -> Option<Div> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub(super) fn application_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let names = self.menu_titles.borrow();
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .h(px(28.))
+                .px(px(6.))
+                .border_b_1()
+                .border_color(rgb(theme().border))
+                .bg(rgb(theme().panel))
+                .children(names.iter().enumerate().map(|(i, name)| {
+                    div()
+                        .id(("app-menu", i))
+                        .role(Role::Button)
+                        .aria_label(name.clone())
+                        .tab_index(0)
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .when(matches!(&self.overlay,Some(Overlay::Menu{kind:MenuKind::Application(menu),..}) if menu.name==*name),|s|s.bg(rgb(theme().active)))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .focus_visible(|s| s.bg(rgb(theme().active)))
+                        .child(name.clone())
+                        .on_click(
+                            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                                if let Some(menu) =
+                                    cx.get_menus().and_then(|menus| menus.into_iter().nth(i))
+                                {
+                                    view.open_menu(
+                                        MenuKind::Application(Rc::new(menu)),
+                                        gpui::point(event.position().x,px(28.)),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                }))
+                .child(div().flex_1().min_w_0())
+                .when_some(self.workspace.active_branch(),|bar,branch|bar.child(
+                    div().id("current-branch").role(Role::Button).aria_label(branch.to_owned()).tab_index(0)
+                    .min_w_0().flex().items_center().gap(px(4.)).px(px(6.)).rounded(px(4.)).hover(|s|s.bg(rgb(theme().hover)))
+                    .child(icon(Icon::Branch,theme().brand)).child(elide(branch.to_owned()))
+                    .on_click(cx.listener(|v,e:&gpui::ClickEvent,w,cx|v.open_branches(e.position(),w,cx)))
+                ))
+                .child(icon_button("workflow-repos",Icon::Repositories,tr!(ACTION_SWITCH_REPOSITORY)).on_click(cx.listener(|v,_,w,cx|v.toggle_toolbar_picker(PickerKind::Repositories,w,cx))))
+                .child(icon_button("workflow-more",Icon::More,tr!(WORKFLOW_MORE)).on_click(cx.listener(|v,_,w,cx|v.toggle_toolbar_picker(PickerKind::Actions,w,cx)))),
+        )
+    }
+
+    pub(super) fn attach_workflow_actions(
+        &self,
+        root: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let root = root
+            .on_action(cx.listener(|v, a: &Invoke, w, cx| {
+                let c = match a.0 {
+                    Command::Log if v.branches_ui.focus.contains_focused(w, cx) => {
+                        Command::BranchLog
+                    }
+                    Command::Push if v.branches_ui.focus.contains_focused(w, cx) => {
+                        Command::BranchPush
+                    }
+                    Command::Log if v.history_file_focus.contains_focused(w, cx) => {
+                        Command::HistoryLog
+                    }
+                    Command::Log if !v.working_focus.contains_focused(w, cx) => Command::RepoLog,
+                    c => c,
+                };
+                v.run_workflow(c, w, cx)
+            }))
+            .on_action(cx.listener(|v, _: &NextFile, w, cx| v.move_selected_file(true, w, cx)))
+            .on_action(cx.listener(|v, _: &PreviousFile, w, cx| v.move_selected_file(false, w, cx)))
+            .on_action(cx.listener(|v, _: &FilePopup, w, cx| {
+                if v.overlay.is_some() {
+                    return;
+                }
+                let anchor = gpui::point(px(300.), px(180.));
+                if v.branches_ui.focus.contains_focused(w, cx) {
+                    if let Some(kind) = v.selected_branch_menu() {
+                        v.open_menu(kind, anchor, w, cx);
+                    }
+                } else if v.workspace.panel == Panel::Repositories {
+                    if let Some(kind) =
+                        v.selected_history_menu(v.history_file_focus.contains_focused(w, cx))
+                    {
+                        v.open_menu(kind, anchor, w, cx);
+                    }
+                } else if v.working_focus.contains_focused(w, cx)
+                    && let Some((side, path)) = v.workspace.daily.selection.clone()
+                    && let Some(snapshot) = v.workspace.daily.changes.clone()
+                {
+                    v.open_menu(
+                        MenuKind::WorkingChange(daily::WorkingChangeMenuTarget::File {
+                            snapshot,
+                            side,
+                            path,
+                            check_state: None,
+                        }),
+                        anchor,
+                        w,
+                        cx,
+                    );
+                }
+            }));
+        #[cfg(windows)]
+        let root = root.on_action(cx.listener(|v, a: &MainMenu, w, cx| {
+            if v.overlay.is_some() && !matches!(v.overlay, Some(Overlay::Menu { .. })) {
+                return;
+            }
+            if let Some(menu) = cx.get_menus().and_then(|menus| menus.into_iter().nth(a.0)) {
+                let left = v
+                    .menu_titles
+                    .borrow()
+                    .iter()
+                    .take(a.0)
+                    .map(|name| name.len() as f32 * 7. + 16.)
+                    .sum::<f32>();
+                v.open_menu(
+                    MenuKind::Application(Rc::new(menu)),
+                    gpui::point(px(left), px(28.)),
+                    w,
+                    cx,
+                );
+            }
+        }));
+        root
+    }
+
+    fn move_selected_file(&mut self, forward: bool, w: &Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if self.history_file_focus.contains_focused(w, cx) {
+            self.navigate_commit_file(forward, cx);
+        } else if self.working_focus.contains_focused(w, cx) {
+            self.move_working_selection(forward, cx);
+        }
+    }
+
+    pub(super) fn navigate_change(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if self.working_patch_open() {
+            self.jump_working_diff_block(delta, cx);
+        } else if self.workspace.panel == Panel::Repositories {
+            self.jump_commit_diff_block(delta, cx);
+        }
+    }
+
+    pub(super) fn working_layout(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let scale = self.ui_scale as f32 / 100.;
+        let top = files_height(self.working_files_height, height, scale);
+        let dock = (width * 0.33).clamp(px(304. * scale), px(520. * scale));
+        let journal = (height * 0.18).clamp(px(100. * scale), px(220. * scale));
+        let top = if self.graph_worktree {
+            top.max(height * 0.45).min(height * 0.62)
+        } else {
+            top.min((height - journal - px(265. * scale)).max(px(148. * scale)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .h(top)
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(if self.graph_worktree {
+                        self.log(width - dock, cx)
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.commit_panel(cx))
+                    })
+                    .when(self.graph_worktree, |row| {
+                        row.child(
+                            div()
+                                .id("workflow-composer")
+                                .w(dock)
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .border_l_1()
+                                .border_color(rgb(theme().border))
+                                .child(self.commit_composer(cx))
+                                .child(self.commit_panel(cx)),
+                        )
+                    }),
+            )
+            .child(horizontal_splitter("working-files-size").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        view.working_files_height = px(300.);
+                        view.save_preferences();
+                        cx.notify();
+                    } else {
+                        view.working_files_drag = Some((event.position.y, top));
+                    }
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(self.working_patch(width, cx))
+            .when(!self.graph_worktree, |body| {
+                body.child(
+                    div()
+                        .id("working-journal")
+                        .h(journal)
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(rgb(theme().border))
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(4.))
+                                .text_color(rgb(theme().muted))
+                                .child(tr!(WORKFLOW_JOURNAL)),
+                        )
+                        .child(self.log(width, cx)),
+                )
+            })
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn application_items(
+    view: &DesktopView,
+    menu: &gpui::OwnedMenu,
+    cx: &mut Context<DesktopView>,
+) -> Vec<AnyElement> {
+    use gpui::OwnedMenuItem::*;
+    menu.items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let id = ("app-command", i);
+            match item {
+                Separator => Some(overlay::menu_rule()),
+                Submenu(child) if !child.disabled => {
+                    let child = Rc::new(child.clone());
+                    Some(overlay::menu_item(
+                        id,
+                        format!("{}  ›", child.name),
+                        None,
+                        cx,
+                        move |v, e, w, cx| {
+                            v.open_menu(MenuKind::Application(child.clone()), e.position(), w, cx);
+                        },
+                    ))
+                }
+                Action {
+                    name,
+                    action,
+                    checked,
+                    disabled: false,
+                    ..
+                } => {
+                    let label = if *checked {
+                        format!("✓ {name}")
+                    } else {
+                        name.clone()
+                    };
+                    if let Some(cmd) = action.as_any().downcast_ref::<Invoke>() {
+                        return Some(view.application_command(label.into(), cmd.0, cx));
+                    }
+                    let hint = app_menu::shortcut_hint(action.as_ref(), view.workflow_keys);
+                    let action = action.boxed_clone();
+                    Some(branches::menu_item_shortcut(
+                        id,
+                        label,
+                        hint,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            w.dispatch_action(action.boxed_clone(), cx);
+                        },
+                    ))
+                }
+                Action { name, .. } => Some(super::commands::disabled_item(
+                    id,
+                    name.clone().into(),
+                    "",
+                    false,
+                )),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn file_and_branch_bindings_have_one_target_in_combined_menu_map() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let mut keys = app_menu::bindings();
+        keys.extend(bindings());
+        let map = Keymap::new(keys);
+        for (focus, key, command) in [
+            ("BranchesTree", "ctrl-g", Command::Checkout),
+            ("BranchesTree", "ctrl-m", Command::Merge),
+            ("BranchesTree", "ctrl-d", Command::Rebase),
+            ("BranchesTree", "ctrl-r", Command::Reset),
+            ("CommitLog", "ctrl-r", Command::ResetCommit),
+            ("BranchesTree", "ctrl-c", Command::CopyBranch),
+            ("WorkingFiles", "ctrl-i", Command::Ignore),
+            ("WorkingFiles", "ctrl-z", Command::Discard),
+            ("WorkingFiles", "ctrl-shift-l", Command::Blame),
+            ("WorkingFiles", "delete", Command::Delete),
+            ("WorkingFiles", "f2", Command::Rename),
+            ("WorkingFiles", "alt-insert", Command::CopyPath),
+            ("WorkingFiles", "alt-shift-insert", Command::CopyRelative),
+        ] {
+            for target in [focus, "TextField", "CodeEditor", "CommitMessageInput"] {
+                let matched = map
+                    .bindings_for_input(
+                        &[Keystroke::parse(key).unwrap()],
+                        &[
+                            KeyContext::parse("GitClient WorkflowKeys").unwrap(),
+                            KeyContext::parse(target).unwrap(),
+                        ],
+                    )
+                    .0;
+                if target == focus {
+                    assert_eq!(matched.len(), 1, "{key}");
+                    assert_eq!(
+                        matched[0].action().as_any().downcast_ref::<Invoke>(),
+                        Some(&Invoke(command)),
+                        "{key}"
+                    );
+                } else {
+                    assert!(
+                        matched.iter().all(|m| !m.action().as_any().is::<Invoke>()),
+                        "{key} in {target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_main_menu_accelerators_select_the_expected_menu() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(bindings());
+        for (i, key) in [
+            "alt-r", "alt-e", "alt-v", "alt-m", "alt-l", "alt-b", "alt-q", "alt-t", "alt-i",
+            "alt-w", "alt-h",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let matched = map
+                .bindings_for_input(
+                    &[Keystroke::parse(key).unwrap()],
+                    &[KeyContext::parse("GitClient").unwrap()],
+                )
+                .0;
+            assert_eq!(
+                matched[0].action().as_any().downcast_ref::<MainMenu>(),
+                Some(&MainMenu(i))
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn file_shortcuts_never_dispatch_remote_operations_in_workflow_mode() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(bindings());
+        let resolve = |key: &str, profile: &str, focus: &str| {
+            let stack = [
+                KeyContext::parse(profile).unwrap(),
+                KeyContext::parse(focus).unwrap(),
+            ];
+            map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack)
+                .0
+        };
+        let profile = "GitClient WorkflowKeys";
+        for key in ["ctrl-t", "ctrl-shift-t"] {
+            let matched = resolve(key, profile, "WorkingFiles");
+            assert_eq!(matched.len(), 1);
+            assert_eq!(
+                matched[0].action().as_any().downcast_ref::<Invoke>(),
+                Some(&Invoke(if key == "ctrl-t" {
+                    Command::Stage
+                } else {
+                    Command::Unstage
+                }))
+            );
+            assert!(resolve(key, profile, "CommitMessageInput").is_empty());
+        }
+        assert!(
+            resolve("ctrl-t", "GitClient", "WorkingFiles")[0]
+                .action()
+                .as_any()
+                .is::<TriggerPull>()
+        );
+        assert_eq!(
+            resolve("ctrl-l", profile, "WorkingFiles")[0]
+                .action()
+                .as_any()
+                .downcast_ref::<Invoke>(),
+            Some(&Invoke(Command::Log))
+        );
+        assert!(
+            resolve("ctrl-l", "GitClient", "WorkingFiles")[0]
+                .action()
+                .as_any()
+                .is::<FocusSearch>()
+        );
+    }
+    #[test]
+    fn popup_and_history_navigation_follow_the_focused_pane() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(bindings());
+        let resolve = |key: &str, focus: &str| {
+            map.bindings_for_input(
+                &[Keystroke::parse(key).unwrap()],
+                &[
+                    KeyContext::parse("GitClient WorkflowKeys").unwrap(),
+                    KeyContext::parse(focus).unwrap(),
+                ],
+            )
+            .0
+        };
+        for focus in [
+            "WorkingFiles",
+            "BranchesTree",
+            "HistoryFiles",
+            "CommitLog",
+            "RepositoryRow",
+        ] {
+            let matched = resolve("shift-f10", focus);
+            assert_eq!(matched.len(), 1, "{focus}");
+            assert!(matched[0].action().as_any().is::<FilePopup>());
+        }
+        for focus in ["TextField", "CommitMessageInput", "CodeEditor"] {
+            assert!(resolve("shift-f10", focus).is_empty());
+        }
+        assert!(
+            resolve("up", "HistoryFiles")[0]
+                .action()
+                .as_any()
+                .is::<PreviousFile>()
+        );
+        assert!(
+            resolve("down", "HistoryFiles")[0]
+                .action()
+                .as_any()
+                .is::<NextFile>()
+        );
+        let diff = if cfg!(target_os = "macos") {
+            "cmd-d"
+        } else {
+            "ctrl-d"
+        };
+        for focus in ["CommitLog", "HistoryFiles"] {
+            let matched = map
+                .bindings_for_input(
+                    &[Keystroke::parse(diff).unwrap()],
+                    &[
+                        KeyContext::parse("GitClient").unwrap(),
+                        KeyContext::parse(focus).unwrap(),
+                    ],
+                )
+                .0;
+            assert_eq!(matched.len(), 1);
+            assert!(matched[0].action().as_any().is::<ShowSelectedDiff>());
+        }
+        assert!(
+            resolve(diff, "HistoryFiles")[0]
+                .action()
+                .as_any()
+                .is::<ShowSelectedDiff>()
+        );
+        assert!(resolve(diff, "CommitLog").is_empty());
+    }
+
+    #[test]
+    fn branch_actions_are_scoped_to_the_workflow_tree() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(bindings());
+        for key in ["ctrl-g", "ctrl-m", "ctrl-d"] {
+            let key = [Keystroke::parse(key).unwrap()];
+            let count = |root: &str, focus: &str| {
+                map.bindings_for_input(
+                    &key,
+                    &[
+                        KeyContext::parse(root).unwrap(),
+                        KeyContext::parse(focus).unwrap(),
+                    ],
+                )
+                .0
+                .len()
+            };
+            assert_eq!(count("GitClient WorkflowKeys", "BranchesTree"), 1);
+            assert_eq!(count("GitClient", "BranchesTree"), 0);
+            assert_eq!(count("GitClient WorkflowKeys", "TextField"), 0);
+        }
+    }
+
+    #[test]
+    fn short_windows_reserve_space_for_diff_without_losing_preference() {
+        assert_eq!(files_height(px(800.), px(640.), 1.), px(288.));
+        assert_eq!(files_height(px(800.), px(1300.), 1.), px(800.));
+        assert_eq!(files_height(px(900.), px(1280.), 2.), px(576.));
+    }
+}

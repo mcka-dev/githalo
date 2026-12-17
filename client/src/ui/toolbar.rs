@@ -234,6 +234,7 @@ impl DesktopView {
                 query,
                 self.active_worktree().is_some(),
                 self.update_menu_label(),
+                self.workflow_keys,
             ))
         };
         let count = rows.len();
@@ -648,25 +649,25 @@ mod tests {
 
     #[test]
     fn action_menu_has_scoped_defaults_and_keeps_other_commands_searchable() {
-        let defaults = actions::action_rows("", true, None);
+        let defaults = actions::action_rows("", true, None, false);
         assert!(matches!(defaults.as_slice(), [first, _, _, _, last]
             if matches!(first.command(), ToolbarAction::NewBranch) && matches!(last.command(), ToolbarAction::OpenSettings)));
-        let empty_workspace = actions::action_rows("", false, None);
+        let empty_workspace = actions::action_rows("", false, None, false);
         assert!(matches!(empty_workspace.as_slice(), [first, _, _, last]
             if matches!(first.command(), ToolbarAction::AddLocalRepo) && matches!(last.command(), ToolbarAction::OpenSettings)));
-        assert!(actions::action_rows("push", false, None).is_empty());
+        assert!(actions::action_rows("push", false, None, false).is_empty());
         assert!(
-            actions::action_rows("REMOTE", true, None)
+            actions::action_rows("REMOTE", true, None, true)
                 .iter()
                 .any(|e| matches!(e.command(), ToolbarAction::ManageRemotes))
         );
         assert!(
-            actions::action_rows("切换仓库", true, None)
+            actions::action_rows("switch repo", true, None, true)
                 .iter()
                 .any(|e| matches!(e.command(), ToolbarAction::ChooseRepository))
         );
         assert!(
-            actions::action_rows("", true, Some("v1.0".into()))
+            actions::action_rows("", true, Some("v1.0".into()), false)
                 .iter()
                 .any(|e| matches!(e.command(), ToolbarAction::CheckForUpdates))
         );

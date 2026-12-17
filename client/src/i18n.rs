@@ -1,7 +1,6 @@
 //! Compiled UI messages, locale selection and preference persistence.
 //!
-//! By default the application follows the host OS language: Chinese locales resolve to
-//! [`Locale::ZhCn`], and all other locales resolve to [`Locale::EnUs`].
+//! Unsupported system locales and legacy language settings fall back to English.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +34,6 @@ macro_rules! define_languages {
             fn from_language(primary: &str) -> Self {
                 match primary {
                     $($key => Self::$variant,)+
-                    "chinese" => Self::ZhCn,
                     _ => Self::EnUs,
                 }
             }
@@ -102,7 +100,7 @@ pub fn current_locale() -> Locale {
 /// Used for compact layout measurements only. Text comes from the catalog.
 #[inline]
 pub fn is_zh() -> bool {
-    current_locale() == Locale::ZhCn
+    current_locale().tag().starts_with("zh-")
 }
 
 pub fn set_locale(locale: Locale) {
@@ -441,6 +439,10 @@ pub type NestedOrderHolds = BTreeMap<i64, BTreeMap<i64, u64>>;
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
+    pub start_working_tree: bool,
+    pub workflow_keys: bool,
+    pub show_workflow_toolbar: bool,
+    pub working_files_height: u16,
     pub language: LanguagePreference,
     pub theme: ThemePreference,
     pub ui_scale: u16,
@@ -595,7 +597,11 @@ impl Default for AppPreferences {
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_show_toc: true,
-            auto_check_updates: true,
+            start_working_tree: false,
+            workflow_keys: cfg!(windows),
+            show_workflow_toolbar: true,
+            working_files_height: 300,
+            auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
             last_update_check_epoch: 0,
@@ -765,6 +771,14 @@ impl AppPreferences {
                     prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
+                "start_working_tree" => prefs.start_working_tree = parse_bool(value),
+                "workflow_keys" => prefs.workflow_keys = parse_bool(value),
+                "show_workflow_toolbar" => prefs.show_workflow_toolbar = parse_bool(value),
+                "working_files_height" => {
+                    if let Ok(height) = value.parse::<u16>() {
+                        prefs.working_files_height = height.clamp(160, 900);
+                    }
+                }
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
                 "auto_fetch_interval" => {
                     prefs.auto_fetch_interval = AutoFetchInterval::from_key(value);
@@ -962,6 +976,10 @@ impl AppPreferences {
             self.proxy_apply_to_updates,
             encode_pref_value(&self.default_clone_dir),
         );
+        content.push_str(&format!(
+            "start_working_tree={}\nworkflow_keys={}\nworking_files_height={}\nshow_workflow_toolbar={}\n",
+            self.start_working_tree, self.workflow_keys, self.working_files_height, self.show_workflow_toolbar,
+        ));
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
@@ -1144,10 +1162,10 @@ mod tests {
 
     #[test]
     fn locale_hints_recognize_supported_languages_and_fall_back_to_english() {
-        assert_eq!(parse_locale_hint("zh_CN.UTF-8"), Some(Locale::ZhCn));
-        assert_eq!(parse_locale_hint("zh-Hans-CN"), Some(Locale::ZhCn));
-        assert_eq!(parse_locale_hint("zh-Hant-TW"), Some(Locale::ZhCn));
-        assert_eq!(parse_locale_hint("zh"), Some(Locale::ZhCn));
+        assert_eq!(parse_locale_hint("zh_CN.UTF-8"), Some(Locale::EnUs));
+        assert_eq!(parse_locale_hint("zh-Hans-CN"), Some(Locale::EnUs));
+        assert_eq!(parse_locale_hint("zh-Hant-TW"), Some(Locale::EnUs));
+        assert_eq!(parse_locale_hint("zh"), Some(Locale::EnUs));
         assert_eq!(parse_locale_hint("en_US.UTF-8"), Some(Locale::EnUs));
         assert_eq!(parse_locale_hint("qaa-ZZ"), Some(Locale::EnUs));
         assert_eq!(parse_locale_hint("qaa_ZZ"), Some(Locale::EnUs));
@@ -1166,7 +1184,7 @@ mod tests {
         }
         assert_eq!(
             LanguagePreference::from_key("chinese"),
-            LanguagePreference::ZhCn
+            LanguagePreference::EnUs
         );
         assert_eq!(
             LanguagePreference::from_key("English"),
@@ -1263,6 +1281,10 @@ mod tests {
             show_changes_to_parents: true,
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_show_toc: false,
+            start_working_tree: true,
+            workflow_keys: true,
+            show_workflow_toolbar: false,
+            working_files_height: 360,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,

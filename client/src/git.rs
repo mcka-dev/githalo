@@ -450,7 +450,7 @@ struct ResolvedRepoDirs {
 }
 
 fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
-    // Keep the zero-process native fast path. For WSL, run hidden Linux Git
+    // Check native paths without spawning Git. For WSL, run hidden Linux Git
     // first: probing an unavailable UNC share can invoke the system installer.
     if !(cfg!(windows) && crate::wsl::is_wsl_path(root)) {
         if fs::symlink_metadata(root).is_err() {
@@ -463,36 +463,27 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
 
     let root_bytes = root.as_os_str().as_encoded_bytes();
     if !root_bytes.contains(&b'\n') && !root_bytes.contains(&b'\r') {
+        // Older Git prints an unknown --path-format flag as output without failing.
         let output = checked(
             git_command(root).args([
                 "rev-parse",
-                "--path-format=absolute",
                 "--show-toplevel",
                 "--git-common-dir",
-                "--git-dir",
+                "--absolute-git-dir",
             ]),
             tr!(GIT_CANNOT_ACCESS_GIT_WORKTREE),
         )?;
         let strip_cr = cfg!(windows) && !crate::wsl::is_wsl_path(root);
         if let Some(lines) = split_exact_lines::<3>(&output, strip_cr) {
-            let actual_root = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[0])?,
-            ))?;
+            let actual_root = canonical_git_path(root, lines[0])?;
             if actual_root != root {
                 return Err(tr_format!(
                     GitWorktreeRootChanged,
                     actual_root = actual_root.display()
                 ));
             }
-            let common_dir = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[1])?,
-            ))?;
-            let git_dir = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[2])?,
-            ))?;
+            let common_dir = canonical_git_path(root, lines[1])?;
+            let git_dir = canonical_git_path(root, lines[2])?;
             return Ok(ResolvedRepoDirs {
                 git_dir,
                 common_dir,
@@ -505,7 +496,7 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
     let common_dir = canonical_path_for(
         root,
         &checked(
-            read_command(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+            read_command(root).args(["rev-parse", "--git-common-dir"]),
             tr!(GIT_FAILED_READ_COMMON_GIT_DIRECTORY),
         )?,
     )?;
@@ -1038,9 +1029,20 @@ pub(crate) fn canonical_path_for(context_path: &Path, output: &[u8]) -> Result<P
     } else {
         line_content(output)?
     };
+    canonical_git_path(context_path, line)
+}
+
+fn canonical_git_path(context_path: &Path, line: &[u8]) -> Result<PathBuf, String> {
+    if line.is_empty() {
+        return Err(tr!(GIT_RETURNED_INVALID_OUTPUT).into());
+    }
     let raw = os_string(line)?;
     let path = crate::platform::resolve_git_output_path(context_path, &raw);
-    canonicalize(&path)
+    if path.is_absolute() {
+        canonicalize(&path)
+    } else {
+        canonicalize(&context_path.join(path))
+    }
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, String> {

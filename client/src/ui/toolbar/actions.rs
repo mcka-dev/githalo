@@ -252,6 +252,7 @@ pub(super) fn action_rows(
     query: &str,
     has_repo: bool,
     update_label: Option<String>,
+    workflow_keys: bool,
 ) -> Vec<PickerRow> {
     use ToolbarAction::*;
     let normalized = query.to_lowercase();
@@ -341,13 +342,21 @@ pub(super) fn action_rows(
             Fetch,
             Icon::Refresh,
             msg::ACTION_FETCH_REMOTE_UPDATES,
-            key_label("⇧⌘T", "Ctrl+Shift+T"),
+            if workflow_keys {
+                ""
+            } else {
+                key_label("⇧⌘T", "Ctrl+Shift+T")
+            },
         );
         add(
             Pull,
             Icon::Download,
             msg::ACTION_PULL_CURRENT_BRANCH,
-            key_label("⌘T", "Ctrl+T"),
+            if workflow_keys {
+                "Alt+PgDn"
+            } else {
+                key_label("⌘T", "Ctrl+T")
+            },
         );
         add(
             Push,

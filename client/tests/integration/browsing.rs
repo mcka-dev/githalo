@@ -97,6 +97,10 @@ fn root_commit_displays_an_added_file_diff() {
         .find(|commit| commit.parents.is_empty())
         .unwrap();
     let file = changed_file(&root, &commit.oid, "README.md");
+    let view =
+        history::changes_for_display(&root, std::slice::from_ref(&commit.oid), false).unwrap();
+    assert!(view.missing_parent.is_none());
+    assert!(view.bundle.files.contains(&file));
     assert_eq!(file.status, "A");
     assert_eq!(file.previous_path, None);
     let diff = history::file_diff(&root, &commit.oid, &file).unwrap();
@@ -407,7 +411,70 @@ fn single_commit_read_preserves_paths_and_rejects_missing_shallow_parents() {
         run_git(&shallow, &["rev-parse", "--is-shallow-repository"]),
         "true"
     );
-    assert!(history::changed_files_for_commits(&shallow, &[oid]).is_err());
+    let selection = std::slice::from_ref(&oid);
+    assert!(history::changed_files_for_commits(&shallow, selection).is_err());
+    let view = history::changes_for_display(&shallow, selection, false).unwrap();
+    assert_eq!(
+        view.missing_parent,
+        Some(history::MissingCommitParent {
+            oid: run_git(&root, &["rev-parse", "HEAD^"]),
+            shallow: true,
+        })
+    );
+    assert_eq!(view.bundle.bodies, one.bodies);
+    assert!(view.bundle.files.is_empty());
+
+    let linked = directory.path().join("linked");
+    run_git(
+        &shallow,
+        &["worktree", "add", "--detach", "../linked", &oid],
+    );
+    let linked_view = history::changes_for_display(&linked, selection, false).unwrap();
+    assert_eq!(linked_view.missing_parent, view.missing_parent);
+}
+
+#[test]
+fn missing_parent_object_in_complete_clone_is_not_a_shallow_boundary() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    run_git(root, &["init"]);
+    run_git(
+        root,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Parent",
+        ],
+    );
+    let parent = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(
+        root,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Child\n\nBody",
+        ],
+    );
+    let child = run_git(root, &["rev-parse", "HEAD"]);
+    let (fanout, name) = parent.split_at(2);
+    fs::remove_file(root.join(".git").join("objects").join(fanout).join(name)).unwrap();
+
+    let view = history::changes_for_display(root, std::slice::from_ref(&child), false).unwrap();
+    assert_eq!(
+        view.missing_parent,
+        Some(history::MissingCommitParent {
+            oid: parent,
+            shallow: false
+        })
+    );
+    assert_eq!(view.bundle.bodies[&child], "Body");
+    assert!(view.bundle.files.is_empty());
 }
 
 #[test]

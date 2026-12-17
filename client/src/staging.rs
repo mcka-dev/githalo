@@ -1,6 +1,8 @@
 //! Working tree and index changes, bound to the checkout that produced the preview.
 
 mod commit;
+mod editor;
+pub use editor::{CompareDocument, DraftBlock, IndexDocument, IndexRevision, compare_drafts};
 mod patch;
 
 pub use commit::{
@@ -371,21 +373,7 @@ pub fn apply_diff_block_to_index(
         let paths: BTreeSet<&Path> = [path.as_path()].into_iter().collect();
         repo.set_paths(&index, &Entries::new(), &paths)?;
     } else {
-        let oid_out = checked_input(
-            repo.command(Some(&index))
-                .args(["hash-object", "-w", "--stdin"]),
-            &updated_bytes,
-            tr!(STAGING_FAILED_WRITE_UPDATED_INDEX_OBJECT),
-        )?;
-        let new_oid = object_id(line(&oid_out)?)?;
-        let mut entry_data = Vec::new();
-        write_entry(&mut entry_data, &mode, &new_oid, 0, path);
-        checked_input(
-            repo.command(Some(&index))
-                .args(["update-index", "-z", "--index-info"]),
-            &entry_data,
-            tr!(STAGING_FAILED_UPDATE_INDEX_ENTRY_SELECTED_HUNK),
-        )?;
+        editor::write_blob(&repo, &index, path, &mode, &updated_bytes)?;
     }
 
     let after = repo.entries(Some(&index))?;

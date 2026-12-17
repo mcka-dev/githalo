@@ -204,7 +204,10 @@ fn all_shipped_catalogs_are_complete_for_both_shortcut_styles() {
     for mac in [true, false] {
         let catalogs = locales::load(Path::new("locales"), mac).unwrap();
         let base = &catalogs[locales::BASE];
-        assert!(catalogs.contains_key("zh-CN"));
+        assert_eq!(
+            catalogs.keys().map(String::as_str).collect::<Vec<_>>(),
+            [locales::BASE]
+        );
         for (tag, catalog) in &catalogs {
             let missing = locales::validate(base, catalog).unwrap();
             assert!(missing.is_empty(), "{tag} is missing {missing:?}");

@@ -1,0 +1,899 @@
+use super::*;
+use Command::*;
+use githalo::staging::{ChangeKind, ChangesSnapshot, DiffSide, FileChange};
+use gpui::SharedString;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Pull,
+    Sync,
+    Push,
+    PushTo,
+    Commit,
+    Stage,
+    Index,
+    Unstage,
+    Discard,
+    Clean,
+    SaveStash,
+    ApplyStash,
+    StashSelection,
+    Log,
+    Blame,
+    Investigate,
+    Flow,
+    Merge,
+    Rebase,
+    Checkout,
+    Reset,
+    Pick,
+    Revert,
+    Show,
+    Open,
+    OpenFile,
+    Reveal,
+    Edit,
+    SetExec,
+    UnsetExec,
+    Rename,
+    Conflict,
+    Resolve,
+    Ignore,
+    Assume,
+    Skip,
+    Remove,
+    Delete,
+    CopyName,
+    CopyPath,
+    CopyRelative,
+    Directory,
+    Root,
+    Review,
+    Switch,
+    Refresh,
+    NewBranch,
+    Fetch,
+    Shelve,
+    CopyBranch,
+    BranchLog,
+    BranchPush,
+    RepoLog,
+    HistoryLog,
+    ResetCommit,
+    RepoSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+pub(super) struct Invoke(pub(super) Command);
+
+impl Command {
+    fn descriptor(self) -> (&'static str, Icon, &'static str) {
+        match self {
+            Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray, "Alt+PgDn"),
+            Sync => (tr!(WORKFLOW_SYNC), Icon::Refresh, "Ctrl+Y"),
+            Push => (tr!(WORKFLOW_PUSH), Icon::Upload, "Alt+PgUp"),
+            PushTo => (tr!(WORKFLOW_PUSH_TO), Icon::Upload, "Alt+Shift+PgUp"),
+            Commit => (tr!(WORKFLOW_COMMIT), Icon::Stack, "Ctrl+K"),
+            Stage => (tr!(WORKFLOW_STAGE), Icon::DiffApplyRight, "Ctrl+T"),
+            Index => (tr!(WORKFLOW_INDEX), Icon::Compare, "Ctrl+Alt+T"),
+            Unstage => (tr!(WORKFLOW_UNSTAGE), Icon::DiffApplyLeft, "Ctrl+Shift+T"),
+            Discard => (tr!(WORKFLOW_DISCARD_FILE), Icon::Rollback, "Ctrl+Z"),
+            Clean => (tr!(CLEAN_TITLE), Icon::Rollback, ""),
+            SaveStash => (tr!(WORKFLOW_STASH), Icon::Shelve, ""),
+            ApplyStash => (tr!(WORKFLOW_APPLY), Icon::Stack, ""),
+            StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::Shelve, ""),
+            Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock, "Ctrl+L"),
+            Blame => (tr!(WORKFLOW_BLAME), Icon::ListTree, "Ctrl+Shift+L"),
+            Investigate => (tr!(WORKFLOW_INVESTIGATE), Icon::Search, "Ctrl+Alt+Shift+L"),
+            Flow => (tr!(WORKFLOW_FLOW), Icon::Branch, ""),
+            Merge => (tr!(WORKFLOW_MERGE), Icon::Branch, "Ctrl+M"),
+            Rebase => (tr!(WORKFLOW_REBASE), Icon::Target, "Ctrl+D"),
+            Checkout => (tr!(WORKFLOW_CHECKOUT), Icon::Branch, "Ctrl+G"),
+            Reset => (tr!(WORKFLOW_RESET), Icon::Rollback, "Ctrl+R"),
+            Pick => (tr!(WORKFLOW_PICK), Icon::CherryPick, ""),
+            Revert => (tr!(WORKFLOW_REVERT), Icon::DiffRevert, ""),
+            Show => (tr!(WORKFLOW_SHOW), Icon::Compare, "F4"),
+            Open => (tr!(WORKFLOW_OPEN), Icon::File, "Enter"),
+            OpenFile => (tr!(WORKFLOW_OPEN_FILE), Icon::File, ""),
+            Reveal => (tr!(WORKFLOW_EXPLORER), Icon::Folder, ""),
+            Edit => (tr!(COMMON_EDIT), Icon::File, ""),
+            SetExec => (tr!(WORKFLOW_SET_EXEC), Icon::File, ""),
+            UnsetExec => (tr!(WORKFLOW_UNSET_EXEC), Icon::File, ""),
+            Rename => (tr!(COMMON_RENAME_ACTION), Icon::File, "F2"),
+            Conflict => (tr!(WORKFLOW_CONFLICT), Icon::Compare, ""),
+            Resolve => (tr!(WORKFLOW_RESOLVE), Icon::Compare, ""),
+            Ignore => (tr!(WORKFLOW_IGNORE), Icon::EyeOff, "Ctrl+I"),
+            Assume => (tr!(WORKFLOW_ASSUME), Icon::EyeOff, ""),
+            Skip => (tr!(WORKFLOW_SKIP), Icon::EyeOff, ""),
+            Remove => (tr!(WORKFLOW_REMOVE), Icon::Minus, "Ctrl+-"),
+            Delete => (tr!(WORKFLOW_DELETE), Icon::Close, "Delete"),
+            CopyName => (tr!(WORKFLOW_COPY_NAME), Icon::Copy, ""),
+            CopyPath => (tr!(WORKFLOW_COPY_PATH), Icon::Copy, "Alt+Insert"),
+            CopyRelative => (
+                tr!(COMMON_COPY_RELATIVE_PATH),
+                Icon::Copy,
+                "Alt+Shift+Insert",
+            ),
+            Directory => (tr!(WORKFLOW_DIRECTORY), Icon::Folder, ""),
+            Root => (tr!(WORKFLOW_ROOT), Icon::RepoBook, ""),
+            Review => (tr!(WORKFLOW_CREATE_REVIEW), Icon::Eye, ""),
+            Switch => (tr!(WORKFLOW_SWITCH_BRANCH), Icon::Branch, ""),
+            Refresh => (tr!(CHANGE_REFRESH), Icon::Refresh, "F5"),
+            NewBranch => (tr!(WORKFLOW_NEW_BRANCH), Icon::Branch, "F7"),
+            Fetch => (tr!(MENU_FETCH), Icon::Download, ""),
+            Shelve => (tr!(COMMIT_SHELVE_FILE_ACTION), Icon::Shelve, ""),
+            CopyBranch => (tr!(COMMON_COPY), Icon::Copy, "Ctrl+C"),
+            BranchLog => Log.descriptor(),
+            HistoryLog => Log.descriptor(),
+            ResetCommit => Reset.descriptor(),
+            RepoSettings => (tr!(WORKFLOW_REPO_SETTINGS), Icon::Settings, "Alt+Enter"),
+            RepoLog => (tr!(WORKFLOW_LOG), Icon::HistoryClock, ""),
+            BranchPush => Push.descriptor(),
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.descriptor().0
+    }
+    pub(super) fn hint(self, profile: bool) -> &'static str {
+        if profile || matches!(self, Show | Commit | Refresh | Index) {
+            return self.descriptor().2;
+        }
+        match self {
+            Pull => "Ctrl+T",
+            Fetch => "Ctrl+Shift+T",
+            Push => "Ctrl+Shift+K",
+            _ => "",
+        }
+    }
+    fn unsupported(self) -> bool {
+        matches!(
+            self,
+            Sync | PushTo
+                | StashSelection
+                | Investigate
+                | Flow
+                | SetExec
+                | UnsetExec
+                | Assume
+                | Skip
+                | Remove
+                | Review
+        )
+    }
+}
+
+pub(super) const FILE_MENU: &[&[Command]] = &[
+    &[Open, OpenFile, Reveal, Edit, SetExec, UnsetExec],
+    &[Show, Log, Blame, Investigate],
+    &[Commit, StashSelection],
+    &[Stage, Unstage, Index, Rename],
+    &[Conflict, Resolve],
+    &[Ignore, Assume, Skip, Discard, Remove, Delete],
+    &[CopyName, CopyPath, CopyRelative],
+    &[Directory, Root],
+];
+
+pub(super) const BRANCH_MENU: &[&[Command]] = &[
+    &[Checkout],
+    &[Merge, Rebase],
+    &[BranchPush, PushTo],
+    &[BranchLog, Reset, CopyBranch],
+];
+
+#[derive(Default)]
+pub(super) struct FilePositions {
+    snapshot: std::sync::Weak<ChangesSnapshot>,
+    path: PathBuf,
+    staged: Option<usize>,
+    unstaged: Option<usize>,
+}
+
+// Keep indices without extending the lifetime of a large snapshot.
+impl FilePositions {
+    fn lookup(&mut self, snapshot: &Arc<ChangesSnapshot>, path: &std::path::Path) {
+        if self.snapshot.as_ptr() == Arc::as_ptr(snapshot) && path == self.path {
+            return;
+        }
+        self.snapshot = Arc::downgrade(snapshot);
+        self.path.clear();
+        self.path.push(path);
+        self.staged = snapshot.staged.iter().position(|f| f.path == path);
+        self.unstaged = snapshot.unstaged.iter().position(|f| f.path == path);
+    }
+}
+
+struct SelectedFile<'a> {
+    snapshot: &'a Arc<ChangesSnapshot>,
+    side: DiffSide,
+    file: &'a FileChange,
+    staged: bool,
+    unstaged: bool,
+}
+
+impl<'a> SelectedFile<'a> {
+    fn find(
+        snapshot: &'a Arc<ChangesSnapshot>,
+        side: DiffSide,
+        path: &std::path::Path,
+        positions: &mut FilePositions,
+    ) -> Option<Self> {
+        positions.lookup(snapshot, path);
+        let staged = positions.staged.and_then(|i| snapshot.staged.get(i));
+        let unstaged = positions.unstaged.and_then(|i| snapshot.unstaged.get(i));
+        let file = match side {
+            DiffSide::Staged => staged?,
+            DiffSide::Unstaged => unstaged?,
+        };
+        Some(Self {
+            snapshot,
+            side,
+            file,
+            staged: staged.is_some(),
+            unstaged: unstaged.is_some(),
+        })
+    }
+    fn allows(&self, command: Command, writable: bool) -> bool {
+        let conflict = matches!(self.file.kind, ChangeKind::Conflicted(_));
+        let present = self.file.kind != ChangeKind::Deleted;
+        let tracked = self.file.kind != ChangeKind::Untracked;
+        match command {
+            Stage => writable && self.unstaged && !conflict,
+            Unstage => writable && self.staged && !conflict,
+            Index => writable && self.file.kind == ChangeKind::Modified,
+            Conflict | Resolve => writable && conflict,
+            Ignore => writable && !tracked,
+            Discard | Shelve => writable && !conflict,
+            Rename | Delete => writable && present && !conflict,
+            Open | Edit | OpenFile | Reveal => present,
+            Show | CopyPath | CopyRelative | CopyName | Directory | Root => true,
+            Blame | Log => tracked && self.snapshot.head.oid.is_some(),
+            _ => false,
+        }
+    }
+}
+
+struct Availability<'a> {
+    view: &'a DesktopView,
+    file: Option<SelectedFile<'a>>,
+    writable: bool,
+}
+impl<'a> Availability<'a> {
+    fn new(view: &'a DesktopView) -> Self {
+        let d = &view.workspace.daily;
+        let file = (|| {
+            if !view.working_patch_available() || d.changes_loading || d.awaiting_validation() {
+                return None;
+            }
+            let snapshot = d.changes.as_ref()?;
+            if Some(&snapshot.worktree) != view.active_worktree() {
+                return None;
+            }
+            let (side, path) = d.selection.as_ref()?;
+            SelectedFile::find(snapshot, *side, path, &mut view.file_positions.borrow_mut())
+        })();
+        Self {
+            view,
+            file,
+            writable: view.daily_can_write(),
+        }
+    }
+    fn allows(&self, c: Command) -> bool {
+        let v = self.view;
+        let history = v.workspace.panel == Panel::Repositories
+            && v.workspace.selected_commit.is_some()
+            && v.workspace.selected_commits.len() <= 1;
+        match c {
+            Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,
+            Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
+                v.active_worktree().is_some()
+            }
+            Pick => history && v.can_start_cherry_pick(),
+            Revert | ResetCommit => history && v.can_start_repo_op(),
+            Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush => {
+                v.branch_command_available(c)
+            }
+            Show if !v.working_patch_available() => {
+                v.workspace.panel == Panel::Repositories
+                    && v.workspace.diff.is_some()
+                    && !v.workspace.diff_loading
+                    && v.workspace.active_project_file.is_none()
+                    && v.custom_tabs.active().is_none()
+            }
+            Blame | HistoryLog if history => {
+                v.workspace.selected_file.is_some() && !v.workspace.changes_loading
+            }
+            CopyName | CopyPath | CopyRelative if v.workspace.panel == Panel::Repositories => {
+                v.workspace.selected_file.is_some() && !v.workspace.changes_loading
+            }
+            _ => self
+                .file
+                .as_ref()
+                .is_some_and(|f| f.allows(c, self.writable)),
+        }
+    }
+}
+
+impl DesktopView {
+    pub(super) fn run_workflow(&mut self, c: Command, w: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let context = Availability::new(self);
+        if !context.allows(c) {
+            return;
+        }
+        match c {
+            Pull => w.dispatch_action(Box::new(TriggerPull), cx),
+            Push => w.dispatch_action(Box::new(TriggerPush), cx),
+            Fetch => w.dispatch_action(Box::new(app_menu::TriggerFetch), cx),
+            Commit => w.dispatch_action(Box::new(OpenCommit), cx),
+            NewBranch => w.dispatch_action(Box::new(app_menu::MenuNewBranch), cx),
+            SaveStash => w.dispatch_action(Box::new(app_menu::MenuOpenStash), cx),
+            Clean => self.open_clean_dialog(w, cx),
+            ApplyStash => self.choose_stash_to_apply(w, cx),
+            Refresh => self.dispatch(Action::RefreshActive, cx),
+            Switch => self.open_branches(gpui::point(px(24.), px(80.)), w, cx),
+            Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush => {
+                self.run_selected_branch(c, w, cx)
+            }
+            RepoLog => self.open_log(cx),
+            RepoSettings => {
+                if let Some(id) = self.workspace.selected {
+                    self.open_menu(
+                        MenuKind::RepositorySettings(id),
+                        gpui::point(px(24.), px(52.)),
+                        w,
+                        cx,
+                    );
+                }
+            }
+            Pick | Revert | ResetCommit => {
+                if let Some(oid) = self.workspace.selected_commit.clone() {
+                    if c == Pick {
+                        self.open_cherry_pick_dialog(oid, w, cx);
+                    } else if c == ResetCommit {
+                        self.open_reset_dialog(oid, w, cx);
+                    } else {
+                        self.open_revert_dialog(oid, w, cx);
+                    }
+                }
+            }
+            Log => {
+                if let Some(f) = context.file.filter(|f| f.allows(Log, false)) {
+                    self.open_file_log(f.file.path.clone(), cx);
+                } else {
+                    self.open_log(cx);
+                }
+            }
+            Show if !self.working_patch_available() => self.open_compare(cx),
+            CopyName | CopyPath | CopyRelative if self.workspace.panel == Panel::Repositories => {
+                if let Some((repo, path)) = self
+                    .active_worktree()
+                    .zip(self.workspace.selected_file.as_ref())
+                {
+                    copy_path(c, &repo.root, path, cx);
+                }
+            }
+            Blame | HistoryLog if self.workspace.panel == Panel::Repositories => {
+                if let Some((oid, path)) = self
+                    .workspace
+                    .selected_commit
+                    .clone()
+                    .zip(self.workspace.selected_file.clone())
+                {
+                    if c == HistoryLog {
+                        self.open_file_log_at(path, oid, cx);
+                    } else {
+                        self.open_file_inspect_dialog(oid, path, w, cx);
+                    }
+                }
+            }
+            _ => {
+                let Some(f) = context.file else {
+                    return;
+                };
+                let snapshot = f.snapshot.clone();
+                let file = f.file.clone();
+                let side = f.side;
+                let path = file.path.clone();
+                let absolute = snapshot.worktree.root.join(&path);
+                match c {
+                    Stage | Unstage => {
+                        self.dispatch_stage_action(snapshot, vec![path], c == Stage, cx)
+                    }
+                    Index => self.open_index(snapshot, path, cx),
+                    Show | Open => self.compare_working_file(snapshot, side, file, cx),
+                    Discard => self.open_rollback_dialog(snapshot.head.clone(), side, file, w, cx),
+                    Delete => self.open_delete_project_entry_dialog(path, false, w, cx),
+                    Shelve => self.open_shelve_dialog(vec![path], w, cx),
+                    Ignore => self.open_confirmation(Dialog::IgnorePath { snapshot, path }, w, cx),
+                    Conflict | Resolve => self.open_resolve_conflict_dialog(path, w, cx),
+                    Blame => {
+                        if let Some(oid) = snapshot.head.oid.clone() {
+                            self.open_file_inspect_dialog(
+                                oid,
+                                file.previous_path.unwrap_or(path),
+                                w,
+                                cx,
+                            );
+                        }
+                    }
+                    Rename => self.open_project_entry_form(
+                        file_viewer::ProjectEntryFormKind::Rename,
+                        path.parent()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_default(),
+                        Some(path),
+                        w,
+                        cx,
+                    ),
+                    Edit => self.open_project_file_tab(path, true, w, cx),
+                    CopyName | CopyPath | CopyRelative => {
+                        copy_path(c, &snapshot.worktree.root, &path, cx);
+                    }
+                    Reveal | OpenFile | Directory | Root => {
+                        let result = match c {
+                            Reveal => file_viewer::reveal_in_file_manager(&absolute, cx),
+                            OpenFile => file_viewer::open_with_default_app(&absolute, cx),
+                            Directory => file_viewer::open_with_default_app(
+                                absolute.parent().unwrap_or(&snapshot.worktree.root),
+                                cx,
+                            ),
+                            _ => file_viewer::open_with_default_app(&snapshot.worktree.root, cx),
+                        };
+                        if let Err(err) = result {
+                            self.notice = Some(err);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn copy_path(c: Command, root: &std::path::Path, path: &std::path::Path, cx: &App) {
+    let text = match c {
+        CopyName => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        CopyPath => {
+            let absolute = root.join(path);
+            #[cfg(windows)]
+            let absolute = githalo::platform::shell_path(&absolute);
+            absolute.to_string_lossy().into_owned()
+        }
+        _ => path.to_string_lossy().into_owned(),
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
+const REMOTE: &[Command] = &[Pull, Sync, Push];
+const WORK: &[Command] = &[Stage, Index, Unstage];
+const HISTORY: &[Command] = &[Pick, Revert];
+const STASH: &[Command] = &[SaveStash, ApplyStash];
+const QUERY: &[Command] = &[Log, Blame, Investigate];
+const BRANCH: &[Command] = &[Flow, Merge, Rebase];
+
+fn groups(history: bool) -> [&'static [Command]; 7] {
+    [
+        REMOTE,
+        &[Commit],
+        if history { HISTORY } else { WORK },
+        if history { &[] } else { &[Discard] },
+        if history { &[ApplyStash] } else { STASH },
+        QUERY,
+        BRANCH,
+    ]
+}
+
+fn dropdown(command: Command) -> Option<&'static [Command]> {
+    match command {
+        Pull => Some(&[Pull, Fetch]),
+        Push => Some(&[Push, PushTo]),
+        SaveStash => Some(&[SaveStash, StashSelection, Shelve]),
+        ApplyStash => Some(&[ApplyStash, SaveStash]),
+        Log => Some(&[Log, Blame, Investigate]),
+        _ => None,
+    }
+}
+
+impl DesktopView {
+    pub(super) fn workflow_toolbar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let scale = self.ui_scale as f32 / 100.;
+        let compact = width < px(1140. * scale);
+        let context = Availability::new(self);
+        let mut row = div()
+            .id("workflow-toolbar")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .overflow_x_scroll();
+        for (i, group) in groups(self.workspace.panel == Panel::Repositories)
+            .iter()
+            .enumerate()
+        {
+            if group.is_empty() {
+                continue;
+            }
+            if matches!(i, 2 | 5 | 6) {
+                row = row.child(div().flex_1().min_w(px(8.)));
+            } else if i > 0 {
+                row = row.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(28.))
+                        .mx(px(4.))
+                        .bg(rgb(theme().border)),
+                );
+            }
+            for &command in *group {
+                let (name, glyph, _) = command.descriptor();
+                let enabled = context.allows(command);
+                let shortcut = command.hint(self.workflow_keys);
+                let info = if enabled {
+                    shortcut
+                } else if command.unsupported() {
+                    tr!(WORKFLOW_UNSUPPORTED_ACTION)
+                } else {
+                    tr!(WORKFLOW_UNAVAILABLE)
+                };
+                let mut button = div()
+                    .id(("workflow-tool", command as usize))
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .min_w(px(if compact { 32. } else { 46. }))
+                    .px(px(6.))
+                    .h_full()
+                    .rounded(px(4.))
+                    .tooltip(tooltip(format!("{name}  {info}")))
+                    .child(icon_sized(
+                        glyph,
+                        if enabled {
+                            theme().text
+                        } else {
+                            theme().subtle
+                        },
+                        18. * scale,
+                    ));
+                if !compact {
+                    button = button.child(
+                        div()
+                            .text_size(px(11. * scale))
+                            .whitespace_nowrap()
+                            .child(name),
+                    );
+                }
+                if enabled {
+                    button = button
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .focus_visible(|s| s.bg(rgb(theme().active)))
+                        .on_click(cx.listener(move |v, _, w, cx| v.run_workflow(command, w, cx)));
+                } else {
+                    button = button.opacity(0.52);
+                }
+                row = row.child(button);
+                if let Some(items) = dropdown(command) {
+                    row = row.child(
+                        div()
+                            .id(("workflow-dropdown", command as usize))
+                            .role(Role::Button)
+                            .aria_label(format!("{} · {}", name, tr!(WORKFLOW_MORE)))
+                            .tab_index(0)
+                            .flex_shrink_0()
+                            .flex()
+                            .h_full()
+                            .items_center()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .focus_visible(|s| s.bg(rgb(theme().active)))
+                            .child(icon_sized(Icon::ChevronDown, theme().subtle, 12.))
+                            .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                                v.open_menu(MenuKind::Workflow(items), e.position(), w, cx);
+                            })),
+                    );
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_shrink_0()
+            .px(px(6.))
+            .py(px(4.))
+            .h(px(Self::workflow_toolbar_height(width, scale)))
+            .bg(rgb(theme().panel))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(row)
+    }
+    pub(super) fn workflow_toolbar_height(width: Pixels, scale: f32) -> f32 {
+        if width < px(1140. * scale) {
+            40. * scale
+        } else {
+            56. * scale
+        }
+    }
+
+    pub(super) fn workflow_items(
+        &self,
+        groups: &[&[Command]],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let context = Availability::new(self);
+        let mut items = Vec::new();
+        for group in groups {
+            if !items.is_empty() {
+                items.push(overlay::menu_rule());
+            }
+            for &command in *group {
+                let enabled = if command == Log && groups.len() > 1 {
+                    context.file.as_ref().is_some_and(|f| f.allows(Log, false))
+                } else {
+                    context.allows(command)
+                };
+                items.push(context.item(command.label().into(), command, enabled, cx));
+            }
+        }
+        items
+    }
+    pub(super) fn application_command(
+        &self,
+        label: SharedString,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let context = Availability::new(self);
+        context.item(label, command, context.allows(command), cx)
+    }
+}
+
+impl Availability<'_> {
+    fn item(
+        &self,
+        label: SharedString,
+        command: Command,
+        enabled: bool,
+        cx: &mut Context<DesktopView>,
+    ) -> AnyElement {
+        let shortcut = command.hint(self.view.workflow_keys);
+        let id = ("workflow-command", command as usize);
+        if !enabled {
+            return disabled_item(id, label, shortcut, command.unsupported());
+        }
+        let expected = self
+            .file
+            .as_ref()
+            .map(|f| (Arc::downgrade(f.snapshot), f.side, f.file.path.clone()));
+        let repo = self.view.active_worktree().cloned();
+        let branch = self.view.branches_ui.selected_key.clone();
+        let commit = self.view.workspace.selected_commit.clone();
+        branches::menu_item_shortcut(id, label, shortcut, cx, move |v, _, w, cx| {
+            v.close_overlay(w, cx);
+            if v.active_worktree() != repo.as_ref()
+                || (matches!(
+                    command,
+                    Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush
+                ) && branch != v.branches_ui.selected_key)
+                || (matches!(command, Pick | Revert) && commit != v.workspace.selected_commit)
+            {
+                return;
+            }
+            if let Some((snapshot, side, path)) = &expected {
+                let state = &v.workspace.daily;
+                if !state
+                    .changes
+                    .as_ref()
+                    .is_some_and(|current| snapshot.ptr_eq(&Arc::downgrade(current)))
+                    || !state
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(s, p)| s == side && p == path)
+                {
+                    return;
+                }
+            }
+            v.run_workflow(command, w, cx);
+        })
+    }
+}
+
+pub(super) fn disabled_item(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    hint: &'static str,
+    unsupported: bool,
+) -> AnyElement {
+    overlay::record_menu_height(27.);
+    div()
+        .id(id)
+        .role(Role::MenuItem)
+        .aria_label(label.clone())
+        .min_h(px(27.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_color(rgb(theme().subtle))
+        .opacity(0.63)
+        .tooltip(tooltip(
+            if unsupported {
+                tr!(WORKFLOW_UNSUPPORTED_ACTION)
+            } else {
+                tr!(WORKFLOW_UNAVAILABLE)
+            }
+            .to_owned(),
+        ))
+        .child(label)
+        .child(div().text_size(px(11.)).child(hint))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use githalo::worktree::WorktreeTarget;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn toolbar_order_depends_on_working_tree_or_history() {
+        let list = |history| {
+            groups(history)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            list(false),
+            [
+                Pull,
+                Sync,
+                Push,
+                Commit,
+                Stage,
+                Index,
+                Unstage,
+                Discard,
+                SaveStash,
+                ApplyStash,
+                Log,
+                Blame,
+                Investigate,
+                Flow,
+                Merge,
+                Rebase
+            ]
+        );
+        assert_eq!(
+            list(true),
+            [
+                Pull,
+                Sync,
+                Push,
+                Commit,
+                Pick,
+                Revert,
+                ApplyStash,
+                Log,
+                Blame,
+                Investigate,
+                Flow,
+                Merge,
+                Rebase
+            ]
+        );
+        for c in list(false) {
+            if let Some(items) = dropdown(c) {
+                assert_eq!(items.first(), Some(&c));
+            }
+        }
+        assert_eq!(FILE_MENU.iter().copied().flatten().count(), 29);
+        for c in [
+            Sync,
+            PushTo,
+            Investigate,
+            Flow,
+            StashSelection,
+            Assume,
+            Skip,
+            Remove,
+            Review,
+        ] {
+            assert!(c.unsupported(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn file_commands_follow_the_exact_path_side_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        fs::write(root.join("missing.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        fs::write(root.join("tracked.txt"), "staged\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        fs::write(root.join("tracked.txt"), "working\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        fs::remove_file(root.join("missing.txt")).unwrap();
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: root.canonicalize().unwrap(),
+            path_revision: 1,
+        };
+        let snapshot = Arc::new(githalo::staging::changes(&target).unwrap());
+        let mut positions = FilePositions::default();
+        let tracked = Path::new("tracked.txt");
+        for side in [DiffSide::Staged, DiffSide::Unstaged] {
+            let f = SelectedFile::find(&snapshot, side, tracked, &mut positions).unwrap();
+            assert!(f.allows(Stage, true) && f.allows(Unstage, true) && f.allows(Index, true));
+            for c in [Stage, Unstage, Index, Delete, Discard, Rename] {
+                assert!(!f.allows(c, false), "{c:?}");
+            }
+        }
+        let missing = SelectedFile::find(
+            &snapshot,
+            DiffSide::Unstaged,
+            Path::new("missing.txt"),
+            &mut positions,
+        )
+        .unwrap();
+        for c in [Open, OpenFile, Rename, Delete, Index, Edit] {
+            assert!(!missing.allows(c, true), "{c:?}");
+        }
+        assert!(missing.allows(Show, true) && missing.allows(Discard, true));
+        let new = SelectedFile::find(
+            &snapshot,
+            DiffSide::Unstaged,
+            Path::new("new.txt"),
+            &mut positions,
+        )
+        .unwrap();
+        assert!(new.allows(Ignore, true) && new.allows(Stage, true));
+        for c in [Index, Unstage, Log, Blame, Remove] {
+            assert!(!new.allows(c, true));
+        }
+        assert!(
+            SelectedFile::find(&snapshot, DiffSide::Unstaged, tracked, &mut positions).is_some()
+        );
+        git(&["add", "tracked.txt"]);
+        let updated = Arc::new(githalo::staging::changes(&target).unwrap());
+        assert!(
+            SelectedFile::find(&updated, DiffSide::Unstaged, tracked, &mut positions).is_none()
+        );
+        let f = SelectedFile::find(&updated, DiffSide::Staged, tracked, &mut positions).unwrap();
+        assert!(!f.allows(Stage, true) && f.allows(Unstage, true));
+    }
+}

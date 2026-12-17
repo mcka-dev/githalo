@@ -1,0 +1,455 @@
+use super::super::commands::{Command as Cmd, Invoke};
+use super::*;
+use std::process::Command;
+use std::sync::Mutex;
+
+fn key(w: &Window, cx: &mut App, key: &'static str) {
+    w.defer(cx, move |w, cx| {
+        assert!(
+            w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
+            "unhandled {key}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
+fn native_workflow_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "UI Tester"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("file.txt"), "base\n").unwrap();
+    git(&["add", "file.txt"]);
+    git(&[
+        "commit",
+        "-qm",
+        "test",
+        "-m",
+        "Original body\n\nSecond paragraph",
+    ]);
+    git(&["remote", "add", "sample", "../fixture.git"]);
+    std::fs::write(repo.join("file.txt"), "working\n").unwrap();
+    let root = repo.clone();
+    let previous = std::env::var_os("GITHALO_DB");
+    // Run in a separate test process. No other thread reads this environment.
+    unsafe {
+        std::env::set_var("GITHALO_DB", dir.path().join("test.sqlite3"));
+    }
+    let report = Arc::new(Mutex::new(Vec::new()));
+    let recorded = report.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            super::super::bind_keys(cx);
+            let options = super::super::detached::options("Workflow test".into(), cx);
+            let handle = cx
+                .open_window(options, |w, cx| {
+                    cx.new(|cx| {
+                        DesktopView::new(
+                            w,
+                            AppPreferences {
+                                start_working_tree: true,
+                                workflow_keys: true,
+                                ..Default::default()
+                            },
+                            None,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap();
+            let background = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let mut phase = 0;
+                let mut staged = false;
+                let mut unstaged = false;
+                let mut opened_menu = false;
+                let mut opened_popup = false;
+                let mut checked_remote=false;
+                let mut opened_settings=false;
+                let mut discard_step=0;
+                let completed = Rc::new(std::cell::Cell::new(0));
+                let mut last = String::new();
+                for _ in 0..250 {
+                    background.timer(Duration::from_millis(100)).await;
+                    let done = handle
+                        .update(cx, |v, w, cx| {
+                            last = format!(
+                                "panel={:?}, notice={:?}, windows={}, commits={}, diff={}",
+                                v.workspace.panel,
+                                v.notice,
+                                cx.windows().len(),
+                                v.workspace.commits.len(),
+                                v.workspace.daily.diff.is_some()
+                            );
+                            let step = match phase {
+                                0 if v.workspace.ready
+                                    && v.working_patch_open()
+                                    && v.menu_titles.borrow().len() == 11 =>
+                                {
+                                    let expected = [
+                                        "Repository",
+                                        "Edit",
+                                        "View",
+                                        "Remote",
+                                        "Local",
+                                        "Branch",
+                                        "Query",
+                                        "Tools",
+                                        "Review",
+                                        "Window",
+                                        "Help",
+                                    ];
+                                    assert!(
+                                        v.menu_titles
+                                            .borrow()
+                                            .iter()
+                                            .map(|s| s.as_ref())
+                                            .eq(expected),
+                                        "{:?}",
+                                        v.menu_titles.borrow()
+                                    );
+                                    v.dispatch(
+                                        Action::AddRepo {
+                                            path: root.clone(),
+                                            group: None,
+                                        },
+                                        cx,
+                                    );
+                                    "startup"
+                                }
+                                1 if v.workspace.selected.is_some()
+                                    && !v.workspace.commits.is_empty() =>
+                                {
+                                    v.show_repo_view(Panel::Commit, cx);
+                                    "repo"
+                                }
+                                2 if v.workspace.daily.diff.is_some()
+                                    && !v.workspace.daily.diff_loading
+                                    && !v.workspace.daily.changes_loading
+                                    && v.daily_can_write()
+                                    && !v.workspace.daily.awaiting_validation() =>
+                                {
+                                    let menus = cx.get_menus().unwrap();
+                                    let local = &menus[4];
+                                    if !checked_remote{
+                                        if let Some(Overlay::Dialog(Dialog::Remotes(form)))=&v.overlay{
+                                            if form.name_input.read(cx).text().is_empty(){return false;}
+                                            assert_eq!(form.name_input.read(cx).text(),"sample");
+                                            assert_eq!(form.url_input.read(cx).text(),"../fixture.git");
+                                            v.close_overlay(w,cx);
+                                            checked_remote=true;
+                                        }else{
+                                            v.request_remote_command(v.active_worktree().unwrap().clone(),"sample".into(),super::super::admin::RemoteCommand::Properties,w,cx);
+                                        }
+                                        return false;
+                                    }
+                                    if !opened_settings{
+                                        key(w,cx,"alt-enter");
+                                        opened_settings=true;
+                                        return false;
+                                    }
+                                    if !opened_menu {
+                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::RepositorySettings(_))));
+                                        v.close_overlay(w,cx);
+                                        key(w,cx,"alt-l");
+                                        opened_menu = true;
+                                        return false;
+                                    }
+                                    if !opened_popup {
+                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::Application(menu)) if menu.name=="Local"));
+                                        v.close_overlay(w, cx);
+                                        v.working_focus.focus(w, cx);
+                                        key(w, cx, "shift-f10");
+                                        opened_popup = true;
+                                        return false;
+                                    }
+                                    if !staged {
+                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::WorkingChange(_))),
+                                            "popup={}, overlay={}, focused={}", v.popup_menu_visible, v.overlay.is_some(), v.working_focus.contains_focused(w, cx));
+                                        v.close_overlay(w, cx);
+                                    }
+                                    let snapshot = v.workspace.daily.changes.as_ref().unwrap();
+                                    if !staged {
+                                        let action = local
+                                            .items
+                                            .iter()
+                                            .find_map(|item| match item {
+                                                gpui::OwnedMenuItem::Action { action, .. }
+                                                    if action.as_any().downcast_ref::<Invoke>()
+                                                        == Some(&Invoke(Cmd::Stage)) =>
+                                                {
+                                                    Some(action.boxed_clone())
+                                                }
+                                                _ => None,
+                                            })
+                                            .unwrap();
+                                        w.dispatch_action(action, cx);
+                                        staged = true;
+                                        return false;
+                                    }
+                                    if !unstaged {
+                                        if snapshot.staged.len() != 1
+                                            || !snapshot.unstaged.is_empty()
+                                        {
+                                            return false;
+                                        }
+                                        v.working_focus.focus(w,cx);
+                                        key(w,cx,"ctrl-shift-t");
+                                        unstaged = true;
+                                        return false;
+                                    }
+                                    if !snapshot.staged.is_empty() || snapshot.unstaged.len() != 1 {
+                                        return false;
+                                    }
+                                    if discard_step==0{
+                                        v.working_focus.focus(w,cx);
+                                        key(w,cx,"ctrl-z");
+                                        discard_step=1;
+                                        return false;
+                                    }
+                                    if discard_step==1{
+                                        assert!(matches!(v.overlay,Some(Overlay::Dialog(Dialog::RollbackFile(_)))));
+                                        key(w,cx,"escape");
+                                        discard_step=2;
+                                        return false;
+                                    }
+                                    assert!(v.overlay.is_none());
+                                    assert_eq!(std::fs::read(root.join("file.txt")).unwrap(),b"working\n");
+                                    assert_eq!(
+                                        v.workflow_items(super::super::commands::FILE_MENU, cx)
+                                            .len(),
+                                        36
+                                    );
+                                    v.working_focus.focus(w,cx);
+                                    key(w,cx,"f4");
+                                    key(w,cx,"ctrl-alt-t");
+                                    "diff"
+                                }
+                                3 if cx.windows().len() == 3 && !v.index_windows.is_empty() => {
+                                    let compare = cx
+                                        .windows()
+                                        .into_iter()
+                                        .find_map(|h| {
+                                            h.downcast::<super::super::detached::Inspector>()
+                                        })
+                                        .unwrap();
+                                    cx.defer(move |cx| {
+                                        compare
+                                            .update(cx, |v, w, cx| v.test_compare_step(0, w, cx))
+                                            .unwrap();
+                                    });
+                                    v.show_repo_view(Panel::Repositories, cx);
+                                    v.open_log(cx);
+                                    "index"
+                                }
+                                4 if cx.windows().len() == 4
+                                    && v.compare_windows[0]
+                                        .upgrade()
+                                        .is_some_and(|e| e.read(cx).working_editor_ready())
+                                    && v.workspace.panel == Panel::Repositories =>
+                                {
+                                    v.show_repo_view(Panel::Commit, cx);
+                                    let editor = cx
+                                        .windows()
+                                        .into_iter()
+                                        .find_map(|h| h.downcast::<IndexWindow>())
+                                        .unwrap();
+                                    cx.defer(move |cx| {
+                                        editor
+                                            .update(cx, |v, window, cx| {
+                                                v.execute(Item::Head,window,cx);
+                                                assert_eq!(v.search_pane,0);
+                                                v.execute(Item::Working,window,cx);
+                                                assert_eq!(v.search_pane,2);
+                                                v.execute(Item::Index,window,cx);
+                                                assert_eq!(v.search_pane,1);
+                                                let lines=v.editors[1].read(cx).show_line_numbers();
+                                                v.execute(Item::Lines,window,cx);
+                                                assert!(v.editors.iter().all(|editor| editor.read(cx).show_line_numbers()!=lines));
+                                                v.editors[1].update(cx, |e, cx| {
+                                                    e.insert_selection("test", window, cx)
+                                                });
+                                                v.execute(Item::Reload,window,cx);
+                                                assert!(!v.saving && v.editors[1].read(cx).is_dirty());
+                                                assert_eq!(v.message.as_deref(),Some(tr!(WORKFLOW_RELOAD_INDEX)));
+                                                if !v.can_close(cx) && v.confirm_close {
+                                                    window.dispatch_action(Box::new(SaveFile), cx);
+                                                }
+                                            })
+                                            .unwrap()
+                                    });
+                                    "log"
+                                }
+                                5 if v.working_patch_open()
+                                    && v.index_windows[0].upgrade().is_some_and(|e| {
+                                        let editor = e.read(cx);
+                                        !editor.saving
+                                            && !editor.editors[1].read(cx).is_dirty()
+                                            && editor.message.as_deref()
+                                                == Some(tr!(WORKFLOW_SAVED))
+                                    }) =>
+                                {
+                                    if std::fs::read(root.join("file.txt")).unwrap() != b"working\n"
+                                    {
+                                        return false;
+                                    }
+                                    "saved"
+                                }
+                                6..=8 => {
+                                    let compare = v.compare_windows[0].upgrade().unwrap();
+                                    let Some(handle) = cx
+                                        .windows()
+                                        .into_iter()
+                                        .filter_map(|h| {
+                                            h.downcast::<super::super::detached::Inspector>()
+                                        })
+                                        .find(|h| h.entity(cx).ok().as_ref() == Some(&compare))
+                                    else {
+                                        return false;
+                                    };
+                                    if completed.get() != phase {
+                                        let completed = completed.clone();
+                                        let step = phase;
+                                        cx.defer(move |cx| {
+                                            if handle
+                                                .update(cx, |v, w, cx| {
+                                                    v.test_compare_step(step - 5, w, cx)
+                                                })
+                                                .unwrap()
+                                            {
+                                                completed.set(step);
+                                            }
+                                        });
+                                        return false;
+                                    }
+                                    w.activate_window();
+                                    "compare"
+                                }
+                                9 if v.overlay.is_none() => {
+                                    key(w, cx, "ctrl-k");
+                                    "open commit"
+                                }
+                                10 => {
+                                    assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))));
+                                    let draft = v.draft().unwrap().clone();
+                                    // An empty draft receives the full original message.
+                                    draft.update(cx, |field, cx| field.set_text(String::new(), cx));
+                                    v.toggle_commit_amend(cx);
+                                    "start amend"
+                                }
+                                11 if v.draft().unwrap().read(cx).text().contains("Second paragraph") => {
+                                    v.toggle_commit_amend(cx);
+                                    assert!(v.draft().unwrap().read(cx).text().is_empty());
+                                    v.open_commit_message_log(w, cx);
+                                    "open message log"
+                                }
+                                12 if v.test_commit_log_status().0 => {
+                                    v.select_commit_message(0, cx);
+                                    "select message"
+                                }
+                                13 if v.test_commit_log_status().1 => {
+                                    v.use_commit_message(w, cx);
+                                    let draft = v.draft().unwrap().clone();
+                                    assert_eq!(draft.read(cx).text(), "test\n\nOriginal body\n\nSecond paragraph");
+                                    draft.update(cx, |field, cx| field.set_text("Draft before amend".into(), cx));
+                                    v.toggle_commit_amend(cx);
+                                    "use full message"
+                                }
+                                14 => {
+                                    v.submit_commit_dialog(false, w, cx);
+                                    if !matches!(v.overlay, Some(Overlay::Dialog(Dialog::AmendCommit(_)))) {
+                                        return false;
+                                    }
+                                    v.close_overlay(w, cx);
+                                    assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))));
+                                    assert!(v.draft().unwrap().read(cx).text().contains("Second paragraph"));
+                                    v.toggle_commit_amend(cx);
+                                    assert_eq!(v.draft().unwrap().read(cx).text(), "Draft before amend");
+                                    v.toggle_commit_amend(cx);
+                                    "cancel amend confirmation"
+                                }
+                                15 if v.draft().unwrap().read(cx).text().contains("Second paragraph") => {
+                                    let draft = v.draft().unwrap().clone();
+                                    draft.update(cx, |field, cx| field.set_text("Amended in the commit window".into(), cx));
+                                    v.submit_commit_dialog(false, w, cx);
+                                    assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::AmendCommit(_)))));
+                                    v.confirm_amend(w, cx);
+                                    "confirm amend"
+                                }
+                                16 if v.workspace.last_commit.is_some() => "amend receipt",
+                                17 if v.overlay.is_none() && v.repo_operation_idle() => {
+                                    std::fs::write(root.join("clean-me.txt"), "temporary").unwrap();
+                                    w.dispatch_action(Box::new(Invoke(Cmd::Clean)), cx);
+                                    "open clean"
+                                }
+                                18 if matches!(v.overlay, Some(Overlay::Dialog(Dialog::Clean(_)))) => {
+                                    v.preview_clean(cx);
+                                    "preview clean"
+                                }
+                                19 if v.test_clean_has_preview() => {
+                                    assert!(root.join("clean-me.txt").exists());
+                                    v.confirm_clean(w, cx);
+                                    "confirm clean"
+                                }
+                                20 if !root.join("clean-me.txt").exists() => "cleaned",
+                                _ => return false,
+                            };
+                            recorded.lock().unwrap().push(step.to_owned());
+                            phase += 1;
+                            phase == 21
+                        })
+                        .unwrap();
+                    if done {
+                        break;
+                    }
+                }
+                recorded.lock().unwrap().push(last);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    unsafe {
+        if let Some(value) = previous {
+            std::env::set_var("GITHALO_DB", value);
+        } else {
+            std::env::remove_var("GITHALO_DB");
+        }
+    }
+    let report = report.lock().unwrap();
+    assert_eq!(report.len(), 22, "{report:?}");
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(
+        git(&["show", "-s", "--format=%B", "HEAD"]).trim(),
+        "Amended in the commit window"
+    );
+    assert_eq!(
+        git(&["remote", "get-url", "sample"]).trim(),
+        "../fixture.git"
+    );
+    assert!(git(&["show", ":file.txt"]).contains("test"));
+    assert_eq!(std::fs::read(repo.join("file.txt")).unwrap(), b"updated\n");
+}

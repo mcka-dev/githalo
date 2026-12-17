@@ -1230,6 +1230,17 @@ impl DesktopView {
             ))
     }
 
+    pub(super) fn choose_stash_to_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.panel == githalo::workspace::Panel::Stash
+            && self.stash_can_write()
+            && self.workspace.stashes.selected.is_some()
+        {
+            self.open_stash_review(StashOperation::Apply, w, cx);
+        } else {
+            self.open_stash_panel(Some(super::StashSubTab::Stash), cx);
+        }
+    }
+
     fn open_stash_review(
         &mut self,
         operation: StashOperation,

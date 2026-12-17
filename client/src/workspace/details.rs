@@ -233,6 +233,7 @@ impl Workspace {
         self.commits = Arc::default();
         self.commit_index = Arc::default();
         self.details_ready = false;
+        self.missing_changes_parent = None;
         self.browse.restored_tip = None;
         self.branch_filter = filter;
         self.browse.wanted = selected;
@@ -438,6 +439,7 @@ impl Workspace {
                 .store(self.changes_request, Ordering::Relaxed);
             self.changes_loading = false;
             self.details_ready = false;
+            self.missing_changes_parent = None;
             self.changes = Arc::default();
             self.changes_contiguous = true;
             self.parent_changes = Arc::default();
@@ -501,6 +503,7 @@ impl Workspace {
         self.selected_commits = ordered.clone();
         self.message = None;
         self.details_ready = false;
+        self.missing_changes_parent = None;
         let tag = self.next_id();
         self.changes_request = tag;
         self.latest_changes_request.store(tag, Ordering::Relaxed);
@@ -526,12 +529,8 @@ impl Workspace {
         self.runtime.detail.read_latest(latest, tag, move || {
             Event::Changes(
                 tag,
-                history::changed_files_for_commits_with_parents(
-                    &target.root,
-                    &ordered,
-                    include_parents,
-                )
-                .map(Details::from),
+                history::changes_for_display(&target.root, &ordered, include_parents)
+                    .map(Details::from),
             )
         });
     }
@@ -583,7 +582,8 @@ impl Workspace {
 
     fn display_changes(&mut self, data: Details) {
         self.changes_loading = false;
-        self.details_ready = true;
+        self.details_ready = data.missing_parent.is_none();
+        self.missing_changes_parent = data.missing_parent;
         self.changes = data.files;
         self.selected_commit_bodies = data.bodies;
         self.changes_contiguous = data.contiguous;
@@ -602,6 +602,7 @@ impl Workspace {
             Err(e) => {
                 self.changes_loading = false;
                 self.details_ready = false;
+                self.missing_changes_parent = None;
                 self.changes = Arc::default();
                 self.selected_commit_bodies = Arc::default();
                 self.changes_contiguous = true;

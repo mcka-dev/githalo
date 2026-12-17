@@ -11,12 +11,13 @@ use gpui::{
     Stateful, SystemMenuType, Window, actions, div, prelude::*, px, rgb,
 };
 
+use super::commands::{Command, Invoke};
 use super::components::*;
 use super::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use super::overlay::{Dialog, PathOperation, dialog_heading};
 use super::{
-    DesktopView, FocusSearch, OpenCommandPalette, OpenCommit, Quit, SaveFile, StashSubTab,
-    ToggleBranches, TriggerPull, TriggerPush, code_editor, text_field,
+    DesktopView, FocusSearch, OpenCommandPalette, Quit, SaveFile, StashSubTab, ToggleBranches,
+    code_editor, text_field,
 };
 
 const GITHUB_URL: &str = "https://github.com/chobitsX/githalo";
@@ -42,6 +43,7 @@ actions!(
         AddLocalRepo,
         ReloadFromDisk,
         CloseActiveTab,
+        CloseRepository,
         RevealActiveRepo,
         // Edit menu
         MenuUndo,
@@ -55,6 +57,10 @@ actions!(
         MenuGotoLine,
         // View menu
         ToggleSidebar,
+        ToggleWorkflowToolbar,
+        ToggleStagedFiles,
+        PreviousChange,
+        NextChange,
         ToggleCommitDetails,
         SetCommitDetailsRight,
         SetCommitDetailsBottom,
@@ -109,15 +115,13 @@ actions!(
     ]
 );
 
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(no_json)]
-struct SetLanguage(LanguagePreference);
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct AppMenuState {
     pub(super) sidebar_visible: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_commit_details: bool,
+    pub(super) separate_staged_files: bool,
+    pub(super) show_toolbar: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) diff_side_by_side: bool,
     pub(super) theme_pref: ThemePreference,
@@ -135,6 +139,8 @@ impl Default for AppMenuState {
             sidebar_visible: true,
             show_branches_panel: false,
             show_commit_details: true,
+            separate_staged_files: true,
+            show_toolbar: true,
             commit_details_position: CommitDetailsPosition::Right,
             diff_side_by_side: true,
             theme_pref: ThemePreference::System,
@@ -148,7 +154,7 @@ impl Default for AppMenuState {
     }
 }
 
-pub(super) fn bind_keys(cx: &mut App) {
+pub(super) fn bindings() -> Vec<KeyBinding> {
     let mod_key = if cfg!(target_os = "macos") {
         "cmd"
     } else {
@@ -173,14 +179,15 @@ pub(super) fn bind_keys(cx: &mut App) {
             Some("GitClient"),
         ),
         KeyBinding::new(&format!("{mod_key}-5"), ShowPanelStash, Some("GitClient")),
-        KeyBinding::new(
-            &format!("{mod_key}-shift-t"),
-            TriggerFetch,
-            Some("GitClient"),
-        ),
         KeyBinding::new(&format!("{mod_key}-f"), MenuFind, Some("GitClient")),
+        KeyBinding::new("shift-f6", PreviousChange, Some("GitClient")),
+        KeyBinding::new("f6", NextChange, Some("GitClient")),
         KeyBinding::new(&format!("alt-{mod_key}-f"), MenuReplace, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-g"), MenuGotoLine, Some("GitClient")),
+        KeyBinding::new(
+            &format!("{mod_key}-g"),
+            MenuGotoLine,
+            Some("GitClient && !WorkflowKeys"),
+        ),
         KeyBinding::new(&format!("{mod_key}-="), ZoomIn, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-+"), ZoomIn, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}--"), ZoomOut, Some("GitClient")),
@@ -205,8 +212,19 @@ pub(super) fn bind_keys(cx: &mut App) {
             CodeFontReset,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-m"), MinimizeWindow, Some("GitClient")),
+        KeyBinding::new(
+            &format!("{mod_key}-m"),
+            MinimizeWindow,
+            Some("GitClient && !WorkflowKeys"),
+        ),
     ];
+    if cfg!(windows) {
+        bindings.push(KeyBinding::new(
+            "ctrl-f4",
+            CloseRepository,
+            Some("GitClient && WorkflowKeys"),
+        ));
+    }
     if cfg!(target_os = "macos") {
         bindings.extend([
             KeyBinding::new("cmd-h", HideApp, None),
@@ -216,7 +234,11 @@ pub(super) fn bind_keys(cx: &mut App) {
     } else {
         bindings.push(KeyBinding::new("f11", ToggleFullScreen, Some("GitClient")));
     }
-    cx.bind_keys(bindings);
+    bindings
+}
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings());
 
     // App-level actions that work even when no window element handles them
     cx.on_action(|_: &HideApp, cx| cx.hide());
@@ -227,7 +249,32 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &ReportIssue, cx| cx.open_url(ISSUES_URL));
 }
 
+#[cfg(windows)]
+pub(super) fn shortcut_hint(action: &dyn gpui::Action, profile: bool) -> &'static str {
+    let a = action.as_any();
+    macro_rules! hint {
+        ($($ty:ty => $key:expr),+ $(,)?) => {$(if a.is::<$ty>() { return $key; })+};
+    }
+    if profile {
+        hint!(CloseRepository => "Ctrl+F4");
+    }
+    hint!(PreviousChange => "Shift+F6", NextChange => "F6");
+    hint!(AddLocalRepo=>"Ctrl+O",SaveFile=>"Ctrl+S",OpenSettings=>"Ctrl+,",CloseActiveTab=>"Ctrl+W",MenuUndo=>"Ctrl+Z",MenuRedo=>"Ctrl+Y",MenuCopy=>"Ctrl+C",MenuCut=>"Ctrl+X",MenuPaste=>"Ctrl+V",MenuSelectAll=>"Ctrl+A",MenuFind=>"Ctrl+F",MenuReplace=>"Ctrl+Alt+F",ShowPanelRepos=>"Ctrl+1",ShowPanelFiles=>"Ctrl+2",ShowPanelCommit=>"Ctrl+3",ShowPanelWorktrees=>"Ctrl+4",ShowPanelStash=>"Ctrl+5",ToggleBranches=>"Ctrl+B",OpenCommandPalette=>"Ctrl+Shift+P",ToggleFullScreen=>"F11",ZoomIn=>"Ctrl++",ZoomOut=>"Ctrl+-",ZoomReset=>"Ctrl+0");
+    if !profile {
+        hint!(MenuGotoLine=>"Ctrl+G",MinimizeWindow=>"Ctrl+M",FocusSearch=>"Ctrl+L");
+    }
+    ""
+}
+
+fn command(c: Command) -> MenuItem {
+    MenuItem::action(c.label(), Invoke(c))
+}
+
 pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
+    cx.set_menus(build_menus(state));
+}
+
+fn build_menus(state: AppMenuState) -> Vec<Menu> {
     let reveal_label = if cfg!(target_os = "macos") {
         tr!(COMMON_REVEAL_REPOSITORY_FINDER)
     } else {
@@ -255,7 +302,7 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::action(tr!(MENU_QUIT_GITHALO), Quit),
     ]);
 
-    let file_menu = Menu::new(tr!(MENU_FILE)).items([
+    let file_menu = Menu::new(tr!(COMMON_REPOSITORY)).items([
         MenuItem::submenu(Menu::new(tr!(MENU_NEW)).items([
             MenuItem::action(tr!(COMMON_NEW_FILE_ACTION), NewFile),
             MenuItem::action(tr!(COMMON_NEW_FOLDER_ACTION), NewFolder),
@@ -264,13 +311,18 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
             MenuItem::action(tr!(MENU_INITIALIZE_REPOSITORY_ACTION), InitRepo),
             MenuItem::action(tr!(MENU_CLONE_REPOSITORY_ACTION), CloneRepo),
         ])),
-        MenuItem::action(tr!(COMMON_ADD_LOCAL_REPOSITORY_ACTION), AddLocalRepo),
+        MenuItem::action(tr!(WORKFLOW_OPEN_REPO), AddLocalRepo),
+        MenuItem::action(reveal_label, RevealActiveRepo),
+        command(Command::Refresh),
+        command(Command::RepoSettings),
         MenuItem::separator(),
         MenuItem::action(tr!(COMMON_SAVE), SaveFile),
         MenuItem::action(tr!(MENU_RELOAD_ALL_DISK), ReloadFromDisk),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_CLOSE_ACTIVE_TAB), CloseActiveTab),
-        MenuItem::action(reveal_label, RevealActiveRepo),
+        MenuItem::action(tr!(WORKFLOW_CLOSE_REPO), CloseRepository),
+        MenuItem::separator(),
+        MenuItem::action(tr!(MENU_QUIT_GITHALO), Quit),
     ]);
 
     let edit_menu = Menu::new(tr!(COMMON_EDIT)).items([
@@ -286,9 +338,30 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::action(tr!(MENU_REPLACE_FILE_ACTION), MenuReplace),
         MenuItem::action(tr!(MENU_GO_LINE_ACTION), MenuGotoLine),
         MenuItem::action(tr!(MENU_SEARCH_COMMIT_LOG_ACTION), FocusSearch),
+        MenuItem::separator(),
+        command(Command::CopyName),
+        command(Command::CopyPath),
+        command(Command::CopyRelative),
+        MenuItem::separator(),
+        MenuItem::action(tr!(WORKFLOW_PREFERENCES), OpenSettings),
     ]);
 
     let view_menu = Menu::new(tr!(MENU_VIEW)).items([
+        MenuItem::action(tr!(COMMON_PREVIOUS_DIFFERENCE), PreviousChange),
+        MenuItem::action(tr!(COMMON_NEXT_DIFFERENCE), NextChange),
+        MenuItem::separator(),
+        MenuItem::action(tr!(WORKFLOW_GRAPH), ShowPanelRepos)
+            .checked(state.panel == Panel::Repositories),
+        MenuItem::action(tr!(COMMIT_WORKING_TREE), ShowPanelCommit)
+            .checked(state.panel == Panel::Commit),
+        command(Command::Refresh),
+        #[cfg(windows)]
+        MenuItem::action(tr!(WORKFLOW_SHOW_TOOLBAR), ToggleWorkflowToolbar)
+            .checked(state.show_toolbar),
+        MenuItem::action(tr!(WORKFLOW_SEPARATE_INDEX), ToggleStagedFiles)
+            .checked(state.separate_staged_files),
+        command(Command::Show),
+        MenuItem::separator(),
         MenuItem::action(tr!(MENU_FIND_ACTION_ACTION), OpenCommandPalette),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_SIDEBAR), ToggleSidebar).checked(state.sidebar_visible),
@@ -371,43 +444,79 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
             MenuItem::separator(),
             MenuItem::action(tr!(MENU_CODE_DIFF_SETTINGS_ACTION), OpenCodeDiffSettings),
         ])),
-        MenuItem::submenu(
-            Menu::new(tr!(MENU_LANGUAGE)).items(LanguagePreference::ALL.iter().map(|&pref| {
-                let label = if pref == LanguagePreference::System {
-                    tr!(MENU_FOLLOW_SYSTEM)
-                } else {
-                    pref.label()
-                };
-                MenuItem::action(label, SetLanguage(pref)).checked(state.language_pref == pref)
-            })),
-        ),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_TOGGLE_FULL_SCREEN), ToggleFullScreen),
     ]);
 
-    let git_menu = Menu::new("Git").items([
-        MenuItem::action(tr!(MENU_COMMIT_ACTION), OpenCommit),
-        MenuItem::action(tr!(MENU_PULL_ACTION), TriggerPull),
-        MenuItem::action(tr!(MENU_PUSH_ACTION), TriggerPush),
-        MenuItem::action(tr!(MENU_FETCH), TriggerFetch),
-        MenuItem::separator(),
-        MenuItem::action(tr!(COMMON_NEW_BRANCH_ACTION), MenuNewBranch),
-        MenuItem::action(tr!(MENU_NEW_TAG_ACTION), MenuCreateTag),
-        MenuItem::action(tr!(COMMON_MANAGE_TAGS_ACTION), MenuManageTags),
+    let remote_menu = Menu::new(tr!(COMMON_REMOTE)).items([
+        command(Command::Pull),
+        command(Command::Sync),
+        command(Command::Push),
+        command(Command::PushTo),
+        command(Command::Fetch),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_MANAGE_REMOTES_ACTION), MenuManageRemotes),
         MenuItem::action(
             tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
             MenuConfigureProxy,
         ),
-        MenuItem::action(tr!(MENU_MANAGE_WORKTREES_ACTION), MenuManageWorktrees),
+    ]);
+    let branch_menu = Menu::new(tr!(BRANCH_MENU_BRANCH)).items([
+        command(Command::Checkout),
+        command(Command::Switch),
+        command(Command::NewBranch),
         MenuItem::separator(),
-        MenuItem::action(tr!(MENU_STASH_CHANGES_ACTION), MenuOpenStash),
+        command(Command::Merge),
+        command(Command::Rebase),
+        command(Command::Pick),
+        command(Command::Revert),
+        command(Command::Reset),
+        MenuItem::separator(),
+        MenuItem::action(tr!(MENU_NEW_TAG_ACTION), MenuCreateTag),
+        MenuItem::action(tr!(COMMON_MANAGE_TAGS_ACTION), MenuManageTags),
+        MenuItem::separator(),
+        MenuItem::action(tr!(MENU_MANAGE_WORKTREES_ACTION), MenuManageWorktrees),
+    ]);
+    let local_menu = Menu::new(tr!(COMMON_LOCAL)).items([
+        command(Command::Commit),
+        MenuItem::separator(),
+        command(Command::Stage),
+        command(Command::Unstage),
+        command(Command::Index),
+        command(Command::Rename),
+        MenuItem::separator(),
+        command(Command::Conflict),
+        command(Command::Resolve),
+        command(Command::Ignore),
+        command(Command::Assume),
+        command(Command::Skip),
+        command(Command::Discard),
+        command(Command::Clean),
+        command(Command::Remove),
+        command(Command::Delete),
+        MenuItem::separator(),
+        command(Command::SaveStash),
+        command(Command::StashSelection),
+        command(Command::ApplyStash),
         MenuItem::action(tr!(MENU_SHELVE_CHANGES_ACTION), MenuOpenShelf),
         MenuItem::action(tr!(COMMON_SCAN_NESTED_REPOSITORIES_ACTION), MenuScanNested),
     ]);
 
+    let query_menu = Menu::new(tr!(WORKFLOW_QUERY)).items([
+        command(Command::Show),
+        command(Command::Log),
+        command(Command::Blame),
+        command(Command::Investigate),
+        MenuItem::action(tr!(MENU_SEARCH_COMMIT_LOG_ACTION), FocusSearch),
+    ]);
+    let tools_menu = Menu::new(tr!(WORKFLOW_TOOLS)).items([
+        command(Command::Flow),
+        MenuItem::action(tr!(MENU_FIND_ACTION_ACTION), OpenCommandPalette),
+        MenuItem::action(tr!(MENU_CODE_DIFF_SETTINGS_ACTION), OpenCodeDiffSettings),
+        MenuItem::action(tr!(MENU_SETTINGS_ACTION), OpenSettings),
+    ]);
     let window_menu = Menu::new(tr!(MENU_WINDOW)).items([
+        command(Command::RepoLog),
         MenuItem::action(tr!(COMMON_MINIMIZE), MinimizeWindow),
         MenuItem::action(tr!(MENU_ZOOM_MENU), ZoomWindow),
         MenuItem::separator(),
@@ -420,17 +529,26 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::action(tr!(MENU_GITHALO_GITHUB), OpenGitHub),
         MenuItem::action(tr!(MENU_RELEASES_CHANGELOG), OpenReleases),
         MenuItem::action(tr!(MENU_REPORT_ISSUE_ACTION), ReportIssue),
+        MenuItem::separator(),
+        MenuItem::action(tr!(MENU_CHECK_UPDATES_ACTION), CheckForUpdates),
+        MenuItem::action(tr!(COMMON_ABOUT_GITHALO), OpenAbout),
     ]);
 
-    cx.set_menus([
+    vec![
+        #[cfg(not(windows))]
         Menu::new("GitHalo").items(app_items),
         file_menu,
         edit_menu,
         view_menu,
-        git_menu,
+        remote_menu,
+        local_menu,
+        branch_menu,
+        query_menu,
+        tools_menu,
+        Menu::new(tr!(WORKFLOW_REVIEW)).items([command(Command::Review)]),
         window_menu,
         help_menu,
-    ]);
+    ]
 }
 
 impl DesktopView {
@@ -438,6 +556,8 @@ impl DesktopView {
         AppMenuState {
             sidebar_visible: self.board_visible(),
             show_branches_panel: self.show_branches_panel,
+            separate_staged_files: self.commit_staging_view,
+            show_toolbar: self.show_workflow_toolbar,
             show_commit_details: self.show_commit_details,
             commit_details_position: self.commit_details_position,
             diff_side_by_side: self.diff_side_by_side,
@@ -447,7 +567,11 @@ impl DesktopView {
             code_font_size: self.code_font_size,
             diff_ignore_whitespace: self.diff_ignore_whitespace,
             diff_show_whitespace: self.diff_show_whitespace,
-            panel: self.workspace.panel,
+            panel: if self.graph_worktree && self.workspace.panel == Panel::Commit {
+                Panel::Repositories
+            } else {
+                self.workspace.panel
+            },
         }
     }
 
@@ -457,6 +581,14 @@ impl DesktopView {
         let state = self.menu_state();
         if self.installed_menu.get() != Some(state) {
             set_menus(cx, state);
+            #[cfg(windows)]
+            self.menu_titles.replace(
+                cx.get_menus()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| m.name)
+                    .collect(),
+            );
             self.installed_menu.set(Some(state));
         }
     }
@@ -565,6 +697,14 @@ impl DesktopView {
                 view.request_close_project_file(path, window, cx);
             }
         }))
+        .on_action(cx.listener(|view, _: &CloseRepository, window, cx| {
+            if view.overlay.is_none()
+                && !view.popup_menu_visible
+                && let Some(id) = view.workspace.selected
+            {
+                view.close_repo_tab(id, false, window, cx);
+            }
+        }))
         .on_action(cx.listener(|view, _: &RevealActiveRepo, _, cx| {
             if view.overlay.is_none()
                 && let Some(target) = view.active_worktree()
@@ -642,6 +782,25 @@ impl DesktopView {
             }
         }))
         // View menu actions
+        .on_action(cx.listener(|view, _: &ToggleWorkflowToolbar, _, cx| {
+            if cfg!(windows) && view.overlay.is_none() {
+                view.show_workflow_toolbar = !view.show_workflow_toolbar;
+                view.save_preferences();
+                view.refresh_app_menus(cx);
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|view, _: &ToggleStagedFiles, _, cx| {
+            if view.overlay.is_none() {
+                view.toggle_separate_staged_files(cx);
+            }
+        }))
+        .on_action(cx.listener(|view, _: &PreviousChange, _, cx| {
+            view.navigate_change(-1, cx);
+        }))
+        .on_action(cx.listener(|view, _: &NextChange, _, cx| {
+            view.navigate_change(1, cx);
+        }))
         .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| {
             if view.overlay.is_none() {
                 view.toggle_library(cx);
@@ -714,9 +873,6 @@ impl DesktopView {
         }))
         .on_action(cx.listener(|view, _: &SetThemeDark, window, cx| {
             view.set_theme(ThemePreference::Dark, window, cx);
-        }))
-        .on_action(cx.listener(|view, action: &SetLanguage, _, cx| {
-            view.set_language(action.0, cx);
         }))
         .on_action(cx.listener(|view, _: &ZoomIn, window, cx| {
             view.step_ui_scale(10, window, cx);
@@ -905,7 +1061,8 @@ impl DesktopView {
                     .text_size(px(12.5))
                     .text_color(rgb(theme().muted))
                     .line_height(px(18.))
-                    .child(tr!(MENU_FAST_OPEN_SOURCE_NATIVE_DESKTOP_GIT_CLIENT)),
+                    .child(tr!(MENU_FAST_OPEN_SOURCE_NATIVE_DESKTOP_GIT_CLIENT))
+                    .child(div().child(tr!(WORKFLOW_ABOUT))),
             )
             .child(
                 div()
@@ -981,7 +1138,7 @@ impl DesktopView {
         } else {
             "Alt+"
         };
-        let sections: Vec<(&'static str, Vec<(String, &'static str)>)> = vec![
+        let mut sections: Vec<(&'static str, Vec<(String, &'static str)>)> = vec![
             (
                 tr!(MENU_GENERAL_LAYOUT),
                 vec![
@@ -1008,9 +1165,25 @@ impl DesktopView {
                     (format!("{m}K"), tr!(MENU_OPEN_COMMIT_PANEL)),
                     (format!("{m}Enter"), tr!(MENU_COMMIT_COMMIT_BOX)),
                     (format!("{shift_primary}Enter"), tr!(MENU_COMMIT_PUSH)),
-                    (format!("{m}T / {shift_primary}T"), tr!(MENU_PULL_FETCH)),
+                    (
+                        format!("{m}T / {shift_primary}T"),
+                        if self.workflow_keys {
+                            tr!(WORKFLOW_KEYS_HINT)
+                        } else {
+                            tr!(MENU_PULL_FETCH)
+                        },
+                    ),
                     (format!("{shift_primary}K"), tr!(MENU_PUSH)),
-                    (format!("{m}L"), tr!(MENU_SEARCH_COMMIT_LOG)),
+                    (
+                        format!("{m}L"),
+                        if self.workflow_keys {
+                            tr!(WORKFLOW_LOG)
+                        } else {
+                            tr!(MENU_SEARCH_COMMIT_LOG)
+                        },
+                    ),
+                    ("F4".to_owned(), tr!(WORKFLOW_COMPARE)),
+                    (format!("{m}{opt}T"), tr!(WORKFLOW_INDEX)),
                     (
                         format!("{shift} / {m}Click · {shift} ↑/↓"),
                         tr!(MENU_MULTI_SELECT_COMMITS_COMBINED_DIFF),
@@ -1034,6 +1207,42 @@ impl DesktopView {
             ),
         ];
 
+        if self.workflow_keys {
+            use Command::*;
+            for (title, commands) in [
+                (
+                    tr!(COMMIT_WORKING_TREE),
+                    &[
+                        Stage,
+                        Unstage,
+                        Index,
+                        Show,
+                        Blame,
+                        Discard,
+                        Ignore,
+                        Rename,
+                        Delete,
+                        CopyPath,
+                        CopyRelative,
+                    ][..],
+                ),
+                (
+                    tr!(BRANCH_MENU_BRANCH),
+                    &[
+                        NewBranch, Checkout, Merge, Rebase, Reset, BranchLog, CopyBranch,
+                    ][..],
+                ),
+                (tr!(COMMON_REMOTE), &[Pull, Push, Refresh][..]),
+            ] {
+                sections.push((
+                    title,
+                    commands
+                        .iter()
+                        .map(|c| (c.hint(true).to_owned(), c.label()))
+                        .collect(),
+                ));
+            }
+        }
         div()
             .flex()
             .flex_col()
@@ -1127,5 +1336,60 @@ mod tests {
         assert!(!state.diff_ignore_whitespace);
         assert!(!state.diff_show_whitespace);
         assert_eq!(state.panel, Panel::Repositories);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repository_menu_distinguishes_close_repository_and_close_active_tab() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let menus = build_menus(AppMenuState::default());
+        let expected = [
+            "Repository",
+            "Edit",
+            "View",
+            "Remote",
+            "Local",
+            "Branch",
+            "Query",
+            "Tools",
+            "Review",
+            "Window",
+            "Help",
+        ];
+        assert!(menus.iter().map(|menu| menu.name.as_ref()).eq(expected));
+        assert!(menus[0].items.iter().any(|item| matches!(item,
+            MenuItem::Action { action, .. } if action.as_any().is::<CloseRepository>()
+        )));
+        assert!(menus[2].items.iter().any(|item| matches!(item,
+            MenuItem::Action { action, checked: true, .. } if action.as_any().is::<ToggleWorkflowToolbar>()
+        )));
+        let map = Keymap::new(bindings());
+        let context = [
+            KeyContext::parse("GitClient WorkflowKeys").unwrap(),
+            KeyContext::parse("WorkingFiles").unwrap(),
+        ];
+        let matches = |key| {
+            map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &context)
+                .0
+        };
+        assert!(
+            matches("ctrl-f4")[0]
+                .action()
+                .as_any()
+                .is::<CloseRepository>()
+        );
+        assert!(
+            matches("ctrl-w")[0]
+                .action()
+                .as_any()
+                .is::<CloseActiveTab>()
+        );
+        assert!(
+            matches("shift-f6")[0]
+                .action()
+                .as_any()
+                .is::<PreviousChange>()
+        );
+        assert!(matches("f6")[0].action().as_any().is::<NextChange>());
     }
 }

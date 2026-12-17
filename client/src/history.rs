@@ -242,6 +242,18 @@ pub struct CommitChangesBundle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCommitParent {
+    pub oid: String,
+    pub shallow: bool,
+}
+
+/// Readable commit metadata paired with the availability of its comparison.
+pub struct CommitChangesView {
+    pub bundle: CommitChangesBundle,
+    pub missing_parent: Option<MissingCommitParent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParentChangesGroup {
     pub parent_oid: String,
     pub parent_index: usize,
@@ -321,6 +333,39 @@ fn fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 pub fn recent(root: &Path) -> Result<Vec<Commit>, String> {
     recent_with_limit(root, RECENT_LIMIT)
+}
+
+pub fn commit_message(root: &Path, oid: &str) -> Result<String, String> {
+    if !is_oid(oid.as_bytes()) {
+        return Err(tr!(INVALID_COMMIT_ID).into());
+    }
+    let bytes = run(read_command(root).args([
+        "show",
+        "--no-patch",
+        "--no-show-signature",
+        "--format=%B",
+        oid,
+        "--",
+    ]))?;
+    Ok(String::from_utf8_lossy(&bytes)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+/// Check the locally recorded remote-tracking refs without contacting a remote.
+pub fn on_remote_tracking_branch(root: &Path, oid: &str) -> Result<bool, String> {
+    if !is_oid(oid.as_bytes()) {
+        return Err(tr!(INVALID_COMMIT_ID).into());
+    }
+    let refs = run(read_command(root).args([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        oid,
+        "refs/remotes/",
+    ]))?;
+    Ok(!refs.is_empty())
 }
 
 pub fn recent_with_limit(root: &Path, limit: usize) -> Result<Vec<Commit>, String> {
@@ -609,6 +654,25 @@ pub(crate) fn diff_tree(root: &Path) -> Command {
 
 // Read the stored first parent. A shallow boundary must not be presented as a root commit.
 fn comparison(root: &Path, oid: &str) -> Result<Command, String> {
+    match comparison_view(root, oid)? {
+        Comparison::Ready(command) => Ok(command),
+        Comparison::MissingParent { .. } => Err(missing_parent_error()),
+    }
+}
+
+enum Comparison {
+    Ready(Command),
+    MissingParent {
+        parent: MissingCommitParent,
+        object: Vec<u8>,
+    },
+}
+
+fn missing_parent_error() -> String {
+    tr!(REVISION_CANNOT_COMPARE_CHANGES_BECAUSE_PARENT_COMMIT_MISSING).into()
+}
+
+fn comparison_view(root: &Path, oid: &str) -> Result<Comparison, String> {
     if !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
@@ -629,12 +693,32 @@ fn comparison(root: &Path, oid: &str) -> Result<Command, String> {
             .git_output()
             .map_err(|e| e.to_string())?;
         if !exists.status.success() {
-            return Err(tr!(REVISION_CANNOT_COMPARE_CHANGES_BECAUSE_PARENT_COMMIT_MISSING).into());
+            return Ok(Comparison::MissingParent {
+                parent: MissingCommitParent {
+                    oid: parent.to_owned(),
+                    shallow: is_shallow_boundary(root, oid),
+                },
+                object,
+            });
         }
         cmd.arg(parent);
     }
     cmd.arg(oid);
-    Ok(cmd)
+    Ok(Comparison::Ready(cmd))
+}
+
+fn is_shallow_boundary(root: &Path, oid: &str) -> bool {
+    let data = run(read_command(root).args(["rev-parse", "--git-path", "shallow"]))
+        .and_then(|output| crate::git::canonical_path_for(root, &output))
+        .ok()
+        .and_then(|path| std::fs::read(path).ok());
+    data.is_some_and(|data| {
+        data.split(|&byte| byte == b'\n').any(|line| {
+            line.strip_suffix(b"\r")
+                .unwrap_or(line)
+                .eq_ignore_ascii_case(oid.as_bytes())
+        })
+    })
 }
 
 pub fn changed_files(root: &Path, oid: &str) -> Result<Vec<ChangedFile>, String> {
@@ -879,6 +963,18 @@ pub(crate) fn single_commit_changes(
     oid: &str,
     speculative: Option<&dyn Fn() -> bool>,
 ) -> Result<CommitChangesBundle, String> {
+    let view = single_commit_view(root, oid, speculative)?;
+    if view.missing_parent.is_some() {
+        return Err(missing_parent_error());
+    }
+    Ok(view.bundle)
+}
+
+fn single_commit_view(
+    root: &Path,
+    oid: &str,
+    speculative: Option<&dyn Fn() -> bool>,
+) -> Result<CommitChangesView, String> {
     if !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
@@ -896,7 +992,7 @@ pub(crate) fn single_commit_changes(
         "--no-textconv",
         "--ignore-submodules=none",
         "--find-renames",
-        "--diff-merges=first-parent",
+        "--first-parent",
         "--name-status",
         "-z",
         "--format=%H%x00%P%x00%b",
@@ -905,7 +1001,21 @@ pub(crate) fn single_commit_changes(
     ]);
     let data = match speculative {
         Some(current) => speculative_log(&mut cmd, current).ok_or_else(String::new)?,
-        None => bounded_changes_output(&mut cmd)?,
+        None => match bounded_changes_output(&mut cmd) {
+            Ok(data) => data,
+            Err(error) => {
+                let Ok(Comparison::MissingParent { parent, object }) = comparison_view(root, oid)
+                else {
+                    return Err(error);
+                };
+                return Ok(commit_changes_view(
+                    oid,
+                    raw_commit_body(&object),
+                    Vec::new(),
+                    Some(parent),
+                ));
+            }
+        },
     };
     let invalid = || tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned();
     let (hash, rest) = split_nul(&data).ok_or_else(invalid)?;
@@ -916,11 +1026,14 @@ pub(crate) fn single_commit_changes(
     }
     // log treats a shallow boundary as a root. Only the stored header can
     // prove it is really a root, or supply the actual first parent.
-    let files = if parents.is_empty() {
+    let (files, missing_parent) = if parents.is_empty() {
         if speculative.is_some() {
             return Err(String::new());
         }
-        changed_files(root, oid)?
+        match comparison_view(root, oid)? {
+            Comparison::Ready(mut cmd) => (changed_files_from(&mut cmd)?, None),
+            Comparison::MissingParent { parent, .. } => (Vec::new(), Some(parent)),
+        }
     } else {
         let rows = rest
             .strip_prefix(b"\r\n")
@@ -929,18 +1042,67 @@ pub(crate) fn single_commit_changes(
         if speculative.is_some() && rows.iter().filter(|&&b| b == 0).take(4097).count() > 4096 {
             return Err(String::new());
         }
-        parse_name_status_z(rows)?
+        (parse_name_status_z(rows)?, None)
     };
+    Ok(commit_changes_view(oid, body, files, missing_parent))
+}
+
+// Even a no-patch log can fail to format a commit with a missing parent.
+fn raw_commit_body(object: &[u8]) -> &[u8] {
+    let Some(header_end) = object.windows(2).position(|pair| pair == b"\n\n") else {
+        return &[];
+    };
+    let message = &object[header_end + 2..];
+    let mut body_start = 0;
+    let mut subject_started = false;
+    for line in message.split_inclusive(|&byte| byte == b'\n') {
+        body_start += line.len();
+        let blank = line.iter().all(u8::is_ascii_whitespace);
+        if blank && subject_started {
+            break;
+        }
+        subject_started |= !blank;
+    }
+    &message[body_start..]
+}
+
+fn commit_changes_view(
+    oid: &str,
+    body: &[u8],
+    files: Vec<ChangedFile>,
+    missing_parent: Option<MissingCommitParent>,
+) -> CommitChangesView {
     let mut bodies = BTreeMap::new();
     let body = String::from_utf8_lossy(body);
     if !body.trim().is_empty() {
         bodies.insert(oid.to_owned(), body.trim().to_owned());
     }
-    Ok(CommitChangesBundle {
-        files,
-        bodies,
-        contiguous: true,
-        parent_groups: Vec::new(),
+    CommitChangesView {
+        bundle: CommitChangesBundle {
+            files,
+            bodies,
+            contiguous: true,
+            parent_groups: Vec::new(),
+        },
+        missing_parent,
+    }
+}
+
+pub fn changes_for_display(
+    root: &Path,
+    oids: &[String],
+    include_parents: bool,
+) -> Result<CommitChangesView, String> {
+    if let [oid] = oids {
+        let mut view = single_commit_view(root, oid, None)?;
+        if include_parents && view.missing_parent.is_none() {
+            view.bundle.parent_groups = changed_files_to_parents(root, oid).unwrap_or_default();
+        }
+        return Ok(view);
+    }
+    Ok(CommitChangesView {
+        bundle: changed_files_for_commits(root, oids)?,
+        missing_parent: None,
     })
 }
 
@@ -2318,7 +2480,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_commit_time_with_fine_granularity_in_zh_and_en() {
+    fn formats_commit_time_with_fine_granularity_in_english() {
         let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:48:30+08:00")
             .unwrap()
@@ -2334,20 +2496,12 @@ mod tests {
         // 20 秒前 -> 刚刚 / Just now
         let secs_20 = ts_of("2026-12-09T13:48:10+08:00");
         assert_eq!(
-            format_commit_time_with_now(secs_20, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "刚刚"
-        );
-        assert_eq!(
             format_commit_time_with_now(secs_20, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "Just now"
         );
 
         // 1 分钟前（英文单数）
         let min_1 = ts_of("2026-12-09T13:47:10+08:00");
-        assert_eq!(
-            format_commit_time_with_now(min_1, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "1 分钟前"
-        );
         assert_eq!(
             format_commit_time_with_now(min_1, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "1 minute ago"
@@ -2356,18 +2510,10 @@ mod tests {
         // 49 分钟前 & 59 分钟前边界
         let mins_49 = ts_of("2026-12-09T12:59:30+08:00");
         assert_eq!(
-            format_commit_time_with_now(mins_49, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "49 分钟前"
-        );
-        assert_eq!(
             format_commit_time_with_now(mins_49, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "49 minutes ago"
         );
         let mins_59 = ts_of("2026-12-09T12:48:31+08:00");
-        assert_eq!(
-            format_commit_time_with_now(mins_59, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "59 分钟前"
-        );
         assert_eq!(
             format_commit_time_with_now(mins_59, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "59 minutes ago"
@@ -2383,31 +2529,13 @@ mod tests {
                 prev_night,
                 "2026-12-08",
                 &midnight_now,
-                crate::i18n::Locale::ZhCn
-            ),
-            "20 分钟前"
-        );
-        assert_eq!(
-            format_commit_time_with_now(
-                prev_night,
-                "2026-12-08",
-                &midnight_now,
                 crate::i18n::Locale::EnUs
             ),
             "20 minutes ago"
         );
 
-        // 今天早些时候（>= 1 小时）
+        // Today早些时候（>= 1 小时）
         let today_earlier = ts_of("2026-12-09T12:14:05+08:00");
-        assert_eq!(
-            format_commit_time_with_now(
-                today_earlier,
-                "2026-12-09",
-                &now,
-                crate::i18n::Locale::ZhCn
-            ),
-            "今天 12:14"
-        );
         assert_eq!(
             format_commit_time_with_now(
                 today_earlier,
@@ -2421,25 +2549,12 @@ mod tests {
         // 昨天
         let yesterday = ts_of("2026-12-08T18:05:51+08:00");
         assert_eq!(
-            format_commit_time_with_now(yesterday, "2026-12-08", &now, crate::i18n::Locale::ZhCn),
-            "昨天 18:05"
-        );
-        assert_eq!(
             format_commit_time_with_now(yesterday, "2026-12-08", &now, crate::i18n::Locale::EnUs),
             "Yesterday 18:05"
         );
 
-        // 2 天前与去年
+        // 2 days ago与去年
         let two_days_ago = ts_of("2026-12-07T18:01:00+08:00");
-        assert_eq!(
-            format_commit_time_with_now(
-                two_days_ago,
-                "2026-12-07",
-                &now,
-                crate::i18n::Locale::ZhCn
-            ),
-            "2026-12-07 18:01"
-        );
         assert_eq!(
             format_commit_time_with_now(
                 two_days_ago,
@@ -2450,30 +2565,21 @@ mod tests {
             "2026-12-07 18:01"
         );
         let last_year = ts_of("2025-11-03T09:05:12+08:00");
-        assert_eq!(
-            format_commit_time_with_now(last_year, "2025-11-03", &now, crate::i18n::Locale::ZhCn),
-            "2025-11-03 09:05"
-        );
-
-        // 未来时间戳直接展示完整年月时分
         let future = ts_of("2026-12-09T14:20:00+08:00");
-        assert_eq!(
-            format_commit_time_with_now(future, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "2026-12-09 14:20"
-        );
-
-        // 缺省 timestamp 时降级
-        assert_eq!(
-            format_commit_time_with_now(None, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
-            "今天"
-        );
+        for (timestamp, date, expected) in [
+            (last_year, "2025-11-03", "2025-11-03 09:05"),
+            (future, "2026-12-09", "2026-12-09 14:20"),
+            (None, "2026-12-09", "Today"),
+            (None, "2026-12-07", "2d ago"),
+        ] {
+            assert_eq!(
+                format_commit_time_with_now(timestamp, date, &now, crate::i18n::Locale::EnUs),
+                expected
+            );
+        }
         assert_eq!(
             format_commit_time_with_now(None, "2026-12-08", &now, crate::i18n::Locale::EnUs),
             "Yesterday"
-        );
-        assert_eq!(
-            format_commit_time_with_now(None, "2026-12-07", &now, crate::i18n::Locale::ZhCn),
-            "2 天前"
         );
         assert_eq!(
             format_commit_time_with_now(None, "2026-11-01", &now, crate::i18n::Locale::EnUs),
@@ -2540,9 +2646,9 @@ mod tests {
                 ts_of("2026-12-09T13:48:10+08:00"),
                 "2026-12-09",
                 &now,
-                crate::i18n::Locale::ZhCn
+                crate::i18n::Locale::EnUs
             ),
-            "2026-12-09 13:48:10 · 刚刚"
+            "2026-12-09 13:48:10 · Just now"
         );
         assert_eq!(
             format_commit_detail_time_with_now(
@@ -2558,9 +2664,9 @@ mod tests {
                 ts_of("2026-12-09T12:14:05+08:00"),
                 "2026-12-09",
                 &now,
-                crate::i18n::Locale::ZhCn
+                crate::i18n::Locale::EnUs
             ),
-            "2026-12-09 12:14:05 · 今天"
+            "2026-12-09 12:14:05 · Today"
         );
         assert_eq!(
             format_commit_detail_time_with_now(
@@ -2576,7 +2682,7 @@ mod tests {
                 ts_of("2026-12-07T18:01:00+08:00"),
                 "2026-12-07",
                 &now,
-                crate::i18n::Locale::ZhCn
+                crate::i18n::Locale::EnUs
             ),
             "2026-12-07 18:01:00"
         );

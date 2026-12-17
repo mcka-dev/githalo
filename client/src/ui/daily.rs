@@ -15,7 +15,7 @@ use githalo::staging::{
 use githalo::workspace::{Action, DailyAction, Panel, RepoOpAction, ReviewKind, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
+    AnyElement, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
     ListHorizontalSizingBehavior, MouseButton, Pixels, Role, ScrollStrategy, Stateful, Toggled,
     UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
@@ -23,7 +23,6 @@ use gpui::{
 use super::FullscreenDiffSource;
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
-use super::file_viewer::reveal_in_file_manager;
 use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, DiffRulerMode, ParsedPatch,
     SplitActionColumns, SplitDiffRow, UnifiedGutter, attach_diff_selection_handlers,
@@ -184,8 +183,6 @@ fn effective_merged_check_state(
 struct MergedChange {
     path: PathBuf,
     previous_path: Option<PathBuf>,
-    staged: Option<FileChange>,
-    unstaged: Option<FileChange>,
     state: CheckState,
     display_kind: ChangeKind,
     is_untracked: bool,
@@ -234,8 +231,6 @@ impl MergedChange {
         Some(Self {
             path,
             previous_path,
-            staged,
-            unstaged,
             state,
             display_kind,
             is_untracked,
@@ -252,15 +247,9 @@ impl MergedChange {
         let display_kind = file.kind.clone();
         let path = file.path.clone();
         let previous_path = file.previous_path.clone();
-        let (staged, unstaged) = match side {
-            DiffSide::Staged => (Some(file), None),
-            DiffSide::Unstaged => (None, Some(file)),
-        };
         Self {
             path,
             previous_path,
-            staged,
-            unstaged,
             state,
             display_kind,
             is_untracked,
@@ -293,6 +282,15 @@ enum CommitTreeRow {
         entry: MergedChange,
         show_parent_hint: bool,
     },
+}
+
+fn split_file_lists(rows: &[CommitTreeRow]) -> [Range<usize>; 2] {
+    let start_staged = rows.partition_point(|row| match row {
+        CommitTreeRow::Group { kind, .. } => *kind == CommitGroupKind::Unstaged,
+        CommitTreeRow::Directory { group, .. } => *group == CommitGroupKind::Unstaged,
+        CommitTreeRow::File { entry, .. } => entry.preferred_side == DiffSide::Unstaged,
+    });
+    [0..start_staged, start_staged..rows.len()]
 }
 
 #[derive(Default)]
@@ -480,8 +478,8 @@ fn build_commit_tree_rows(
             .filter(|f| !matches!(f.kind, ChangeKind::Conflicted(_)))
             .count();
         vec![
-            (CommitGroupKind::Staged, staged),
             (CommitGroupKind::Unstaged, unstaged),
+            (CommitGroupKind::Staged, staged),
         ]
     } else {
         let mut by_path: BTreeMap<PathBuf, (Option<FileChange>, Option<FileChange>)> =
@@ -598,12 +596,10 @@ fn collect_all_collapsible_keys(
 #[derive(Clone)]
 pub(super) enum WorkingChangeMenuTarget {
     File {
+        snapshot: Arc<ChangesSnapshot>,
         side: DiffSide,
-        file: FileChange,
-        is_staged: bool,
-        is_unstaged: bool,
-        is_untracked: bool,
-        check_state: CheckState,
+        path: PathBuf,
+        check_state: Option<CheckState>,
     },
     Group {
         title: String,
@@ -641,6 +637,7 @@ pub(super) struct DailyUi {
     last_pruned_snapshot: Option<Weak<ChangesSnapshot>>,
     tree_cache: std::cell::RefCell<CommitTreeCache>,
     files_scroll: UniformListScrollHandle,
+    split_files_scroll: [UniformListScrollHandle; 2],
     patch_scroll: UniformListScrollHandle,
     patch: Option<WorkingPatch>,
     patch_loader: super::history::PatchLoader,
@@ -699,6 +696,7 @@ impl Default for DailyUi {
             last_pruned_snapshot: None,
             tree_cache: std::cell::RefCell::new(CommitTreeCache::default()),
             files_scroll: UniformListScrollHandle::new(),
+            split_files_scroll: Default::default(),
             patch_scroll: UniformListScrollHandle::new(),
             patch: None,
             patch_loader: Default::default(),
@@ -860,6 +858,7 @@ impl DesktopView {
             self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
             self.daily_ui.files_scroll = UniformListScrollHandle::new();
+            self.daily_ui.split_files_scroll = Default::default();
             self.daily_ui.local_undo_target = None;
             self.daily_ui.local_undo_stack.clear();
             self.daily_ui.applying_block = false;
@@ -1293,7 +1292,7 @@ impl DesktopView {
         }
     }
 
-    fn dispatch_stage_action(
+    pub(super) fn dispatch_stage_action(
         &mut self,
         snapshot: Arc<ChangesSnapshot>,
         paths: Vec<PathBuf>,
@@ -1363,7 +1362,7 @@ impl DesktopView {
             .is_some_and(|d| !d.read(cx).text().is_empty())
     }
 
-    fn draft(&self) -> Option<&Entity<TextField>> {
+    pub(super) fn draft(&self) -> Option<&Entity<TextField>> {
         self.active_worktree()
             .and_then(|worktree| self.daily_ui.drafts.get(&draft_key(worktree)))
     }
@@ -1375,152 +1374,165 @@ impl DesktopView {
         })
     }
 
+    pub(super) fn commit_request_ready(&self, cx: &Context<Self>) -> bool {
+        self.daily_can_write()
+            && !self.workspace.daily.changes_loading
+            && !self.workspace.daily.awaiting_validation()
+            && !self.has_ongoing_operation()
+            && self.draft_ready(cx)
+            && self
+                .workspace
+                .daily
+                .changes
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    Some(&snapshot.worktree) == self.active_worktree()
+                        && snapshot
+                            .staged
+                            .iter()
+                            .chain(&snapshot.unstaged)
+                            .all(|file| !matches!(file.kind, ChangeKind::Conflicted(_)))
+                })
+    }
+
     fn trigger_primary_commit(
         &mut self,
         push_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.daily_can_write()
-            || self.workspace.daily.changes_loading
-            || self.daily_ui.tree_cache.borrow().build.is_some()
-            || self.has_ongoing_operation()
-            || !self.draft_ready(cx)
-        {
+        if self.daily_ui.tree_cache.borrow().build.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.workspace.daily.changes.as_ref() else {
+            return;
+        };
+        let scope = if self.commit_staging_view {
+            CommitScope::AllStaged
+        } else {
+            let (include_full, include_staged_only) = self.collect_checked_commit_scope(snapshot);
+            CommitScope::CheckedPaths {
+                include_full,
+                include_staged_only,
+            }
+        };
+        let amend = self
+            .daily_ui
+            .amend
+            .then(|| snapshot.head.oid.clone())
+            .flatten();
+        if self.daily_ui.amend && amend.is_none() {
+            return;
+        }
+        self.submit_commit_scope(scope, amend.as_deref(), push_after, window, cx);
+    }
+
+    pub(super) fn submit_commit_scope(
+        &mut self,
+        scope: CommitScope,
+        amend: Option<&str>,
+        push_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.commit_request_ready(cx) {
             return;
         }
         let Some(snapshot) = self.workspace.daily.changes.clone() else {
             return;
         };
-        let no_conflicts = snapshot
-            .staged
-            .iter()
-            .chain(snapshot.unstaged.iter())
-            .all(|file| !matches!(file.kind, ChangeKind::Conflicted(_)));
-        if !no_conflicts {
-            return;
-        }
-        if self.daily_ui.amend {
-            if let Some(head_oid) = snapshot.head.oid.clone()
-                && let Some(message) = self.draft().map(|d| d.read(cx).text().to_owned())
-            {
-                if push_after {
-                    self.pending_push_commit = Some(snapshot.worktree.clone());
-                } else {
-                    self.pending_push_commit = None;
-                }
-                let head = snapshot.head.clone();
-                let options = self.commit_options();
-                let (scope, scope_summary) = if self.commit_staging_view {
-                    let n = snapshot.staged.len();
-                    let summary = if n == 0 {
-                        tr!(COMMIT_NO_STAGED_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
-                    } else {
-                        tr_format!(CommitStagedFile, n)
-                    };
-                    (CommitScope::AllStaged, summary)
-                } else {
-                    let (include_full, include_staged_only) =
-                        self.collect_checked_commit_scope(&snapshot);
-                    let total = include_full.len() + include_staged_only.len();
-                    let summary = if total == 0 {
-                        tr!(COMMIT_NO_ADDITIONAL_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
-                    } else if include_staged_only.is_empty() {
-                        tr_format!(CommitCheckedFile, total)
-                    } else {
-                        tr_format!(
-                            CommitCheckedFilePartial,
-                            total,
-                            count = include_staged_only.len()
-                        )
-                    };
-                    (
-                        CommitScope::CheckedPaths {
-                            include_full,
-                            include_staged_only,
-                        },
-                        summary,
-                    )
-                };
-                self.open_amend_dialog(
-                    snapshot,
-                    head,
-                    head_oid,
-                    scope,
-                    scope_summary,
-                    message,
-                    options,
-                    window,
-                    cx,
-                );
-            }
-            return;
-        }
         let Some(message) = self.draft().map(|d| d.read(cx).text().to_owned()) else {
             return;
         };
         let options = self.commit_options();
-        if self.commit_staging_view {
-            if snapshot.staged.is_empty() {
+
+        let (count, summary) = match &scope {
+            CommitScope::AllStaged => {
+                let n = snapshot.staged.len();
+                let summary = if n == 0 {
+                    tr!(COMMIT_NO_STAGED_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
+                } else {
+                    tr_format!(CommitStagedFile, n)
+                };
+                (n, summary)
+            }
+            CommitScope::CheckedPaths {
+                include_full,
+                include_staged_only,
+            } => {
+                let partial = include_staged_only.len();
+                let n = include_full.len() + partial;
+                let summary = if n == 0 {
+                    tr!(COMMIT_NO_ADDITIONAL_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
+                } else if partial == 0 {
+                    tr_format!(CommitCheckedFile, total = n)
+                } else {
+                    tr_format!(CommitCheckedFilePartial, total = n, count = partial)
+                };
+                (n, summary)
+            }
+            CommitScope::Selected(_) => return,
+        };
+        if let Some(oid) = amend {
+            if snapshot.head.oid.as_deref() != Some(oid) || !self.can_start_repo_op() {
                 return;
             }
+            let head = snapshot.head.clone();
+            self.open_amend_dialog(
+                snapshot,
+                head,
+                oid.to_owned(),
+                scope,
+                summary,
+                message,
+                options,
+                push_after,
+                window,
+                cx,
+            );
+        } else if count > 0 {
             if self.commit_review_before {
-                self.prepare_commit(None, push_after, window, cx);
+                let target = snapshot.worktree.clone();
+                let action = match scope {
+                    CommitScope::AllStaged => DailyAction::PrepareCommit {
+                        snapshot,
+                        diff: None,
+                        hunks: Vec::new(),
+                        message,
+                    },
+                    CommitScope::CheckedPaths {
+                        include_full,
+                        include_staged_only,
+                    } => DailyAction::PrepareCheckedCommit {
+                        snapshot,
+                        include_full,
+                        include_staged_only,
+                        message,
+                    },
+                    CommitScope::Selected(_) => return,
+                };
+                self.open_git_review(
+                    ReviewDialog::Commit { push_after },
+                    target,
+                    action,
+                    window,
+                    cx,
+                );
             } else {
-                if push_after {
-                    self.pending_push_commit = Some(snapshot.worktree.clone());
-                } else {
-                    self.pending_push_commit = None;
+                if matches!(self.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))) {
+                    self.close_overlay(window, cx);
                 }
+                self.pending_push_commit = push_after.then(|| snapshot.worktree.clone());
                 self.dispatch_daily(
                     DailyAction::QuickCommit {
                         snapshot,
-                        scope: CommitScope::AllStaged,
+                        scope,
                         message,
                         options,
                     },
                     cx,
                 );
             }
-            return;
-        }
-
-        let (include_full, include_staged_only) = self.collect_checked_commit_scope(&snapshot);
-        if include_full.is_empty() && include_staged_only.is_empty() {
-            return;
-        }
-        if self.commit_review_before {
-            let target = snapshot.worktree.clone();
-            self.open_git_review(
-                ReviewDialog::Commit { push_after },
-                target,
-                DailyAction::PrepareCheckedCommit {
-                    snapshot,
-                    include_full,
-                    include_staged_only,
-                    message,
-                },
-                window,
-                cx,
-            );
-        } else {
-            if push_after {
-                self.pending_push_commit = Some(snapshot.worktree.clone());
-            } else {
-                self.pending_push_commit = None;
-            }
-            self.dispatch_daily(
-                DailyAction::QuickCommit {
-                    snapshot,
-                    scope: CommitScope::CheckedPaths {
-                        include_full,
-                        include_staged_only,
-                    },
-                    message,
-                    options,
-                },
-                cx,
-            );
         }
     }
 
@@ -1663,13 +1675,17 @@ impl DesktopView {
                 )
                 .size(px(24.))
                 .when(!has_selected_file, |b| b.opacity(0.35))
-                .when(self.working_patch_open(), |b| b.bg(rgb(theme().active)))
                 .when(has_selected_file, |b| {
-                    b.on_click(cx.listener(|view, _, _, cx| {
-                        let next = !view.working_patch_open();
-                        view.show_working_patch(next, cx);
-                    }))
+                    b.on_click(cx.listener(|view, _, _, cx| view.open_compare(cx)))
                 }),
+            )
+            .child(
+                icon_button("working-index-editor", Icon::Stack, tr!(WORKFLOW_INDEX))
+                    .size(px(24.))
+                    .when(!has_selected_file, |b| b.opacity(0.35))
+                    .when(has_selected_file, |b| {
+                        b.on_click(cx.listener(|v, _, _, cx| v.open_selected_index(cx)))
+                    }),
             )
             .child(
                 icon_button(
@@ -1802,13 +1818,37 @@ impl DesktopView {
                             tr!(COMMIT_SWITCH_BETWEEN_STAGED_UNSTAGED_COMBINED_LIST).to_owned(),
                         ))
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.commit_staging_view = !v.commit_staging_view;
-                            v.save_preferences();
-                            cx.notify();
+                            v.toggle_separate_staged_files(cx);
                         })),
                     ),
             )
             .child(toolbar)
+            .when(self.working_patch_open(), |panel| {
+                panel.child(
+                    div()
+                        .h(px(26.))
+                        .px(px(12.))
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .text_color(rgb(theme().muted))
+                        .bg(rgb(theme().panel))
+                        .child(div().w(gpui::relative(0.39)).child(tr!(COMMIT_FORM_NAME)))
+                        .child(
+                            div()
+                                .w(px(100.))
+                                .flex_shrink_0()
+                                .child(tr!(WORKFLOW_FILE_STATE)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(tr!(WORKFLOW_RELATIVE_DIRECTORY)),
+                        ),
+                )
+            })
             .children(self.commit_panel_ongoing_banner(cx))
             .child(
                 div()
@@ -1830,6 +1870,13 @@ impl DesktopView {
         if let Some(draft) = self.draft() {
             draft.focus_handle(cx).focus(window, cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_separate_staged_files(&mut self, cx: &mut Context<Self>) {
+        self.commit_staging_view = !self.commit_staging_view;
+        self.save_preferences();
+        self.refresh_app_menus(cx);
         cx.notify();
     }
 
@@ -1927,7 +1974,10 @@ impl DesktopView {
         }
     }
 
-    fn commit_composer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn commit_composer(&self, cx: &mut Context<Self>) -> Div {
+        if matches!(&self.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))) {
+            return div();
+        }
         let Some(draft) = self.draft() else {
             return div();
         };
@@ -2135,6 +2185,16 @@ impl DesktopView {
                                 }))
                                 .child(format!("{first_line_chars}")),
                         )
+                    })
+                    .children({
+                        #[cfg(windows)]
+                        {
+                            Some(self.spelling_button(cx))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            None::<AnyElement>
+                        }
                     })
                     .child(
                         icon_button(
@@ -2436,6 +2496,54 @@ impl DesktopView {
         (cache.rows.clone().unwrap_or_default(), cache.stats)
     }
 
+    pub(super) fn move_working_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let state = &self.workspace.daily;
+        if self.overlay.is_some() || state.changes_loading || state.awaiting_validation() {
+            return;
+        }
+        let Some(snapshot) = state.changes.clone() else {
+            return;
+        };
+        let (rows, _) = self.cached_commit_tree(&snapshot, cx);
+        let current = rows.iter().position(|row| matches!(row,
+            CommitTreeRow::File { entry, .. } if state.selection.as_ref().is_some_and(|(side, path)|
+                *path == entry.path && (!self.commit_staging_view || *side == entry.preferred_side))));
+        let mut files = rows.iter().enumerate().filter_map(|(i, row)| {
+            if let CommitTreeRow::File { entry, .. } = row {
+                Some((i, entry))
+            } else {
+                None
+            }
+        });
+        let next = if forward {
+            files.find(|(i, _)| current.is_none_or(|cur| *i > cur))
+        } else {
+            files.rfind(|(i, _)| current.is_none_or(|cur| *i < cur))
+        };
+        if let Some((index, entry)) = next {
+            if self.commit_staging_view {
+                let lists = split_file_lists(&rows);
+                let pane = usize::from(entry.preferred_side == DiffSide::Staged);
+                let first_file_row = lists[pane].start + 1;
+                self.daily_ui.split_files_scroll[pane]
+                    .scroll_to_item(index - first_file_row, ScrollStrategy::Center);
+            } else {
+                self.daily_ui
+                    .files_scroll
+                    .scroll_to_item(index, ScrollStrategy::Center);
+            }
+            self.dispatch_daily(
+                DailyAction::OpenChange {
+                    snapshot,
+                    side: entry.preferred_side,
+                    path: entry.path.clone(),
+                },
+                cx,
+            );
+            self.show_working_patch(true, cx);
+        }
+    }
+
     fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
         let (rows, _) = self.cached_commit_tree(snapshot, cx);
         if rows.is_empty() && self.daily_ui.tree_cache.borrow().build.is_some() {
@@ -2444,34 +2552,101 @@ impl DesktopView {
         if rows.is_empty() {
             return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
         }
-        let count = rows.len();
-        let snapshot = snapshot.clone();
-        div()
+        let panel = div()
             .id("commit-changes")
+            .track_focus(&self.working_focus)
+            .key_context("WorkingFiles")
             .role(Role::Tree)
             .aria_label(tr!(COMMIT_WORKING_CHANGES_TREE))
+            .flex()
+            .flex_col()
             .flex_1()
-            .min_h_0()
-            .child(
-                uniform_list(
+            .min_h_0();
+        if !self.commit_staging_view {
+            return panel
+                .child(self.working_file_list(
                     "working-files",
-                    count,
-                    cx.processor(move |view, range: Range<usize>, _, cx| {
-                        range
-                            .filter_map(|index| {
-                                let row = rows.get(index)?;
-                                Some(view.render_commit_tree_row(&snapshot, index, row, cx))
-                            })
-                            .collect::<Vec<_>>()
+                    snapshot,
+                    &rows,
+                    0..rows.len(),
+                    &self.daily_ui.files_scroll,
+                    cx,
+                ))
+                .into_any_element();
+        }
+        panel
+            .children(
+                split_file_lists(&rows)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, range)| {
+                        let header_index = range.start;
+                        let header = rows.get(header_index).filter(|_| !range.is_empty())?;
+                        let files = (header_index + 1)..range.end;
+                        let id = if i == 0 {
+                            "unstaged-files"
+                        } else {
+                            "staged-files"
+                        };
+                        Some(
+                            div()
+                                .id(id)
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .when(i == 1, |pane| {
+                                    pane.border_t_1().border_color(rgb(theme().border))
+                                })
+                                .when(files.is_empty(), |pane| pane.flex_shrink_0())
+                                .child(div().flex_shrink_0().bg(rgb(theme().panel)).child(
+                                    self.render_commit_tree_row(snapshot, header_index, header, cx),
+                                ))
+                                .when(!files.is_empty(), |pane| {
+                                    pane.flex_1().child(self.working_file_list(
+                                        id,
+                                        snapshot,
+                                        &rows,
+                                        files,
+                                        &self.daily_ui.split_files_scroll[i],
+                                        cx,
+                                    ))
+                                }),
+                        )
                     }),
-                )
-                .size_full()
-                .min_h_0()
-                .px(px(4.))
-                .py(px(4.))
-                .track_scroll(&self.daily_ui.files_scroll),
             )
             .into_any_element()
+    }
+
+    fn working_file_list(
+        &self,
+        id: &'static str,
+        snapshot: &Arc<ChangesSnapshot>,
+        rows: &Rc<Vec<CommitTreeRow>>,
+        range: Range<usize>,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let snapshot = snapshot.clone();
+        let rows = rows.clone();
+        let offset = range.start;
+        uniform_list(
+            id,
+            range.len(),
+            cx.processor(move |view, visible: Range<usize>, _, cx| {
+                visible
+                    .map(|index| {
+                        let index = offset + index;
+                        view.render_commit_tree_row(&snapshot, index, &rows[index], cx)
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .px(px(4.))
+        .track_scroll(scroll)
     }
 
     fn render_commit_tree_row(
@@ -2786,6 +2961,7 @@ impl DesktopView {
     ) -> AnyElement {
         let staging_view = self.commit_staging_view;
         let (mark, description, color) = change_status(&entry.display_kind);
+        let table = self.working_patch_open();
         let file_name_str = entry
             .path
             .file_name()
@@ -2801,7 +2977,7 @@ impl DesktopView {
         } else {
             file_name_str
         };
-        let parent_hint = show_parent_hint
+        let parent_hint = (show_parent_hint || table)
             .then(|| {
                 entry
                     .path
@@ -2825,18 +3001,8 @@ impl DesktopView {
         let state = entry.state;
         let is_deleted = matches!(entry.display_kind, ChangeKind::Deleted);
         let is_conflicted = matches!(entry.display_kind, ChangeKind::Conflicted(_));
-        let ctx_file = entry
-            .unstaged
-            .clone()
-            .or_else(|| entry.staged.clone())
-            .unwrap_or(FileChange {
-                path: file_path.clone(),
-                previous_path: entry.previous_path.clone(),
-                kind: entry.display_kind.clone(),
-            });
-        let ctx_is_staged = entry.staged.is_some();
-        let ctx_is_unstaged = entry.unstaged.is_some();
-        let ctx_is_untracked = entry.is_untracked;
+        let context_snapshot = snapshot.clone();
+        let context_path = file_path.clone();
         let indent = if staging_view { 10. } else { 16. } + (depth as f32 * 14.);
 
         div()
@@ -2903,7 +3069,8 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .flex_1()
+                    .when(table, |r| r.w(gpui::relative(0.36)).flex_shrink_0())
+                    .when(!table, |r| r.flex_1())
                     .min_w_0()
                     .overflow_hidden()
                     .child(
@@ -2912,7 +3079,7 @@ impl DesktopView {
                             .text_color(rgb(color))
                             .when(is_deleted, |t| t.line_through()),
                     )
-                    .when_some(parent_hint, |r, dir| {
+                    .when_some(parent_hint.clone().filter(|_| !table), |r, dir| {
                         r.child(
                             elide(dir)
                                 .text_size(rems(0.72))
@@ -2920,19 +3087,35 @@ impl DesktopView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(rems(0.7))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(color))
-                    .child(mark),
-            )
+            .when(table, |row| {
+                row.child(
+                    elide(description.clone())
+                        .w(px(100.))
+                        .flex_shrink_0()
+                        .text_color(rgb(color)),
+                )
+                .child(
+                    elide(parent_hint.unwrap_or_else(|| ".".into()))
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(theme().subtle)),
+                )
+            })
+            .when(!table, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(rems(0.7))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .child(mark),
+                )
+            })
             .when(staging_view, |row| {
                 if is_conflicted {
                     row.child(div().w(px(20.)).flex_shrink_0())
                 } else {
-                    let is_stage = entry.staged.is_none();
+                    let is_stage = side == DiffSide::Unstaged;
                     let tip = if is_stage {
                         tr!(COMMIT_STAGE_FILE)
                     } else {
@@ -2969,19 +3152,45 @@ impl DesktopView {
                         cx,
                     );
                     view.show_working_patch(true, cx);
+                    view.working_focus.focus(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    if !view
+                        .workspace
+                        .daily
+                        .changes
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &context_snapshot))
+                    {
+                        return;
+                    }
+                    if !view
+                        .workspace
+                        .daily
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(s, p)| *s == side && *p == context_path)
+                    {
+                        view.dispatch_daily(
+                            DailyAction::OpenChange {
+                                snapshot: context_snapshot.clone(),
+                                side,
+                                path: context_path.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                    view.show_working_patch(true, cx);
+                    view.working_focus.focus(window, cx);
                     view.open_menu(
                         MenuKind::WorkingChange(WorkingChangeMenuTarget::File {
+                            snapshot: context_snapshot.clone(),
                             side,
-                            file: ctx_file.clone(),
-                            is_staged: ctx_is_staged,
-                            is_unstaged: ctx_is_unstaged,
-                            is_untracked: ctx_is_untracked,
-                            check_state: state,
+                            path: context_path.clone(),
+                            check_state: Some(state),
                         }),
                         event.position,
                         window,
@@ -3001,252 +3210,65 @@ impl DesktopView {
         let Some(snapshot) = self.workspace.daily.changes.clone() else {
             return Vec::new();
         };
-        let repo_root = snapshot.worktree.root.clone();
         let mut items = Vec::new();
-
         match target {
             WorkingChangeMenuTarget::File {
+                snapshot: source,
                 side,
-                file,
-                is_staged,
-                is_unstaged,
-                is_untracked,
+                path,
                 check_state,
             } => {
-                let path = file.path.clone();
-                let is_deleted = matches!(file.kind, ChangeKind::Deleted);
-                let is_conflicted = matches!(file.kind, ChangeKind::Conflicted(_));
-
-                if !self.commit_staging_view {
-                    if !is_conflicted {
-                        let s = snapshot.clone();
-                        let p = path.clone();
-                        let st = *check_state;
-                        let label = if st == CheckState::Checked {
-                            tr!(COMMIT_EXCLUDE_COMMIT)
-                        } else {
-                            tr!(COMMIT_INCLUDE_COMMIT_COMMIT)
-                        };
-                        items.push(menu_item(
-                            "wc-toggle-check",
-                            label,
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.toggle_merged_inclusion(&s, std::slice::from_ref(&p), st, cx);
-                            },
-                        ));
-                    }
-                    if *is_unstaged && !is_conflicted {
-                        let s = snapshot.clone();
-                        let p = path.clone();
-                        items.push(menu_item(
-                            "wc-stage",
-                            tr!(COMMIT_STAGE_GIT_INDEX),
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), vec![p.clone()], true, cx);
-                            },
-                        ));
-                    }
-                    if *is_staged && !is_conflicted {
-                        let s = snapshot.clone();
-                        let p = path.clone();
-                        items.push(menu_item(
-                            "wc-unstage",
-                            tr!(COMMIT_UNSTAGE_GIT_INDEX),
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), vec![p.clone()], false, cx);
-                            },
-                        ));
-                    }
-                } else {
-                    if *is_unstaged && !is_conflicted {
-                        let s = snapshot.clone();
-                        let p = path.clone();
-                        items.push(menu_item(
-                            "wc-stage",
-                            tr!(COMMIT_STAGE_FILE_COMMIT),
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), vec![p.clone()], true, cx);
-                            },
-                        ));
-                    }
-                    if *is_staged && !is_conflicted {
-                        let s = snapshot.clone();
-                        let p = path.clone();
-                        items.push(menu_item(
-                            "wc-unstage",
-                            tr!(COMMIT_UNSTAGE_FILE_COMMIT),
-                            None,
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), vec![p.clone()], false, cx);
-                            },
-                        ));
-                    }
-                }
-
-                items.push(menu_rule());
+                if !Arc::ptr_eq(source, &snapshot)
+                    || !self
+                        .workspace
+                        .daily
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(s, p)| s == side && p == path)
                 {
-                    let s = snapshot.clone();
-                    let p = path.clone();
-                    let open_side = *side;
-                    items.push(menu_item(
-                        "wc-diff",
-                        tr!(COMMIT_SHOW_DIFF),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.dispatch_daily(
-                                DailyAction::OpenChange {
-                                    snapshot: s.clone(),
-                                    side: open_side,
-                                    path: p.clone(),
-                                },
-                                cx,
-                            );
-                            view.show_working_patch(true, cx);
-                        },
-                    ));
+                    return items;
                 }
-                if !is_deleted {
-                    let p = path.clone();
-                    items.push(menu_item(
-                        "wc-edit",
-                        tr!(COMMIT_OPEN_EDITOR),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_project_file_tab(p.clone(), true, window, cx);
-                        },
-                    ));
-                }
-
+                let path = path.clone();
+                items = self.workflow_items(super::commands::FILE_MENU, cx);
                 items.push(menu_rule());
+                items.extend(self.workflow_items(&[&[super::commands::Command::Shelve]], cx));
+                if !self.commit_staging_view
+                    && let Some(state) = *check_state
+                    && !snapshot
+                        .unstaged
+                        .iter()
+                        .chain(&snapshot.staged)
+                        .any(|f| f.path == path && matches!(f.kind, ChangeKind::Conflicted(_)))
                 {
-                    let head = snapshot.head.clone();
-                    let rb_side = *side;
-                    let rb_file = file.clone();
-                    items.push(menu_item(
-                        "wc-rollback",
-                        tr!(COMMIT_ROLLBACK_ACTION),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.open_rollback_dialog(
-                                head.clone(),
-                                rb_side,
-                                rb_file.clone(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ));
-                }
-                {
-                    let p = path.clone();
-                    items.push(menu_item(
-                        "wc-shelve",
-                        tr!(COMMIT_SHELVE_FILE_ACTION),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.open_shelve_dialog(vec![p.clone()], window, cx);
-                        },
-                    ));
-                }
-
-                if *is_untracked {
-                    let target_wt = snapshot.worktree.clone();
-                    let p_ignore = path.clone();
-                    let p_delete = path.clone();
-                    items.push(menu_rule());
-                    items.push(menu_item(
-                        "wc-gitignore",
-                        tr!(COMMIT_ADD_GITIGNORE),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.dispatch_daily(
-                                DailyAction::AddToGitignore {
-                                    target: target_wt.clone(),
-                                    paths: vec![p_ignore.clone()],
-                                },
-                                cx,
-                            );
-                        },
-                    ));
-                    items.push(menu_item(
-                        "wc-delete-untracked",
-                        tr!(COMMIT_DELETE_DISK_ACTION),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.open_delete_project_entry_dialog(
-                                p_delete.clone(),
-                                false,
-                                window,
-                                cx,
-                            );
-                        },
-                    ));
-                }
-
-                let rel_str = path.to_string_lossy().into_owned();
-                let abs_path = repo_root.join(&path);
-                let abs_str = abs_path.to_string_lossy().into_owned();
-                items.push(menu_rule());
-                items.push(menu_item(
-                    "wc-copy-rel",
-                    tr!(COMMON_COPY_RELATIVE_PATH),
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(rel_str.clone()));
-                        view.close_overlay(window, cx);
-                    },
-                ));
-                items.push(menu_item(
-                    "wc-copy-abs",
-                    tr!(COMMON_COPY_ABSOLUTE_PATH),
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(abs_str.clone()));
-                        view.close_overlay(window, cx);
-                    },
-                ));
-                items.push(menu_item(
-                    "wc-reveal",
-                    if cfg!(target_os = "macos") {
-                        tr!(COMMON_REVEAL_FINDER)
+                    let label = if state == CheckState::Checked {
+                        tr!(COMMIT_EXCLUDE_COMMIT)
                     } else {
-                        tr!(COMMON_REVEAL_FILE_MANAGER)
-                    },
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        view.close_overlay(window, cx);
-                        if let Err(err) = reveal_in_file_manager(&abs_path, cx) {
-                            view.notice = Some(err);
-                            cx.notify();
-                        }
-                    },
-                ));
+                        tr!(COMMIT_INCLUDE_COMMIT_COMMIT)
+                    };
+                    items.push(menu_item(
+                        "wc-toggle-check",
+                        label,
+                        None,
+                        cx,
+                        move |view, _, w, cx| {
+                            view.close_overlay(w, cx);
+                            if view
+                                .workspace
+                                .daily
+                                .changes
+                                .as_ref()
+                                .is_some_and(|s| Arc::ptr_eq(s, &snapshot))
+                            {
+                                view.toggle_merged_inclusion(
+                                    &snapshot,
+                                    std::slice::from_ref(&path),
+                                    state,
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                }
             }
             WorkingChangeMenuTarget::Group {
                 title,
@@ -4436,7 +4458,7 @@ impl DesktopView {
         }
     }
 
-    fn jump_working_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(super) fn jump_working_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(patch) = self.daily_ui.patch.as_ref() else {
             return;
         };
@@ -5137,6 +5159,35 @@ fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn split_file_lists_use_distinct_ranges_even_when_one_list_is_empty() {
+        let header = |kind| CommitTreeRow::Group {
+            kind,
+            collapse_key: kind.key().into(),
+            expanded: true,
+            file_count: 0,
+            state: CheckState::Unchecked,
+        };
+        let row = |side| CommitTreeRow::File {
+            depth: 0,
+            entry: MergedChange::from_single(side, file("dual.txt", ChangeKind::Modified)),
+            show_parent_hint: true,
+        };
+        let rows = [
+            header(CommitGroupKind::Unstaged),
+            row(DiffSide::Unstaged),
+            header(CommitGroupKind::Staged),
+            row(DiffSide::Staged),
+        ];
+        assert_eq!(split_file_lists(&rows), [0..2, 2..4]);
+        let rows = [
+            header(CommitGroupKind::Unstaged),
+            header(CommitGroupKind::Staged),
+            row(DiffSide::Staged),
+        ];
+        assert_eq!(split_file_lists(&rows), [0..1, 1..3]);
+    }
 
     fn file(path: &str, kind: ChangeKind) -> FileChange {
         FileChange {
