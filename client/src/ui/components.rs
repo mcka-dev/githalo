@@ -109,6 +109,7 @@ pub(super) struct ThemePalette {
     pub editor_line_num: u32,
     pub editor_current_line_bg: u32,
     pub editor_selection_bg: u32,
+    pub editor_selection_fg: u32,
     pub editor_bookmark_color: u32,
     pub editor_bookmark_gutter_bg: u32,
     pub editor_match_bg: u32,
@@ -247,7 +248,8 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     editor_gutter_border: 0x262930,
     editor_line_num: 0x767d8c,
     editor_current_line_bg: 0x20232b,
-    editor_selection_bg: 0x1c2f2e,
+    editor_selection_bg: 0x1672ce,
+    editor_selection_fg: 0xffffff,
     editor_bookmark_color: 0xe5b473,
     editor_bookmark_gutter_bg: 0x2c261c,
     editor_match_bg: 0x5d4418,
@@ -394,7 +396,8 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     editor_gutter_border: 0xe6eaf1,
     editor_line_num: 0x6b778a,
     editor_current_line_bg: 0xf1f6fd,
-    editor_selection_bg: 0xc8ece4,
+    editor_selection_bg: 0x075bbb,
+    editor_selection_fg: 0xffffff,
     editor_bookmark_color: 0xc27710,
     editor_bookmark_gutter_bg: 0xfef3db,
     editor_match_bg: 0xfde68a,
@@ -455,6 +458,37 @@ pub(super) fn theme() -> &'static ThemePalette {
         &LIGHT_PALETTE
     } else {
         &DARK_PALETTE
+    }
+}
+
+#[test]
+fn selected_text_stands_out_in_both_themes() {
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = ((color >> shift) & 255) as f64 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
+        let bg = luminance(palette.editor_selection_bg);
+        let contrast = |color| {
+            let other = luminance(color);
+            (bg.max(other) + 0.05) / (bg.min(other) + 0.05)
+        };
+        assert!(contrast(palette.editor_selection_fg) >= 4.5);
+        for surface in [
+            palette.panel,
+            palette.card,
+            palette.popup,
+            palette.editor_current_line_bg,
+        ] {
+            assert!(contrast(surface) >= 3.0, "selection on #{surface:06x}");
+        }
     }
 }
 

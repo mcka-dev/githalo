@@ -907,7 +907,12 @@ impl DesktopView {
         let t = theme();
         let (bg, border, fg, icon_color, dot_color, button_tone) = match info.tone {
             UpdateTone::Checking => (
-                t.card, t.border, t.muted, t.muted, t.brand, ButtonTone::Neutral,
+                t.card,
+                t.border,
+                t.muted,
+                t.muted,
+                t.brand,
+                ButtonTone::Neutral,
             ),
             UpdateTone::Available => (
                 t.card,

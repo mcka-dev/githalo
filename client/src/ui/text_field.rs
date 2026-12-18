@@ -175,6 +175,9 @@ pub(super) struct TextField {
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
+    pub(super) misspellings: Vec<Range<usize>>,
+    #[cfg(windows)]
+    pub(super) spell_task: Option<gpui::Task<()>>,
     layout: Option<FieldLayout>,
     dragging: bool,
     edit_menu: Option<EditMenu>,
@@ -222,6 +225,9 @@ impl TextField {
             anchor: if select_all { 0 } else { end },
             caret: end,
             marked: None,
+            misspellings: Vec::new(),
+            #[cfg(windows)]
+            spell_task: None,
             layout: None,
             dragging: false,
             edit_menu: None,
@@ -296,6 +302,7 @@ impl TextField {
 
     // Restoring a saved query must not enqueue an input event that scrolls the list to the top.
     pub(super) fn restore_text(&mut self, value: String, cx: &mut Context<Self>) {
+        self.misspellings.clear();
         let len = value.len();
         self.text = value;
         self.anchor = len;
@@ -408,7 +415,8 @@ impl TextField {
         self.changed(window, cx);
     }
 
-    fn changed(&self, window: &Window, cx: &mut Context<Self>) {
+    fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.misspellings.clear();
         window.notify_text_input_changed(&self.focus);
         cx.emit(Changed);
         cx.notify();
@@ -857,6 +865,7 @@ impl EntityInputHandler for TextField {
         self.text.replace_range(target.clone(), text);
         let end = target.start + text.len();
         self.marked = (!text.is_empty()).then_some(target.start..end);
+        self.misspellings.clear();
         let inserted_units = text.encode_utf16().count();
         let bytes = selected
             .map(|selected| {
@@ -937,7 +946,7 @@ impl TextField {
                 .marked
                 .as_ref()
                 .map_or((start, start), |mark| (mark.start, mark.end));
-            let mut cuts = [
+            let mut base_cuts = [
                 start,
                 end,
                 selection.start.clamp(start, end),
@@ -945,30 +954,55 @@ impl TextField {
                 mark_start.clamp(start, end),
                 mark_end.clamp(start, end),
             ];
+            let first = self.misspellings.partition_point(|r| r.end <= start);
+            let remaining = &self.misspellings[first..];
+            let spelling = &remaining[..remaining.partition_point(|r| r.start < end)];
+            let mut extra;
+            let cuts = if spelling.is_empty() {
+                base_cuts.as_mut_slice()
+            } else {
+                extra = Vec::with_capacity(base_cuts.len() + 2 * spelling.len());
+                extra.extend(base_cuts);
+                for range in spelling {
+                    extra.extend([range.start.max(start), range.end.min(end)]);
+                }
+                extra.as_mut_slice()
+            };
             cuts.sort_unstable();
             let runs = cuts
                 .windows(2)
                 .filter(|cut| cut[0] < cut[1])
                 .map(|cut| {
                     let offset = cut[0];
+                    let selected = focused && selection.contains(&offset);
                     TextRun {
                         len: cut[1] - offset,
                         font: style.font(),
-                        color: rgb(if self.text.is_empty() {
+                        color: rgb(if selected {
+                            theme().editor_selection_fg
+                        } else if self.text.is_empty() {
                             theme().subtle
                         } else {
                             theme().text
                         })
                         .into(),
-                        background_color: (focused && selection.contains(&offset))
-                            .then(|| rgb(theme().editor_selection_bg).into()),
-                        underline: (mark_start <= offset && offset < mark_end).then(|| {
-                            UnderlineStyle {
-                                color: Some(rgb(theme().link).into()),
+                        background_color: selected.then(|| rgb(theme().editor_selection_bg).into()),
+                        underline: {
+                            let composing = mark_start <= offset && offset < mark_end;
+                            let typo = spelling.iter().any(|r| r.contains(&offset));
+                            (composing || typo).then(|| UnderlineStyle {
+                                color: Some(
+                                    rgb(if composing {
+                                        theme().link
+                                    } else {
+                                        theme().error
+                                    })
+                                    .into(),
+                                ),
                                 thickness: px(1.),
-                                wavy: false,
-                            }
-                        }),
+                                wavy: !composing,
+                            })
+                        },
                         strikethrough: None,
                     }
                 })

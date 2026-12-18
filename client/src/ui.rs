@@ -368,6 +368,7 @@ pub struct DesktopView {
     log_focus: FocusHandle,
     search: Entity<TextField>,
     repo_filter: Entity<TextField>,
+    working_filter: Entity<TextField>,
     repo_filter_mode: sidebar::RepoFilterMode,
     nested_visible_limits: BTreeMap<WorktreeId, usize>,
     nested_limits_version: u64,
@@ -407,10 +408,12 @@ pub struct DesktopView {
     task_workspace_active: bool,
     start_working_tree: bool,
     workflow_keys: bool,
+    spelling: std::sync::Arc<githalo::i18n::SpellSettings>,
     show_workflow_toolbar: bool,
     working_files_height: Pixels,
     working_files_drag: Option<(Pixels, Pixels)>,
     working_journal_height: Option<Pixels>,
+    working_journal_collapsed: bool,
     working_journal_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
     working_focus: FocusHandle,
     history_file_focus: FocusHandle,
@@ -637,6 +640,20 @@ impl DesktopView {
             cx.notify();
         })
         .detach();
+        let working_filter = cx.new(|cx| TextField::search(msg::EDITOR_FILTER_FILES_ACTION, cx));
+        cx.subscribe(
+            &working_filter,
+            |view, field, _: &text_field::Changed, cx| {
+                let query = field
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .replace('\\', "/")
+                    .to_lowercase();
+                view.filter_working_files(query, cx);
+            },
+        )
+        .detach();
         let repo_filter =
             cx.new(|cx| TextField::search(msg::WINDOW_FILTER_REPOSITORIES_ACTION, cx));
         cx.subscribe(&repo_filter, |view, _, _: &text_field::Changed, cx| {
@@ -793,6 +810,7 @@ impl DesktopView {
             log_focus: cx.focus_handle(),
             search,
             repo_filter,
+            working_filter,
             repo_filter_mode: sidebar::RepoFilterMode::All,
             nested_visible_limits: BTreeMap::new(),
             nested_limits_version: 0,
@@ -832,6 +850,7 @@ impl DesktopView {
             task_workspace_active: prefs.start_working_tree,
             start_working_tree: prefs.start_working_tree,
             workflow_keys: prefs.workflow_keys,
+            spelling: std::sync::Arc::new(prefs.spelling),
             show_workflow_toolbar: prefs.show_workflow_toolbar,
             working_files_height: px(f32::from(prefs.working_files_height)),
             working_files_drag: None,
@@ -839,6 +858,7 @@ impl DesktopView {
                 .working_journal_height
                 .map(|height| px(f32::from(height))),
             working_journal_drag: None,
+            working_journal_collapsed: prefs.working_journal_collapsed,
             working_focus: cx.focus_handle(),
             history_file_focus: cx.focus_handle(),
             file_positions: Default::default(),
@@ -1110,11 +1130,13 @@ impl DesktopView {
             auto_check_updates: self.auto_check_updates,
             start_working_tree: self.start_working_tree,
             workflow_keys: self.workflow_keys,
+            spelling: (*self.spelling).clone(),
             show_workflow_toolbar: self.show_workflow_toolbar,
             working_files_height: f32::from(self.working_files_height).round() as u16,
             working_journal_height: self
                 .working_journal_height
                 .map(|height| f32::from(height).round() as u16),
+            working_journal_collapsed: self.working_journal_collapsed,
             commit_draft_height: f32::from(self.daily_ui.draft_height).round() as u16,
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
@@ -2476,6 +2498,7 @@ impl DesktopView {
                     && state.selection.is_none()
                     && let Some(snapshot) = &state.changes
                     && !self.selection_cleared(snapshot)
+                    && !self.daily_ui.filter.active()
                 {
                     use githalo::staging::{ChangeKind, DiffSide};
                     if let Some((side, file)) = snapshot
@@ -3231,7 +3254,8 @@ impl DesktopView {
                             .child(text)
                     }))
                     .when(enabled, |b| {
-                        b.tab_index(0).selectable_button_feedback(active_bg.is_some())
+                        b.tab_index(0)
+                            .selectable_button_feedback(active_bg.is_some())
                     })
             };
             div()
@@ -3928,6 +3952,8 @@ impl Render for DesktopView {
                     cx.notify();
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
+                } else if view.working_filter.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.working_filter, window, cx);
                 } else if view.repo_filter.focus_handle(cx).is_focused(window) {
                     view.dismiss_search(&view.repo_filter, window, cx);
                 } else if view.branches_ui.search.focus_handle(cx).is_focused(window) {

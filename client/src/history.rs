@@ -377,6 +377,40 @@ pub fn recent_with_limit(root: &Path, limit: usize) -> Result<Vec<Commit>, Strin
     recent_for_branch(root, limit, None)
 }
 
+// A Git ref cannot contain a newline. Keep a single endpoint compatible with saved tabs.
+pub fn toggle_log_ref(current: Option<&str>, reference: &str) -> Option<String> {
+    let mut refs: Vec<_> = current.into_iter().flat_map(str::lines).collect();
+    if refs.contains(&reference) {
+        refs.retain(|r| *r != reference);
+    } else {
+        refs.push(reference);
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    (!refs.is_empty()).then(|| refs.join("\n"))
+}
+
+fn resolve_log_refs(root: &Path, refs: &str) -> Result<Vec<u8>, String> {
+    let mut queries = String::new();
+    for name in refs.lines() {
+        if !(name == "HEAD" || name.starts_with("refs/") || is_oid(name.as_bytes())) {
+            return Err(tr!(REVISION_INVALID_BRANCH_COMMIT_ID).into());
+        }
+        queries.push_str(name);
+        queries.push_str("^{commit}\n");
+    }
+    let mut resolve = read_command(root);
+    resolve.args(["cat-file", "--batch-check=%(objectname)"]);
+    let data = run_with_stdin(&mut resolve, queries.as_bytes())?;
+    // A deleted ref must not turn a restricted query into an unrestricted log.
+    let mut endpoints = Vec::with_capacity(data.len());
+    for line in data.split(|b| *b == b'\n').filter(|oid| is_oid(oid)) {
+        endpoints.extend_from_slice(line);
+        endpoints.push(b'\n');
+    }
+    Ok(endpoints)
+}
+
 pub fn recent_for_branch(
     root: &Path,
     limit: usize,
@@ -394,7 +428,18 @@ pub fn recent_for_branch(
     .arg(format!("--max-count={limit}"))
     .arg(COMMIT_LOG_FORMAT);
 
-    if let Some(reference) = branch_ref.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut endpoints = None;
+    if let Some(refs) = branch_ref.filter(|s| s.contains('\n')) {
+        let verified = resolve_log_refs(root, refs)?;
+        if verified.is_empty() {
+            return Ok(Vec::new());
+        }
+        cmd.arg("--stdin");
+        endpoints = Some(verified);
+    } else if let Some(reference) = branch_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        if reference.starts_with('-') {
+            return Err(tr!(REVISION_INVALID_BRANCH_COMMIT_ID).into());
+        }
         let verified = read_command(root)
             .args([
                 "rev-parse",
@@ -437,7 +482,11 @@ pub fn recent_for_branch(
     // on the UI thread, and an unavailable decoration must not hide the history.
     let (data, mut refs_by_oid) = std::thread::scope(|scope| {
         let refs = scope.spawn(|| read_commit_refs(root));
-        (run(cmd.arg("--")), refs.join().unwrap_or_default())
+        let data = match endpoints {
+            Some(input) => run_with_stdin(&mut cmd, &input),
+            None => run(cmd.arg("--")),
+        };
+        (data, refs.join().unwrap_or_default())
     });
     let data = data?;
     if data.is_empty() {
@@ -1413,9 +1462,8 @@ fn parse_name_status_record<'a>(
     let status = std::str::from_utf8(code)
         .map_err(|_| tr!(REVISION_INVALID_GIT_FILE_STATUS))?
         .to_owned();
-    let mut next_path = || {
-        os_string(fields.next().ok_or(tr!(REVISION_MISSING_GIT_FILE_PATH))?).map(PathBuf::from)
-    };
+    let mut next_path =
+        || os_string(fields.next().ok_or(tr!(REVISION_MISSING_GIT_FILE_PATH))?).map(PathBuf::from);
     let first = next_path()?;
     let (path, previous_path) = if status.starts_with(['R', 'C']) {
         (next_path()?, Some(first))

@@ -29,14 +29,18 @@ Use the **+** menu in **Repos** to add an existing worktree, clone a repository,
 | **Log Graph** | Filter commit history by text, hash, `author:`, `branch:`, `after:`, or `before:`. Select commits and changed files to review their diffs. **Window → Open Log Window** opens the loaded history in a separate window. |
 | **Compare** | Open a file comparison with **Query → Show Changes** or `F4` in the file and history shortcut profile. For supported working files, **Edit working file** opens the Index draft on the left and the Working Tree draft on the right. **Take Left Block** and **Take Right Block** transfer the selected change block to the opposite draft. Each draft has its own **Save** button. |
 | **Index Editor** | Open **Local → Index Editor** for a supported tracked text file. Review HEAD, Index, and Working Tree side by side, copy selected text from either source into the Index draft, and save the staged version. |
-| **Commit** | Use **Staged Changes** to commit the index or **Local Changes** to choose working files. **Select from Log** reuses an earlier message or inserts its commit ID. **Amend last commit** loads the last message and checks that HEAD is still the expected commit before saving. On Windows, the spelling button uses the installed English and Russian system dictionaries. |
+| **Commit** | Use **Staged Changes** to commit the index or **Local Changes** to choose working files. **Select from Log** reuses an earlier message or inserts its commit ID. **Amend last commit** loads the last message and checks that HEAD is still the expected commit before saving. On Windows, GitHalo underlines possible spelling mistakes as you type. Use the book button for suggestions or to add words to your personal dictionary. Choose installed English and Russian dictionaries under **Edit → Preferences → Workspace & Layout**. |
 | **Clean Working Tree** | Use **Local → Clean Working Tree** to preview removal of untracked files. The dialog offers options for ignored files and untracked directories. Review the paths before confirming removal. |
 
 On Windows, new profiles enable **File and history shortcuts**. In this profile, `Ctrl+K` opens Commit, `Ctrl+T` stages the selection, `Ctrl+Shift+T` unstages it, and `Ctrl+Alt+T` opens Index Editor. `Ctrl+L` opens Log with the current selection as context. Use **Edit → Preferences → Workspace & Layout** to change the shortcut profile or enable **Open Working Tree at startup**. The default startup view is **Log Graph**.
 
 GitHalo also includes project file search and editing, cross-repository commit search, linked worktree management, and Stash and Shelf views. Push previews show the source and destination branches before you send changes.
 
+On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
+
 ### Selecting multiple changed files
+
+Press **Ctrl+F** in the list to filter by relative path. Use the state picker to narrow the results further. **Ctrl+A** selects matching files in the active list, even inside collapsed folders. Filtering leaves the index intact, so **Commit → Staged Changes** still includes hidden staged files. Click the **Journal** heading to collapse or expand the history panel.
 
 In **Working Tree → Changed files**, click a folder name to select every changed file inside it, including files in collapsed subfolders. Click the arrow to expand or collapse a folder without changing the selection. Folder counts show how many files are selected out of the total. For a flat list, open **Commit view options** (the eye icon) and turn off **Group by Directory**.
 
@@ -47,6 +51,8 @@ Right-click a selected file or folder or press **Shift+F10** for group actions. 
 ### Working with a local branch
 
 In **Branches and tags**, click a branch once to select it and show **Log Graph** without switching the working branch. Depending on your branch view settings, GitHalo filters the graph by branch or jumps to the branch tip. Double-click a local branch to check it out. Double-click a remote branch to open the tracking branch dialog.
+
+**Ctrl+click** branches and tags to combine their histories in the graph. Shared commits appear once. Branch actions apply to the selected row. In a separate Log window, select a merge parent to see the file list and diff relative to that parent.
 
 Right-click a local branch in **Branches and tags** or select it and press **Shift+F10**. With workflow shortcuts enabled, **Alt+Page Up** previews a push of that branch. **Push To…** (**Alt+Shift+Page Up**) lets you choose a destination such as `origin/review/topic` without changing the branch's upstream.
 
@@ -71,7 +77,7 @@ git fetch --deepen=1
 
 ## Local data and interface language
 
-On Windows, repository registrations and workspace state are stored in `%LOCALAPPDATA%\githalo\workspace.sqlite3`. Preferences are stored in `preferences.ini` beside the database. Set `GITHALO_DB` to a database path in a separate directory to use an isolated workspace and preferences during development. The client interface uses the [English message catalog](locales/en-US.ftl).
+On Windows, the ZIP and installer built by `windows/package.ps1` use `%LOCALAPPDATA%\GitHalo-mcka-dev\workspace.sqlite3`. Regular source builds keep `%LOCALAPPDATA%\githalo\workspace.sqlite3`. Preferences are stored in `preferences.ini` beside the database. Set `GITHALO_DB` to a database path in a separate directory to use an isolated workspace and preferences during development. The client interface uses the [English message catalog](locales/en-US.ftl).
 
 ## Development checks
 

@@ -421,11 +421,43 @@ fn combine_check_state(total: usize, checked: usize, partial: usize) -> CheckSta
     }
 }
 
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct WorkingFilter {
+    path: String,
+    kind: Option<ChangeKind>,
+}
+
+impl WorkingFilter {
+    pub(super) fn active(&self) -> bool {
+        !self.path.is_empty() || self.kind.is_some()
+    }
+
+    fn matches(&self, entry: &MergedChange) -> bool {
+        self.kind.as_ref().is_none_or(|k| {
+            std::mem::discriminant(k) == std::mem::discriminant(&entry.display_kind)
+        }) && (self.path.is_empty()
+            || entry
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase()
+                .contains(&self.path))
+    }
+
+    fn label(&self) -> String {
+        self.kind.as_ref().map_or_else(
+            || tr!(WORKFLOW_ALL_STATES).to_owned(),
+            |kind| change_status(kind).1,
+        )
+    }
+}
+
 fn build_commit_tree_rows(
     snapshot: &ChangesSnapshot,
     staging_view: bool,
     group_by_dir: bool,
     overrides: Option<&BTreeMap<PathBuf, PathInclusion>>,
+    filter: &WorkingFilter,
 ) -> (Vec<CommitTreeRow>, CommitTreeStats) {
     let mut rows = Vec::new();
     let mut stats = CommitTreeStats::default();
@@ -492,7 +524,14 @@ fn build_commit_tree_rows(
         out
     };
 
-    for (kind, entries) in groups {
+    // Filtering scopes row actions but never changes the actual commit contents.
+    for (kind, mut entries) in groups {
+        if filter.active() {
+            entries.retain(|entry| filter.matches(entry));
+            if !staging_view && entries.is_empty() {
+                continue;
+            }
+        }
         let total = entries.len();
         let checked = entries
             .iter()
@@ -585,21 +624,23 @@ struct CommitTreeCache {
 const MAX_WORKING_UNDO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct DailyUi {
+    pub(super) filter: WorkingFilter,
     worktree: Option<WorktreeTarget>,
     drafts: BTreeMap<(WorktreeId, u64), Entity<TextField>>,
     recent_messages: Vec<String>,
     last_commit: Option<u64>,
     amend: bool,
     selected_hunks: BTreeSet<usize>,
-    collapsed: HashSet<String>,
+    pub(super) collapsed: HashSet<String>,
+    pub(super) before_filter: Option<HashSet<String>>,
     inclusion_overrides: BTreeMap<(WorktreeId, u64), BTreeMap<PathBuf, PathInclusion>>,
     inclusion_version: u64,
     last_pruned_snapshot: Option<Weak<ChangesSnapshot>>,
     tree_cache: std::cell::RefCell<CommitTreeCache>,
     file_selection: Option<Rc<WorkingSelection>>,
     cleared_selection: Option<Weak<ChangesSnapshot>>,
-    files_scroll: UniformListScrollHandle,
-    split_files_scroll: [UniformListScrollHandle; 2],
+    pub(super) files_scroll: UniformListScrollHandle,
+    pub(super) split_files_scroll: [UniformListScrollHandle; 2],
     patch_scroll: UniformListScrollHandle,
     patch: Option<WorkingPatch>,
     patch_loader: super::history::PatchLoader,
@@ -646,12 +687,14 @@ impl Default for DailyUi {
     fn default() -> Self {
         Self {
             worktree: None,
+            filter: WorkingFilter::default(),
             drafts: BTreeMap::new(),
             recent_messages: Vec::new(),
             last_commit: None,
             amend: false,
             selected_hunks: BTreeSet::new(),
             collapsed: HashSet::new(),
+            before_filter: None,
             inclusion_overrides: BTreeMap::new(),
             inclusion_version: 0,
             last_pruned_snapshot: None,
@@ -830,6 +873,7 @@ impl DesktopView {
             self.daily_ui.amend = false;
             self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
+            self.daily_ui.before_filter = None;
             self.daily_ui.tree_cache.get_mut().visible = None;
             self.daily_ui.files_scroll = UniformListScrollHandle::new();
             self.daily_ui.split_files_scroll = Default::default();
@@ -946,6 +990,8 @@ impl DesktopView {
                         field
                     });
                     cx.subscribe(&draft, |view, field, _: &text_field::Changed, cx| {
+                        #[cfg(windows)]
+                        view.schedule_spelling(&field, cx);
                         if view.draft() == Some(&field) && !field.read(cx).text().is_empty() {
                             view.retain_active_tab();
                         }
@@ -1336,6 +1382,13 @@ impl DesktopView {
             .is_some_and(|d| !d.read(cx).text().is_empty())
     }
 
+    #[cfg(windows)]
+    pub(super) fn refresh_spelling(&self, cx: &mut Context<Self>) {
+        for draft in self.daily_ui.drafts.values() {
+            self.schedule_spelling(draft, cx);
+        }
+    }
+
     pub(super) fn draft(&self) -> Option<&Entity<TextField>> {
         self.active_worktree()
             .and_then(|worktree| self.daily_ui.drafts.get(&draft_key(worktree)))
@@ -1566,6 +1619,13 @@ impl DesktopView {
                         tr_format!(CommitRollbackFiles, count),
                     );
                 }
+                if self.daily_ui.filter.active() {
+                    return (
+                        selected_file_ref
+                            .is_some_and(|(_, f)| !matches!(f.kind, ChangeKind::Conflicted(_))),
+                        tr!(COMMIT_ROLLBACK_SELECTED_FILE_ACTION).to_owned(),
+                    );
+                }
                 let checked_n = stats.checked_non_conflicted_count;
                 if checked_n > 0 {
                     let tip = if self.commit_staging_view {
@@ -1607,7 +1667,8 @@ impl DesktopView {
         let can_shelve = self.daily_can_write()
             && state.changes.as_ref().is_some_and(|_| {
                 group.map_or(
-                    stats.checked_non_conflicted_count > 0 || has_selected_file,
+                    (!self.daily_ui.filter.active() && stats.checked_non_conflicted_count > 0)
+                        || has_selected_file,
                     |g| g.clean && self.files_ready(),
                 )
             });
@@ -1616,12 +1677,12 @@ impl DesktopView {
             .as_ref()
             .is_some_and(|s| !s.staged.is_empty() || !s.unstaged.is_empty());
 
-        // Top 7-button Rebased-style Commit toolbar
         let toolbar = div()
-            .h(px(32.))
+            .min_h(px(32.))
             .flex_shrink_0()
             .px(px(6.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(2.))
             .border_b_1()
@@ -1763,7 +1824,45 @@ impl DesktopView {
                     }))
                 }),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .max_w(px(360.))
+                    .mx(px(4.))
+                    .child(self.working_filter.clone()),
+            )
+            .child(
+                text_button(
+                    "working-state-filter",
+                    self.daily_ui.filter.label(),
+                    self.daily_ui.filter.kind.is_some(),
+                )
+                .h(px(24.))
+                .text_size(px(11.))
+                .on_click(cx.listener(
+                    |view, event: &gpui::ClickEvent, window, cx| {
+                        view.open_menu(MenuKind::WorkingFileStates, event.position(), window, cx);
+                    },
+                )),
+            )
+            .when(self.daily_ui.filter.active(), |bar| {
+                bar.child(
+                    icon_button(
+                        "clear-working-filter",
+                        Icon::Close,
+                        tr!(SIDEBAR_CLEAR_FILE_FILTER),
+                    )
+                    .size(px(24.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.daily_ui.filter.kind = None;
+                        view.working_filter
+                            .update(cx, |f, cx| f.restore_text(String::new(), cx));
+                        view.filter_working_files(String::new(), cx);
+                        view.working_focus.focus(window, cx);
+                    })),
+                )
+            })
             .when(
                 state.changes_loading && state.display_changes().is_none(),
                 |bar| {
@@ -2338,6 +2437,18 @@ impl DesktopView {
             return (group.clean && self.files_ready())
                 .then(|| (snap.head.clone(), group.rollback_targets(snap)));
         }
+        if self.daily_ui.filter.active() {
+            let (side, path) = state.selection.as_ref()?;
+            let list = if *side == DiffSide::Staged {
+                &snap.staged
+            } else {
+                &snap.unstaged
+            };
+            let file = list
+                .iter()
+                .find(|f| f.path == *path && !matches!(f.kind, ChangeKind::Conflicted(_)))?;
+            return Some((snap.head.clone(), vec![(*side, file.clone())]));
+        }
         if !self.commit_staging_view {
             let (include_full, include_staged_only) = self.collect_checked_commit_scope(snap);
             if !include_full.is_empty() || !include_staged_only.is_empty() {
@@ -2423,6 +2534,13 @@ impl DesktopView {
         let Some(snap) = state.changes.as_ref() else {
             return Vec::new();
         };
+        if self.daily_ui.filter.active() {
+            return state
+                .selection
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect();
+        }
         if !self.commit_staging_view {
             let (mut include_full, include_staged_only) = self.collect_checked_commit_scope(snap);
             include_full.extend(include_staged_only);
@@ -2442,6 +2560,31 @@ impl DesktopView {
             }
         }
         Vec::new()
+    }
+
+    pub(super) fn reset_working_tree_cache(&mut self) {
+        self.daily_ui.file_selection = None;
+        *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
+    }
+
+    pub(super) fn filter_working_files(&mut self, query: String, cx: &mut Context<Self>) {
+        self.daily_ui.filter.path = query;
+        if self.daily_ui.filter.active() {
+            if self.daily_ui.before_filter.is_none() {
+                self.daily_ui.before_filter = Some(std::mem::take(&mut self.daily_ui.collapsed));
+            } else {
+                self.daily_ui.collapsed.clear();
+            }
+        } else if let Some(previous) = self.daily_ui.before_filter.take() {
+            self.daily_ui.collapsed = previous;
+        }
+        self.reset_working_tree_cache();
+        self.daily_ui.files_scroll = Default::default();
+        self.daily_ui.split_files_scroll = Default::default();
+        if self.workspace.daily.selection.is_some() {
+            self.dispatch_daily(DailyAction::CloseChange, cx);
+        }
+        cx.notify();
     }
 
     fn cached_commit_tree(
@@ -2479,18 +2622,25 @@ impl DesktopView {
         if snapshot.staged.len() + snapshot.unstaged.len() > 512 {
             let input = snapshot.clone();
             let overrides = overrides.cloned();
+            let filter = self.daily_ui.filter.clone();
             let job = cx.background_executor().spawn(async move {
-                let rows =
-                    build_commit_tree_rows(&input, staging_view, group_by_dir, overrides.as_ref());
-                (input, rows)
+                let rows = build_commit_tree_rows(
+                    &input,
+                    staging_view,
+                    group_by_dir,
+                    overrides.as_ref(),
+                    &filter,
+                );
+                (input, rows, filter)
             });
             cache.build = Some(cx.spawn(async move |view, cx| {
-                let (input, (rows, stats)) = job.await;
+                let (input, (rows, stats), filter) = job.await;
                 let _ = view.update(cx, |view, cx| {
                     if !same_arc(view.workspace.daily.display_changes(), Some(&input))
                         || view.daily_ui.inclusion_version != inclusion_version
                         || view.commit_staging_view != staging_view
                         || view.commit_group_by_dir != group_by_dir
+                        || view.daily_ui.filter != filter
                     {
                         return;
                     }
@@ -2503,8 +2653,13 @@ impl DesktopView {
                 });
             }));
         } else {
-            let (rows, stats) =
-                build_commit_tree_rows(snapshot, staging_view, group_by_dir, overrides);
+            let (rows, stats) = build_commit_tree_rows(
+                snapshot,
+                staging_view,
+                group_by_dir,
+                overrides,
+                &self.daily_ui.filter,
+            );
             cache.visible = None;
             cache.rows = Some(Rc::new(rows));
             cache.stats = stats;
@@ -2552,6 +2707,22 @@ impl DesktopView {
     #[cfg(all(test, windows))]
     pub(super) fn test_collapsed_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snap = self.workspace.daily.changes.clone().unwrap();
+        self.daily_ui.collapsed.insert("saved-folder".to_owned());
+        self.filter_working_files("nested/".into(), cx);
+        assert!(self.daily_ui.collapsed.is_empty());
+        assert!(self.collect_toolbar_rollback_targets().is_none());
+        assert!(self.collect_toolbar_shelve_paths().is_empty());
+        self.select_all_working(cx);
+        assert_eq!(
+            self.current_file_selection().unwrap().paths(),
+            [PathBuf::from("nested/second.txt")]
+        );
+        assert_eq!(
+            self.collect_toolbar_shelve_paths(),
+            [PathBuf::from("nested/second.txt")]
+        );
+        self.filter_working_files(String::new(), cx);
+        assert!(self.daily_ui.collapsed.remove("saved-folder"));
         let (rows, _) = self.cached_commit_tree(&snap, cx);
         let (dir, key) = rows
             .iter()
@@ -2651,6 +2822,13 @@ impl DesktopView {
         let (rows, _) = self.cached_commit_tree(snapshot, cx);
         if rows.is_empty() && self.daily_ui.tree_cache.borrow().build.is_some() {
             return empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element();
+        }
+        if self.daily_ui.filter.active()
+            && rows
+                .iter()
+                .all(|row| matches!(row, CommitTreeRow::Group { file_count: 0, .. }))
+        {
+            return empty(tr!(WORKFLOW_NO_MATCHING_FILES)).into_any_element();
         }
         if rows.is_empty() {
             return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
@@ -3665,6 +3843,42 @@ impl DesktopView {
             }
         }
         items
+    }
+
+    pub(super) fn working_state_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use ChangeKind::*;
+        [
+            None,
+            Some(Modified),
+            Some(Added),
+            Some(Deleted),
+            Some(Renamed),
+            Some(Untracked),
+            Some(Conflicted(String::new())),
+            Some(Copied),
+            Some(TypeChanged),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            let mut label = WorkingFilter {
+                kind: kind.clone(),
+                ..Default::default()
+            }
+            .label();
+            if self.daily_ui.filter.kind == kind {
+                label.insert_str(0, "✓ ");
+            }
+            menu_item(("working-state", i), label, None, cx, move |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                if v.daily_ui.filter.kind != kind {
+                    v.daily_ui.filter.kind = kind.clone();
+                    v.filter_working_files(v.daily_ui.filter.path.clone(), cx);
+                }
+                v.working_focus.focus(w, cx);
+            })
+        })
+        .collect()
     }
 
     pub(super) fn commit_view_options_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -5613,7 +5827,13 @@ mod tests {
             PathInclusion::IncludeAll,
         );
 
-        let (rows, stats) = build_commit_tree_rows(&snap, false, true, Some(&overrides));
+        let (rows, stats) = build_commit_tree_rows(
+            &snap,
+            false,
+            true,
+            Some(&overrides),
+            &WorkingFilter::default(),
+        );
         assert_eq!(stats.checked_count, 1);
         assert_eq!(stats.partial_count, 0);
         assert_eq!(stats.checked_non_conflicted_count, 1);
@@ -5670,7 +5890,8 @@ mod tests {
         let snap = staging::changes(&target).unwrap();
 
         // 默认无覆盖：staged_only 为 Checked，partial 为 Partial，new_note 为 Unchecked
-        let (_, default_stats) = build_commit_tree_rows(&snap, false, false, None);
+        let (_, default_stats) =
+            build_commit_tree_rows(&snap, false, false, None, &WorkingFilter::default());
         assert_eq!(
             default_stats,
             CommitTreeStats {
@@ -5685,7 +5906,13 @@ mod tests {
         overrides.insert(PathBuf::from("staged_only.txt"), PathInclusion::Exclude);
         overrides.insert(PathBuf::from("partial.txt"), PathInclusion::IncludeAll);
         overrides.insert(PathBuf::from("new_note.md"), PathInclusion::IncludeAll);
-        let (rows, ov_stats) = build_commit_tree_rows(&snap, false, false, Some(&overrides));
+        let (rows, ov_stats) = build_commit_tree_rows(
+            &snap,
+            false,
+            false,
+            Some(&overrides),
+            &WorkingFilter::default(),
+        );
         assert_eq!(
             ov_stats,
             CommitTreeStats {
@@ -5705,7 +5932,13 @@ mod tests {
         assert_eq!(changes_state, Some(CheckState::Partial));
 
         // 切换到按暂存状态视图时，忽略合并列表覆盖，忠实统计真实 Index 的 2 个已暂存文件
-        let (_, staging_stats) = build_commit_tree_rows(&snap, true, false, Some(&overrides));
+        let (_, staging_stats) = build_commit_tree_rows(
+            &snap,
+            true,
+            false,
+            Some(&overrides),
+            &WorkingFilter::default(),
+        );
         assert_eq!(
             staging_stats,
             CommitTreeStats {

@@ -1,5 +1,12 @@
 //! Local Git operations, persisted repository groups, and the desktop workspace state.
 
+/// Keep packaged Windows builds separate from the upstream and development profiles.
+pub const PROFILE_DIR: &str = if cfg!(all(windows, feature = "windows-package")) {
+    "GitHalo-mcka-dev"
+} else {
+    "githalo"
+};
+
 pub mod branch_ops;
 pub mod cherry_pick;
 pub mod clean;

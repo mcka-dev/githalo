@@ -483,7 +483,7 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
 fn updates_cache_root() -> Result<PathBuf, String> {
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
-        .map(|base| base.join("githalo").join("updates"))
+        .map(|base| base.join(crate::PROFILE_DIR).join("updates"))
         .ok_or_else(|| tr!(UPDATER_FAILED_LOCATE_SYSTEM_CACHE_DIRECTORY).to_owned())
 }
 

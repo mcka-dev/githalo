@@ -29,6 +29,12 @@ struct ViewState {
     only_favorites: bool,
     log_scroll: UniformListScrollHandle,
     branch_scroll: UniformListScrollHandle,
+    working_filter: daily::WorkingFilter,
+    working_query: String,
+    working_collapsed: HashSet<String>,
+    before_filter: Option<HashSet<String>>,
+    working_scroll: UniformListScrollHandle,
+    split_scroll: [UniformListScrollHandle; 2],
     stash: StashSubTab,
     task_active: bool,
     project_path: Option<PathBuf>,
@@ -52,6 +58,12 @@ impl Default for ViewState {
             only_favorites: false,
             log_scroll: Default::default(),
             branch_scroll: Default::default(),
+            working_filter: Default::default(),
+            working_query: String::new(),
+            working_collapsed: Default::default(),
+            before_filter: None,
+            working_scroll: Default::default(),
+            split_scroll: Default::default(),
             stash: Default::default(),
             task_active: false,
             project_path: None,
@@ -368,6 +380,12 @@ impl DesktopView {
             only_favorites: self.branches_only_favorites,
             log_scroll: self.log_scroll.clone(),
             branch_scroll: self.branches_ui.scroll.clone(),
+            working_filter: self.daily_ui.filter.clone(),
+            working_query: self.working_filter.read(cx).text().to_owned(),
+            working_collapsed: self.daily_ui.collapsed.clone(),
+            before_filter: self.daily_ui.before_filter.clone(),
+            working_scroll: self.daily_ui.files_scroll.clone(),
+            split_scroll: self.daily_ui.split_files_scroll.clone(),
             stash: self.stash_sub_tab,
             task_active: self.task_workspace_active,
             project_path: self.workspace.active_project_file.clone(),
@@ -395,6 +413,17 @@ impl DesktopView {
         self.branches_only_favorites = view.only_favorites;
         self.log_scroll = view.log_scroll;
         self.branches_ui.scroll = view.branch_scroll;
+        self.working_filter
+            .update(cx, |f, cx| f.restore_text(view.working_query, cx));
+        self.daily_ui.filter = view.working_filter;
+        self.daily_ui.collapsed = view.working_collapsed;
+        self.daily_ui.before_filter = view.before_filter;
+        self.daily_ui.files_scroll = view.working_scroll;
+        self.daily_ui.split_files_scroll = view.split_scroll;
+        self.reset_working_tree_cache();
+        if self.daily_ui.filter.active() && self.workspace.daily.selection.is_some() {
+            self.dispatch_daily(DailyAction::CloseChange, cx);
+        }
         self.project_scroll = view.project_scroll;
         self.file_viewer_ui
             .tree_filter

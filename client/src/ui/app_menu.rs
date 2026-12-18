@@ -21,8 +21,8 @@ use super::{
     code_editor, text_field,
 };
 
-const GITHUB_URL: &str = "https://github.com/chobitsX/githalo";
-const ISSUES_URL: &str = "https://github.com/chobitsX/githalo/issues";
+const GITHUB_URL: &str = env!("CARGO_PKG_REPOSITORY");
+const ISSUES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
 
 actions!(
     app_menu,
@@ -177,7 +177,11 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(primary_keystroke!("f"), MenuFind, Some("GitClient")),
         KeyBinding::new("shift-f6", PreviousChange, Some("GitClient")),
         KeyBinding::new("f6", NextChange, Some("GitClient")),
-        KeyBinding::new(primary_keystroke!("alt-", "f"), MenuReplace, Some("GitClient")),
+        KeyBinding::new(
+            primary_keystroke!("alt-", "f"),
+            MenuReplace,
+            Some("GitClient"),
+        ),
         KeyBinding::new(
             primary_keystroke!("g"),
             MenuGotoLine,
