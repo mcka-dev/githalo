@@ -55,6 +55,9 @@ fn native_workflow_round_trip() {
     git(&["commit", "--allow-empty", "-qm", "undo from local menu"]);
     let undo_oid = git(&["rev-parse", "HEAD"]).trim().to_owned();
     git(&["remote", "add", "sample", "../fixture.git"]);
+    // Keep the commit used by the amend scenario unpublished.
+    let topic = git(&["commit-tree", "HEAD^{tree}", "-m", "remote topic"]);
+    git(&["update-ref", "refs/remotes/sample/topic", topic.trim()]);
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
     std::fs::write(repo.join("second.txt"), "another\n").unwrap();
     let root = repo.clone();
@@ -204,13 +207,19 @@ fn native_workflow_round_trip() {
                                     if v.workspace.daily.changes.as_ref().and_then(|s| s.head.oid.as_ref()) != Some(&original) {
                                         return false;
                                     }
-                                    if branch_step < 6 {
+                                    if branch_step < 9 {
                                         if v.workspace.daily.branches_loading || !v.can_start_repo_op() {
                                             return false;
                                         }
                                         match branch_step {
                                             0 => {
-                                                v.branches_ui.selected_key = Some("ref:refs/heads/test".into());
+                                                if v.active_branch_snapshot().is_none() {
+                                                    return false;
+                                                }
+                                                v.test_branch_click("ref:refs/heads/test", 1, w, cx);
+                                                assert_eq!(v.workspace.panel, Panel::Commit);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
+                                                assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
                                                 if v.selected_branch_menu().is_none() {
                                                     return false;
                                                 }
@@ -255,9 +264,37 @@ fn native_workflow_round_trip() {
                                                 if branch_step == 4 {
                                                     v.branches_ui.focus.focus(w, cx);
                                                     key(w, cx, "ctrl-r");
-                                                } else {
-                                                    v.working_focus.focus(w, cx);
                                                 }
+                                            }
+                                            6 => {
+                                                let remote = "ref:refs/remotes/sample/topic";
+                                                v.test_branch_click(remote, 1, w, cx);
+                                                assert!(v.overlay.is_none());
+                                                assert_eq!(v.workspace.panel, Panel::Commit);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
+                                                v.test_branch_click(remote, 2, w, cx);
+                                                let Some(Overlay::Dialog(Dialog::CheckoutRemote(form))) = &v.overlay else {
+                                                    panic!("Expected remote checkout dialog");
+                                                };
+                                                assert_eq!(form.remote_display, "sample/topic");
+                                                v.close_overlay(w, cx);
+                                            }
+                                            7 => {
+                                                let local = "ref:refs/heads/test";
+                                                v.test_branch_click(local, 2, w, cx);
+                                                assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
+                                                v.test_branch_click(local, 1, w, cx);
+                                                v.test_branch_click(local, 2, w, cx);
+                                                assert!(v.workspace.writing(v.active_worktree().unwrap().id));
+                                            }
+                                            8 => {
+                                                if v.workspace.active_branch() != Some("test") {
+                                                    return false;
+                                                }
+                                                assert_eq!(v.workspace.panel, Panel::Commit);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
+                                                assert!(!v.branch_command_available(Cmd::Checkout));
+                                                v.working_focus.focus(w, cx);
                                             }
                                             _ => unreachable!(),
                                         }
@@ -619,6 +656,7 @@ fn native_workflow_round_trip() {
     }
     let report = report.lock().unwrap();
     assert_eq!(report.len(), 31, "{report:?}");
+    assert_eq!(git(&["branch", "--show-current"]).trim(), "test");
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(
         git(&["show", "-s", "--format=%B", "HEAD"]).trim(),

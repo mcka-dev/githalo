@@ -44,6 +44,8 @@ Right-click a selected file or press **Shift+F10** for group actions. **Stage** 
 
 ### Working with a local branch
 
+In **Branches and tags**, click a branch once to select it without leaving your current view or changing the log filter. Double-click a local branch to check it out. Double-click a remote branch to open the tracking branch dialog.
+
 Right-click a local branch in **Branches and tags** or select it and press **Shift+F10**. With workflow shortcuts enabled, **Alt+Page Up** previews a push of that branch. **Push To…** (**Alt+Shift+Page Up**) lets you choose a destination such as `origin/review/topic` without changing the branch's upstream.
 
 - **Set Tracked Branch…** and **Stop Tracking…** change the upstream of the selected branch.
