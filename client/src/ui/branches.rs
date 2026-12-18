@@ -3532,9 +3532,6 @@ fn render_branch_row(
             };
             let occupied = occupied_path.is_some();
             let has_counts = !occupied && (behind > 0 || ahead > 0);
-            let upstream_hint = upstream
-                .clone()
-                .filter(|_| !occupied && !is_filtered && !has_counts);
             let target_branch_arg = (!is_current).then(|| reference.clone());
 
             let sync_badges = has_counts.then(|| {
@@ -3610,7 +3607,7 @@ fn render_branch_row(
                 .child(icon(kind, icon_color))
                 .child(
                     elide(label)
-                        .flex_1()
+                        .flex_shrink(0.5)
                         .text_size(rems(0.8125))
                         .when(is_current, |t| t.font_weight(FontWeight::SEMIBOLD))
                         .text_color(rgb(if is_filtered {
@@ -3619,15 +3616,17 @@ fn render_branch_row(
                             theme().text
                         })),
                 )
-                .when_some(upstream_hint, |r, up| {
+                .children(sync_badges)
+                .when_some(upstream, |r, up| {
                     let text = if upstream_gone {
                         tr_format!(BranchMenuGone, up)
                     } else {
                         up
                     };
                     r.child(
-                        elide(text)
-                            .max_w(px(88.))
+                        elide(text.clone())
+                            .id(("branch-upstream", index))
+                            .tooltip(tooltip(text))
                             .text_size(rems(0.66))
                             .text_color(rgb(if upstream_gone {
                                 theme().warning
@@ -3636,9 +3635,14 @@ fn render_branch_row(
                             })),
                     )
                 })
-                .children(sync_badges)
                 .when(is_filtered, |r| {
-                    r.child(div().size(px(6.)).rounded(px(999.)).bg(rgb(theme().brand)))
+                    r.child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(6.))
+                            .rounded(px(999.))
+                            .bg(rgb(theme().brand)),
+                    )
                 })
                 .when(occupied, |r| {
                     r.child(
