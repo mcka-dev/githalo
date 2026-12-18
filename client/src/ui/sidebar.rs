@@ -2837,6 +2837,7 @@ impl DesktopView {
             let tip = tr_format!(SidebarLinkedWorktreesClickOpenWorktreePanel, wt_count);
             div()
                 .id(("repo-wt-pill", row_key))
+                .block_mouse_except_scroll()
                 .flex_shrink_0()
                 .px(px(4.5))
                 .py(px(0.5))
@@ -2894,6 +2895,7 @@ impl DesktopView {
             };
             div()
                 .id(("repo-dirty-pill", row_key))
+                .block_mouse_except_scroll()
                 .flex_shrink_0()
                 .px(px(4.5))
                 .py(px(0.5))
@@ -3013,6 +3015,7 @@ impl DesktopView {
             tr!(SIDEBAR_REPOSITORY_ACTIONS),
         )
         .size(rems(1.25))
+        .block_mouse_except_scroll()
         .opacity(if selected { 1. } else { 0. })
         .group_hover("repo-row", |s| s.opacity(1.))
         .on_click(window.listener_for(
@@ -3340,6 +3343,7 @@ impl DesktopView {
             name = name.child(
                 div()
                     .id(("toggle-nested", row_key))
+                    .block_mouse_except_scroll()
                     .role(Role::Button)
                     .aria_label(tr!(SIDEBAR_TOGGLE_NESTED_REPOSITORIES))
                     .tab_index(0)
@@ -3406,6 +3410,7 @@ impl DesktopView {
                         };
                         div()
                             .id(("nested-pill", row_key))
+                            .block_mouse_except_scroll()
                             .flex_shrink_0()
                             .px(px(5.5))
                             .py(px(0.5))

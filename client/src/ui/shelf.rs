@@ -430,6 +430,7 @@ impl DesktopView {
                                             .child(
                                                 div()
                                                     .id(("restore-shelf-file", idx))
+                                                    .block_mouse_except_scroll()
                                                     .role(Role::CheckBox)
                                                     .selectable_button_feedback(checked)
                                                     .aria_label(format!(

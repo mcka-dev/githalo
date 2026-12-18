@@ -1067,10 +1067,12 @@ pub(super) trait ButtonFeedback: StatefulInteractiveElement + ParentElement + Si
         const PRESS_GROUP: &str = "button-press";
         self.group(PRESS_GROUP)
             .hover(move |s| {
+                // Row actions must stay visible under their own independent hitbox.
                 let s = s
                     .bg(rgb(hover_bg))
                     .border_color(rgb(hover_border))
-                    .text_color(rgb(text));
+                    .text_color(rgb(text))
+                    .opacity(1.);
                 if underline { s.underline() } else { s }
             })
             .child(

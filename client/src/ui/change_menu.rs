@@ -2346,6 +2346,7 @@ impl DesktopView {
                     .child(
                         div()
                             .id(("close-custom-tab", close_id as usize))
+                            .block_mouse_except_scroll()
                             .role(Role::Button)
                             .aria_label(tr!(CHANGE_CLOSE_TAB))
                             .size(px(16.))

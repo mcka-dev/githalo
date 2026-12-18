@@ -203,6 +203,7 @@ impl DesktopView {
         Some(
             pill(text, bg, if active { fg } else { border }, fg)
                 .id((id, group_order_key(group) as usize))
+                .block_mouse_except_scroll()
                 .role(Role::Button)
                 .aria_label(label)
                 .aria_description(tip.clone())

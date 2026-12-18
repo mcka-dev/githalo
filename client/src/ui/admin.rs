@@ -38,7 +38,7 @@ use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, Worktre
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontStyle, FontWeight,
-    HighlightStyle, MouseButton, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString,
+    HighlightStyle, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString,
     StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
@@ -1954,6 +1954,7 @@ impl DesktopView {
                                             .child(
                                                 div()
                                                     .id(("blame-oid-link", raw_idx))
+                                                    .block_mouse_except_scroll()
                                                     .role(Role::Button)
                                                     .aria_label(hash_tip.clone())
                                                     .px(px(4.))
@@ -1967,12 +1968,6 @@ impl DesktopView {
                                                     }))
                                                     .button_feedback_for(ButtonTone::Link)
                                                     .tooltip(tooltip(hash_tip))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
                                                     .on_click(move |event, window, cx| {
                                                         cx.stop_propagation();
                                                         let mods = event.modifiers();

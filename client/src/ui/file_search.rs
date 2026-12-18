@@ -558,6 +558,7 @@ impl DesktopView {
                 .child(
                     icon_button("reveal-file", Icon::Target, tr!(FILE_SEARCH_REVEAL))
                         .size(rems(1.35))
+                        .block_mouse_except_scroll()
                         .when(!selected, |b| {
                             b.opacity(0.)
                                 .group_hover("file-search-hit", |s| s.opacity(1.))
