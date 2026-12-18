@@ -949,9 +949,11 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.branches_ui.focus.focus(window, cx);
-        if !matches!(
+        if matches!(
             row,
-            BranchTreeRow::Section { .. } | BranchTreeRow::Folder { .. }
+            BranchTreeRow::Head { .. }
+                | BranchTreeRow::AllBranches { .. }
+                | BranchTreeRow::Tag { .. }
         ) && self.workspace.panel != githalo::workspace::Panel::Repositories
         {
             self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
@@ -991,13 +993,16 @@ impl DesktopView {
                 }
                 cx.notify();
             }
-            BranchTreeRow::LocalBranch {
-                key, ref_str, oid, ..
+            BranchTreeRow::LocalBranch { key, .. } | BranchTreeRow::RemoteBranch { key, .. } => {
+                // A second click on a different row must only select that row.
+                if self.branches_ui.selected_key.as_deref() != Some(key) {
+                    self.branches_ui.selected_key = Some(key.clone());
+                    cx.notify();
+                } else if click_count == 2 {
+                    self.run_selected_branch(Command::Checkout, window, cx);
+                }
             }
-            | BranchTreeRow::RemoteBranch {
-                key, ref_str, oid, ..
-            }
-            | BranchTreeRow::Tag {
+            BranchTreeRow::Tag {
                 key, ref_str, oid, ..
             } => {
                 self.branches_ui.selected_key = Some(key.clone());
@@ -1021,6 +1026,19 @@ impl DesktopView {
                 }
             }
         }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn test_branch_click(
+        &mut self,
+        key: &str,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.branches_ui.tree_cache.borrow().rows.clone();
+        let row = rows.iter().find(|row| row.key() == key).expect(key);
+        self.handle_branch_row_click(row, count, window, cx);
     }
 
     fn selected_branch_row<'a>(&self, rows: &'a [BranchTreeRow]) -> Option<&'a BranchTreeRow> {
