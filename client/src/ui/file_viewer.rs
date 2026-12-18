@@ -2590,7 +2590,8 @@ impl DesktopView {
                         view.close_overlay(window, cx);
                         if view.active_worktree() == Some(&log_repo)
                             && search.as_ref().is_none_or(|rows| {
-                                rows.upgrade().is_some_and(|rows| view.accepts_file_row(&rows))
+                                rows.upgrade()
+                                    .is_some_and(|rows| view.accepts_file_row(&rows))
                             })
                         {
                             view.open_file_log(log_path.clone(), cx);

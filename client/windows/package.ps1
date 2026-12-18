@@ -14,7 +14,7 @@ $version = ($metadata.packages | Where-Object name -eq 'githalo').version
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $metadata.target_directory 'packages' }
 $out = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 
-$messages = & cargo build --locked --release --bin githalo --message-format=json-render-diagnostics --manifest-path $manifest
+$messages = & cargo build --locked --release --features windows-package --bin githalo --message-format=json-render-diagnostics --manifest-path $manifest
 if ($LASTEXITCODE -ne 0) { throw 'The Windows release build failed.' }
 $binary = ($messages | ForEach-Object { $_ | ConvertFrom-Json } |
     Where-Object { $_.executable -and $_.target.name -eq 'githalo' }).executable

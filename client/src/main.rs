@@ -55,7 +55,11 @@ fn main() {
                 display_id,
                 window_min_size: Some(size(px(740.), px(460.))),
                 #[cfg(target_os = "linux")]
-                app_id: Some("dev.githalo.app".into()),
+                app_id: Some(if cfg!(all(windows, feature = "windows-package")) {
+                    "dev.mcka.githalo".into()
+                } else {
+                    "dev.githalo.app".into()
+                }),
                 titlebar: Some(TitlebarOptions {
                     title: Some("GitHalo".into()),
                     appears_transparent: cfg!(target_os = "macos"),

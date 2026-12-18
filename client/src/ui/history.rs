@@ -26,7 +26,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div,
     Font, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollEvent, SharedString, Stateful,
+    PathBuilder, Pixels, Point, Role, ScrollEvent, ScrollStrategy, SharedString, Stateful,
     StyledText, TextAlign, TextLayout, TextRun, TextSystem, Window, WindowTextSystem, canvas, div,
     fill, point, prelude::*, px, relative, rems, rgb, rgba, size, uniform_list,
 };
@@ -920,6 +920,9 @@ impl DesktopView {
         let scope = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
             None => tr!(COMMON_ALL_BRANCHES).to_owned(),
+            Some(refs) if refs.contains('\n') => {
+                tr_format!(WorkflowLogRefs, count = refs.lines().count())
+            }
             Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
         };
         let scale = self.ui_scale as f32 / 100.;
@@ -2366,7 +2369,9 @@ impl DesktopView {
                     MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        if let Some(target) = view.file_menu_target(ctx_file.clone(), ctx_parent.clone()) {
+                        if let Some(target) =
+                            view.file_menu_target(ctx_file.clone(), ctx_parent.clone())
+                        {
                             view.open_menu(target, event.position, window, cx);
                         }
                     }),
@@ -4086,7 +4091,7 @@ fn subject(commit: &Commit) -> &str {
     }
 }
 
-fn short_oid(oid: &str) -> &str {
+pub(super) fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
 }
 
@@ -8855,7 +8860,11 @@ fn merge_diff_highlights(
         let in_changed = changed_range
             .as_ref()
             .is_some_and(|r| r.start <= a && b <= r.end);
-        let fg = span.map_or(fallback_fg, |s| s.color);
+        let fg = if in_selected {
+            theme().editor_selection_fg
+        } else {
+            span.map_or(fallback_fg, |s| s.color)
+        };
         let bg = if in_selected {
             Some(rgb(sel_bg).into())
         } else if in_changed {
@@ -9883,6 +9892,7 @@ mod tests {
             assert!(range.end > range.start);
             assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
             if range.start >= 1 && range.end <= 8 {
+                assert_eq!(style.color, Some(rgb(theme().editor_selection_fg).into()));
                 assert_eq!(
                     style.background_color,
                     Some(rgb(theme().editor_selection_bg).into())

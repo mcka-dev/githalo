@@ -10,6 +10,7 @@ actions!(
         ExtendDown,
         ExtendUp,
         SelectWorkingFiles,
+        FilterWorkingFiles,
         FilePopup,
         OpenProjectFileLog
     ]
@@ -65,6 +66,7 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-up", ExtendUp, files),
         KeyBinding::new("shift-down", ExtendDown, files),
         KeyBinding::new(primary_keystroke!("a"), SelectWorkingFiles, files),
+        KeyBinding::new(primary_keystroke!("f"), FilterWorkingFiles, files),
         KeyBinding::new(
             primary_keystroke!("c"),
             Invoke(Command::CopyRelative),
@@ -381,14 +383,44 @@ impl DesktopView {
                 .bg(rgb(theme().panel))
                 .child(titles)
                 .child(div().flex_1().min_w_0())
-                .when_some(self.workspace.active_branch(),|bar,branch|bar.child(
-                    div().id("current-branch").role(Role::Button).aria_label(branch.to_owned()).tab_index(0)
-                    .min_w_0().flex().items_center().gap(px(4.)).px(px(6.)).rounded(px(4.)).button_feedback()
-                    .child(icon(Icon::Branch,theme().brand)).child(elide(branch.to_owned()))
-                    .on_click(cx.listener(|v,e:&gpui::ClickEvent,w,cx|v.open_branches(e.position(),w,cx)))
-                ))
-                .child(icon_button("workflow-repos",Icon::Repositories,tr!(ACTION_SWITCH_REPOSITORY)).on_click(cx.listener(|v,_,w,cx|v.toggle_toolbar_picker(PickerKind::Repositories,w,cx))))
-                .child(icon_button("workflow-more",Icon::More,tr!(WORKFLOW_MORE)).on_click(cx.listener(|v,_,w,cx|v.toggle_toolbar_picker(PickerKind::Actions,w,cx)))),
+                .when_some(self.workspace.active_branch(), |bar, branch| {
+                    bar.child(
+                        div()
+                            .id("current-branch")
+                            .role(Role::Button)
+                            .aria_label(branch.to_owned())
+                            .tab_index(0)
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .button_feedback()
+                            .child(icon(Icon::Branch, theme().brand))
+                            .child(elide(branch.to_owned()))
+                            .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                                v.open_branches(e.position(), w, cx)
+                            })),
+                    )
+                })
+                .child(
+                    icon_button(
+                        "workflow-repos",
+                        Icon::Repositories,
+                        tr!(ACTION_SWITCH_REPOSITORY),
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.toggle_toolbar_picker(PickerKind::Repositories, w, cx)
+                    })),
+                )
+                .child(
+                    icon_button("workflow-more", Icon::More, tr!(WORKFLOW_MORE)).on_click(
+                        cx.listener(|v, _, w, cx| {
+                            v.toggle_toolbar_picker(PickerKind::Actions, w, cx)
+                        }),
+                    ),
+                ),
         )
     }
 
@@ -423,6 +455,11 @@ impl DesktopView {
                 cx.listener(|v, _: &ExtendUp, _, cx| v.move_working_selection(false, true, cx)),
             )
             .on_action(cx.listener(|v, _: &SelectWorkingFiles, _, cx| v.select_all_working(cx)))
+            .on_action(cx.listener(|v, _: &FilterWorkingFiles, w, cx| {
+                if v.overlay.is_none() && v.working_patch_available() {
+                    v.working_filter.focus_handle(cx).focus(w, cx);
+                }
+            }))
             .on_action(cx.listener(|v, _: &FilePopup, w, cx| {
                 if v.overlay.is_some() {
                     return;
@@ -496,8 +533,14 @@ impl DesktopView {
         let scale = self.ui_scale as f32 / 100.;
         let top = files_height(self.working_files_height, height, scale);
         let dock = (width * 0.33).clamp(px(304. * scale), px(520. * scale));
+        let collapsed = self.working_journal_collapsed;
         let min_journal = px(100. * scale);
-        let default_journal = (height * 0.18).clamp(min_journal, px(220. * scale));
+        let header = px(28. * scale);
+        let default_journal = if collapsed {
+            header
+        } else {
+            (height * 0.18).clamp(min_journal, px(220. * scale))
+        };
         let min_diff_space = px(265. * scale);
         let top = if self.graph_worktree {
             top.max(height * 0.45).min(height * 0.62)
@@ -563,36 +606,41 @@ impl DesktopView {
             .when(!self.graph_worktree, |body| {
                 let max_journal = (height - top - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
                     .max(default_journal);
-                let journal = self
-                    .working_journal_height
-                    .unwrap_or(default_journal)
-                    .clamp(min_journal, max_journal);
+                let journal = if collapsed {
+                    header
+                } else {
+                    self.working_journal_height
+                        .unwrap_or(default_journal)
+                        .clamp(min_journal, max_journal)
+                };
                 let hint = tr!(WORKFLOW_RESIZE_JOURNAL);
-                body.child(
-                    horizontal_splitter("working-journal-size")
-                        .role(Role::Splitter)
-                        .aria_label(hint)
-                        .tooltip(tooltip(hint.to_owned()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                                if event.click_count >= 2 {
-                                    view.working_journal_drag = None;
-                                    if view.working_journal_height.take().is_some() {
-                                        view.save_preferences();
-                                        cx.notify();
+                body.when(!collapsed, |body| {
+                    body.child(
+                        horizontal_splitter("working-journal-size")
+                            .role(Role::Splitter)
+                            .aria_label(hint)
+                            .tooltip(tooltip(hint.to_owned()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                    if event.click_count >= 2 {
+                                        view.working_journal_drag = None;
+                                        if view.working_journal_height.take().is_some() {
+                                            view.save_preferences();
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        view.working_journal_drag = Some((
+                                            event.position.y,
+                                            journal,
+                                            min_journal..=max_journal,
+                                        ));
                                     }
-                                } else {
-                                    view.working_journal_drag = Some((
-                                        event.position.y,
-                                        journal,
-                                        min_journal..=max_journal,
-                                    ));
-                                }
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("working-journal")
@@ -603,12 +651,35 @@ impl DesktopView {
                         .min_h_0()
                         .child(
                             div()
+                                .id("working-journal-toggle")
+                                .h(header)
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .aria_expanded(!collapsed)
+                                .hover(|style| style.bg(rgb(theme().hover)))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.working_journal_drag = None;
+                                    view.working_journal_collapsed =
+                                        !view.working_journal_collapsed;
+                                    view.save_preferences();
+                                    cx.notify();
+                                }))
                                 .px(px(12.))
-                                .py(px(4.))
                                 .text_color(rgb(theme().muted))
+                                .child(icon(
+                                    if collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    },
+                                    theme().subtle,
+                                ))
                                 .child(tr!(WORKFLOW_JOURNAL)),
                         )
-                        .child(self.log(width, cx)),
+                        .when(!collapsed, |panel| panel.child(self.log(width, cx))),
                 )
             })
     }
@@ -665,12 +736,9 @@ pub(super) fn application_items(
                         },
                     ))
                 }
-                Action { name, .. } => Some(super::commands::disabled_item(
-                    id,
-                    name.clone(),
-                    "",
-                    false,
-                )),
+                Action { name, .. } => {
+                    Some(super::commands::disabled_item(id, name.clone(), "", false))
+                }
                 _ => None,
             }
         })

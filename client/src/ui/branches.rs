@@ -945,6 +945,7 @@ impl DesktopView {
         &mut self,
         row: &BranchTreeRow,
         click_count: usize,
+        toggle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -955,6 +956,25 @@ impl DesktopView {
         ) && self.workspace.panel != githalo::workspace::Panel::Repositories
         {
             self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
+        }
+        if toggle {
+            let reference = match row {
+                BranchTreeRow::Head { .. } => Some("HEAD"),
+                BranchTreeRow::LocalBranch { ref_str, .. }
+                | BranchTreeRow::RemoteBranch { ref_str, .. }
+                | BranchTreeRow::Tag { ref_str, .. } => Some(ref_str.as_str()),
+                _ => None,
+            };
+            if let Some(reference) = reference {
+                // Only the history filter is multi-select. Git commands still use the focused row.
+                self.branches_ui.selected_key = Some(row.key().to_owned());
+                let next = githalo::history::toggle_log_ref(
+                    self.workspace.branch_filter.as_deref(),
+                    reference,
+                );
+                self.dispatch(Action::SetBranchFilter(next), cx);
+                return;
+            }
         }
         match row {
             BranchTreeRow::Section { key, .. } | BranchTreeRow::Folder { key, .. } => {
@@ -1049,7 +1069,7 @@ impl DesktopView {
     ) {
         let rows = self.branches_ui.tree_cache.borrow().rows.clone();
         let row = rows.iter().find(|row| row.key() == key).expect(key);
-        self.handle_branch_row_click(row, count, window, cx);
+        self.handle_branch_row_click(row, count, false, window, cx);
     }
 
     fn selected_branch_row<'a>(&self, rows: &'a [BranchTreeRow]) -> Option<&'a BranchTreeRow> {
@@ -3279,7 +3299,7 @@ fn render_branch_row(
         BranchTreeRow::Head { branch_label, .. } => {
             let menu_snap = snapshot.cloned();
             let menu_label = branch_label.clone();
-            let is_filtered = active_filter == Some("HEAD");
+            let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == "HEAD"));
             base.when(is_filtered && !is_selected, |el| {
                 el.bg(rgb(theme().brand_bg))
             })
@@ -3314,7 +3334,13 @@ fn render_branch_row(
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
-                    view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                    view.handle_branch_row_click(
+                        &click_row,
+                        event.click_count(),
+                        event.modifiers().secondary(cx),
+                        window,
+                        cx,
+                    );
                 },
             ))
             .on_mouse_down(
@@ -3380,7 +3406,13 @@ fn render_branch_row(
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
-                    view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                    view.handle_branch_row_click(
+                        &click_row,
+                        event.click_count(),
+                        event.modifiers().secondary(cx),
+                        window,
+                        cx,
+                    );
                 },
             ))
             .into_any_element()
@@ -3419,7 +3451,13 @@ fn render_branch_row(
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
-                        view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                        view.handle_branch_row_click(
+                            &click_row,
+                            event.click_count(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     },
                 ));
             if is_remote_section {
@@ -3502,7 +3540,13 @@ fn render_branch_row(
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
-                        view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                        view.handle_branch_row_click(
+                            &click_row,
+                            event.click_count(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     },
                 ));
             if let Some(remote) = remote_name {
@@ -3550,7 +3594,7 @@ fn render_branch_row(
             occupied_path,
         } => {
             let indent = px((depth as f32) * 14. + 18.);
-            let is_filtered = active_filter == Some(ref_str.as_str());
+            let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
             let (kind, icon_color) = if is_current {
                 (Icon::Branch, theme().brand)
             } else if is_favorite {
@@ -3684,7 +3728,13 @@ fn render_branch_row(
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
-                        view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                        view.handle_branch_row_click(
+                            &click_row,
+                            event.click_count(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     },
                 ))
                 .on_mouse_down(
@@ -3712,7 +3762,7 @@ fn render_branch_row(
             ..
         } => {
             let indent = px((depth as f32) * 14. + 18.);
-            let is_filtered = active_filter == Some(ref_str.as_str());
+            let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
             let (kind, icon_color) = if is_favorite {
                 (Icon::StarFilled, theme().warning)
             } else {
@@ -3736,7 +3786,13 @@ fn render_branch_row(
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
-                        view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                        view.handle_branch_row_click(
+                            &click_row,
+                            event.click_count(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     },
                 ))
                 .on_mouse_down(
@@ -3765,7 +3821,7 @@ fn render_branch_row(
             ..
         } => {
             let indent = px((depth as f32) * 14. + 18.);
-            let is_filtered = active_filter == Some(ref_str.as_str());
+            let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
             let (kind, icon_color) = if is_favorite {
                 (Icon::StarFilled, theme().warning)
             } else {
@@ -3790,7 +3846,13 @@ fn render_branch_row(
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
-                        view.handle_branch_row_click(&click_row, event.click_count(), window, cx);
+                        view.handle_branch_row_click(
+                            &click_row,
+                            event.click_count(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     },
                 ))
                 .on_mouse_down(

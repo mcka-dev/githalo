@@ -439,14 +439,33 @@ pub const DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT: u16 = 220;
 /// until the child is confirmed clean. The saved order itself is independent.
 pub type NestedOrderHolds = BTreeMap<i64, BTreeMap<i64, u64>>;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpellSettings {
+    pub automatic: bool,
+    pub languages: [bool; 2],
+    pub dictionary: BTreeSet<String>,
+}
+
+impl Default for SpellSettings {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            languages: [true, true],
+            dictionary: BTreeSet::new(),
+        }
+    }
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
+    pub spelling: SpellSettings,
     pub start_working_tree: bool,
     pub workflow_keys: bool,
     pub show_workflow_toolbar: bool,
     pub working_files_height: u16,
     pub working_journal_height: Option<u16>,
+    pub working_journal_collapsed: bool,
     pub commit_draft_height: u16,
     pub language: LanguagePreference,
     pub theme: ThemePreference,
@@ -622,9 +641,11 @@ impl Default for AppPreferences {
             markdown_show_toc: true,
             start_working_tree: false,
             workflow_keys: cfg!(windows),
+            spelling: SpellSettings::default(),
             show_workflow_toolbar: true,
             working_files_height: 300,
             working_journal_height: None,
+            working_journal_collapsed: false,
             commit_draft_height: DEFAULT_COMMIT_DRAFT_HEIGHT,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
@@ -827,6 +848,17 @@ impl AppPreferences {
                     if let Ok(height) = value.parse::<u16>() {
                         prefs.working_files_height = height.clamp(160, 900);
                     }
+                }
+                "working_journal_collapsed" => prefs.working_journal_collapsed = parse_bool(value),
+                "spell_automatic" => prefs.spelling.automatic = parse_bool(value),
+                "spell_en" => prefs.spelling.languages[0] = parse_bool(value),
+                "spell_ru" => prefs.spelling.languages[1] = parse_bool(value),
+                "spell_word"
+                    if !value.is_empty()
+                        && value.len() <= 128
+                        && value.chars().all(char::is_alphabetic) =>
+                {
+                    prefs.spelling.dictionary.insert(value.to_lowercase());
                 }
                 "working_journal_height" => {
                     prefs.working_journal_height = value.parse().ok().filter(|&height| height > 0);
@@ -1049,8 +1081,21 @@ impl AppPreferences {
             "start_working_tree={}\nworkflow_keys={}\nworking_files_height={}\nshow_workflow_toolbar={}\n",
             self.start_working_tree, self.workflow_keys, self.working_files_height, self.show_workflow_toolbar,
         ));
+        content.push_str(&format!(
+            "working_journal_collapsed={}\n",
+            self.working_journal_collapsed
+        ));
         if let Some(height) = self.working_journal_height {
             content.push_str(&format!("working_journal_height={height}\n"));
+        }
+        content.push_str(&format!(
+            "spell_automatic={}\nspell_en={}\nspell_ru={}\n",
+            self.spelling.automatic, self.spelling.languages[0], self.spelling.languages[1]
+        ));
+        for word in &self.spelling.dictionary {
+            if word.chars().all(char::is_alphabetic) {
+                content.push_str(&format!("spell_word={word}\n"));
+            }
         }
         content.push_str(&format!(
             "commit_draft_height={}\nmulti_commit_details_height={}\nmulti_commit_details_expanded={}\nrepo_sidebar_visible={}\n",
@@ -1393,6 +1438,12 @@ mod tests {
             show_workflow_toolbar: false,
             working_files_height: 360,
             working_journal_height: Some(280),
+            working_journal_collapsed: true,
+            spelling: SpellSettings {
+                automatic: false,
+                languages: [true, false],
+                dictionary: BTreeSet::from(["githalo".into(), "тест".into()]),
+            },
             commit_draft_height: 144,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,

@@ -38,8 +38,8 @@ use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, Worktre
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontStyle, FontWeight,
-    HighlightStyle, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString,
-    StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    HighlightStyle, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString, StyledText,
+    Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -6874,6 +6874,78 @@ impl DesktopView {
         )
     }
 
+    #[cfg(windows)]
+    fn spelling_settings(&self, cx: &mut Context<Self>) -> Div {
+        let switches = [
+            (
+                "spell-auto",
+                tr!(WORKFLOW_SPELL_AUTO),
+                tr!(WORKFLOW_SPELL_AUTO_HINT),
+                self.spelling.automatic,
+            ),
+            (
+                "spell-en",
+                tr!(WORKFLOW_SPELL_EN),
+                tr!(WORKFLOW_SPELL_LANG_HINT),
+                self.spelling.languages[0],
+            ),
+            (
+                "spell-ru",
+                tr!(WORKFLOW_SPELL_RU),
+                tr!(WORKFLOW_SPELL_LANG_HINT),
+                self.spelling.languages[1],
+            ),
+        ];
+        let mut card = settings_card();
+        for (i, (id, label, hint, checked)) in switches.into_iter().enumerate() {
+            card = card.child(settings_toggle_row(
+                id,
+                label,
+                hint,
+                None,
+                checked,
+                i != 0,
+                cx.listener(move |view, _, _, cx| {
+                    view.change_spelling(
+                        |prefs| {
+                            if i == 0 {
+                                prefs.automatic = !checked;
+                            } else {
+                                prefs.languages[i - 1] = !checked;
+                            }
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        if !self.spelling.dictionary.is_empty() {
+            let mut words = div().flex().flex_wrap().gap(px(4.)).p(px(8.));
+            for (i, word) in self.spelling.dictionary.iter().enumerate() {
+                let word = word.clone();
+                words = words.child(
+                    text_button(("spell-remove", i), format!("{word} ×"), false)
+                        .tooltip(tooltip(tr!(WORKFLOW_SPELL_REMOVE).to_owned()))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.change_spelling(
+                                |prefs| {
+                                    prefs.dictionary.remove(&word);
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            }
+            card = card.child(words);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_section_label(tr!(WORKFLOW_SPELL_SECTION)))
+            .child(card)
+    }
+
     fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {
         let mod_key = if cfg!(target_os = "macos") {
             "⌘B"
@@ -6882,7 +6954,10 @@ impl DesktopView {
         };
         let show_details = self.show_commit_details;
 
-        div().flex().flex_col().gap(px(20.)).child(
+        let pane = div().flex().flex_col().gap(px(20.));
+        #[cfg(windows)]
+        let pane = pane.child(self.spelling_settings(cx));
+        pane.child(
             div()
                 .flex()
                 .flex_col()

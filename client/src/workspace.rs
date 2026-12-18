@@ -524,7 +524,7 @@ pub fn database_path() -> PathBuf {
         .unwrap_or_else(|| {
             dirs::data_local_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("githalo")
+                .join(crate::PROFILE_DIR)
                 .join("workspace.sqlite3")
         })
 }

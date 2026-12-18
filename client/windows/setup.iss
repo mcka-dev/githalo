@@ -7,15 +7,15 @@
 #endif
 
 [Setup]
-AppId={{B57E7979-CFA7-41D5-A28F-1838716C41E1}
-AppName=GitHalo
+AppId={{39CF67AC-7DE9-4ACA-8ABF-A5B187921D03}
+AppName=GitHalo (mcka-dev)
 AppVersion={#AppVersion}
-AppPublisher=GitHalo Contributors
-AppPublisherURL=https://github.com/chobitsX/githalo
-AppSupportURL=https://github.com/chobitsX/githalo/issues
-AppUpdatesURL=https://github.com/chobitsX/githalo/releases
-DefaultDirName={localappdata}\Programs\GitHalo
-DefaultGroupName=GitHalo
+AppPublisher=mcka-dev
+AppPublisherURL=https://github.com/mcka-dev/githalo
+AppSupportURL=https://github.com/mcka-dev/githalo/issues
+AppUpdatesURL=https://github.com/mcka-dev/githalo/releases
+DefaultDirName={localappdata}\Programs\GitHalo-mcka-dev
+DefaultGroupName=GitHalo (mcka-dev)
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 MinVersion=10.0
@@ -53,8 +53,8 @@ Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\GitHalo"; Filename: "{app}\GitHalo.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\GitHalo"; Filename: "{app}\GitHalo.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\GitHalo (mcka-dev)"; Filename: "{app}\GitHalo.exe"; WorkingDir: "{app}"; AppUserModelID: "dev.mcka.githalo"
+Name: "{autodesktop}\GitHalo (mcka-dev)"; Filename: "{app}\GitHalo.exe"; WorkingDir: "{app}"; AppUserModelID: "dev.mcka.githalo"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\GitHalo.exe"; Description: "{cm:LaunchProgram,GitHalo}"; Flags: nowait postinstall skipifsilent

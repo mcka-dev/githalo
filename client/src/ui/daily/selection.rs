@@ -423,7 +423,7 @@ mod tests {
         run_test_git(root, &["add", "a", "b"]);
         std::fs::write(root.join("a"), "local\n").unwrap();
         let snap = Arc::new(staging::changes(&target).unwrap());
-        let (rows, _) = build_commit_tree_rows(&snap, true, true, None);
+        let (rows, _) = build_commit_tree_rows(&snap, true, true, None, &WorkingFilter::default());
         let rows = Rc::new(rows);
         let files: Vec<_> = (0..rows.len())
             .filter(|&i| file(&rows, i).is_some())
@@ -487,7 +487,7 @@ mod tests {
             std::fs::write(root.join(path), "local\n").unwrap();
         }
         let snap = Arc::new(staging::changes(&target).unwrap());
-        let (rows, _) = build_commit_tree_rows(&snap, true, true, None);
+        let (rows, _) = build_commit_tree_rows(&snap, true, true, None, &WorkingFilter::default());
         let rows = Rc::new(rows);
         let folder = |name| {
             rows.iter()
@@ -574,7 +574,8 @@ mod tests {
         let snap = Arc::new(staging::changes(&target).unwrap());
         for split in [true, false] {
             for grouped in [true, false] {
-                let (rows, _) = build_commit_tree_rows(&snap, split, grouped, None);
+                let (rows, _) =
+                    build_commit_tree_rows(&snap, split, grouped, None, &WorkingFilter::default());
                 let rows = Rc::new(rows);
                 let collapsed = rows
                     .iter()
@@ -606,6 +607,62 @@ mod tests {
     }
 
     #[test]
+    fn filtered_selection_includes_folded_matches_and_preserves_index_counts() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        for path in [
+            "src/nested/Тест.rs",
+            "src/lib.rs",
+            "src/new.md",
+            "other.rs",
+            "staged",
+        ] {
+            std::fs::write(root.join(path), "text\n").unwrap();
+        }
+        run_test_git(root, &["add", "staged"]);
+        let snap = Arc::new(staging::changes(&target).unwrap());
+        let filter = WorkingFilter {
+            path: "src/".into(),
+            kind: Some(ChangeKind::Untracked),
+        };
+        for grouped in [false, true] {
+            for split in [false, true] {
+                let (rows, stats) = build_commit_tree_rows(&snap, split, grouped, None, &filter);
+                assert_eq!(stats.checked_count, 1);
+                let lead = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
+                let selection = WorkingSelection::new(&snap, Rc::new(rows), split, grouped)
+                    .update(None, None, lead, Gesture::All)
+                    .unwrap();
+                assert_eq!(selection.len(), 3);
+                assert!(
+                    selection
+                        .index_paths(true)
+                        .iter()
+                        .all(|p| p.starts_with("src"))
+                );
+                assert!(selection.index_paths(false).is_empty());
+            }
+        }
+        let filter = WorkingFilter {
+            path: "тест.rs".into(),
+            kind: None,
+        };
+        let (rows, _) = build_commit_tree_rows(&snap, false, false, None, &filter);
+        assert_eq!(
+            file(&rows, 1).unwrap().path,
+            Path::new("src/nested/Тест.rs")
+        );
+        let filter = WorkingFilter {
+            path: "src/".into(),
+            kind: Some(ChangeKind::Modified),
+        };
+        let (rows, stats) = build_commit_tree_rows(&snap, false, true, None, &filter);
+        assert!(rows.is_empty());
+        assert_eq!(stats.checked_count, 1);
+    }
+
+    #[test]
     fn merged_selection_targets_only_matching_index_and_worktree_paths() {
         let (_dir, target) = init_test_repo();
         let root = &target.root;
@@ -615,7 +672,8 @@ mod tests {
         run_test_git(root, &["add", "partial", "staged", "outside"]);
         std::fs::write(root.join("partial"), "local\n").unwrap();
         let snap = Arc::new(staging::changes(&target).unwrap());
-        let (rows, _) = build_commit_tree_rows(&snap, false, false, None);
+        let (rows, _) =
+            build_commit_tree_rows(&snap, false, false, None, &WorkingFilter::default());
         let rows = Rc::new(rows);
         let mut group: Option<WorkingSelection> = None;
         for path in ["partial", "staged", "new"] {

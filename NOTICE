@@ -1,6 +1,10 @@
 GitHalo
 Copyright 2026 GitHalo Contributors
 
+This distribution is maintained at https://github.com/mcka-dev/githalo.
+It modifies the desktop workflows, Git operations and Windows packaging
+of the upstream project https://github.com/chobitsX/githalo.
+
 This product is licensed under the Apache License, Version 2.0.
 
 ========================================================================

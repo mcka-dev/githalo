@@ -322,11 +322,19 @@ struct Log {
     graph: Option<Rc<graph::Graph>>,
     selected: Option<usize>,
     files: Vec<ChangedFile>,
+    parents: Vec<git_history::ParentChangesGroup>,
+    parent: usize,
     missing_parent: Option<git_history::MissingCommitParent>,
     file: Option<usize>,
 }
 
 impl Log {
+    fn files(&self) -> &[ChangedFile] {
+        self.parents
+            .get(self.parent)
+            .map_or(&self.files, |p| &p.files)
+    }
+
     fn new(target: WorktreeTarget, path: Option<PathBuf>) -> Self {
         Self {
             target,
@@ -338,6 +346,8 @@ impl Log {
             graph: None,
             selected: None,
             files: Vec::new(),
+            parents: Vec::new(),
+            parent: 0,
             missing_parent: None,
             file: None,
         }
@@ -484,6 +494,7 @@ impl Inspector {
         log.selected_file = None;
         log.missing_parent = None;
         log.files.clear();
+        log.parents.clear();
         self.patch = None;
         self.message = if log.path.is_some() && log.commits.is_empty() {
             tr!(LOG_NO_FILE_COMMITS).into()
@@ -504,6 +515,8 @@ impl Inspector {
         self.menu = None;
         log.selected = Some(index);
         log.files.clear();
+        log.parents.clear();
+        log.parent = 0;
         log.missing_parent = None;
         log.file = None;
         log.selected_file = None;
@@ -523,9 +536,10 @@ impl Inspector {
             .cloned();
         let root = log.target.root.clone();
         let oid = commit.oid.clone();
+        let merge = commit.parents.len() > 1;
         let task =
             cx.background_spawn(
-                async move { git_history::changes_for_display(&root, &[oid], false) },
+                async move { git_history::changes_for_display(&root, &[oid], merge) },
             );
         self.pending = Some(cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -534,10 +548,19 @@ impl Inspector {
                     Ok(details) => {
                         let log = view.log.as_mut().unwrap();
                         log.missing_parent = details.missing_parent;
-                        log.files = details.bundle.files;
+                        log.parents = details.bundle.parent_groups;
+                        if log.parents.is_empty() {
+                            log.files = details.bundle.files;
+                        } else if let Some(path) = &preferred_path {
+                            log.parent = log
+                                .parents
+                                .iter()
+                                .position(|p| p.files.iter().any(|f| f.path == *path))
+                                .unwrap_or(0);
+                        }
                         view.message = tr!(WORKFLOW_LOG_EMPTY).into();
                         let initial_file = preferred_path.as_ref().map_or(Some(0), |path| {
-                            log.files.iter().position(|file| file.path == *path)
+                            log.files().iter().position(|file| file.path == *path)
                         });
                         if let Some(index) = initial_file {
                             view.select_file(index, cx);
@@ -551,9 +574,32 @@ impl Inspector {
         cx.notify();
     }
 
+    fn select_log_parent(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_mut() else { return };
+        if index == log.parent || index >= log.parents.len() {
+            return;
+        }
+        log.parent = index;
+        self.menu = None;
+        self.pending = None;
+        self.patch = None;
+        self.message = tr!(WORKFLOW_LOG_EMPTY).into();
+        let previous = log.selected_file.take();
+        log.file = None;
+        let next = previous
+            .and_then(|selected| {
+                log.files()
+                    .iter()
+                    .position(|f| f.path == selected.file.path)
+            })
+            .unwrap_or(0);
+        self.select_file(next, cx);
+        cx.notify();
+    }
+
     fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_mut() else { return };
-        let Some(file) = log.files.get(index).cloned() else {
+        let Some(file) = log.files().get(index).cloned() else {
             return;
         };
         let Some(commit) = log.selected.and_then(|i| log.commits.get(i)) else {
@@ -561,13 +607,14 @@ impl Inspector {
         };
         self.menu = None;
         log.file = Some(index);
+        let parent_oid = log.parents.get(log.parent).map(|p| p.parent_oid.clone());
         let selected = CommitChangeFileTarget {
             worktree: log.target.clone(),
             local: Default::default(),
             oids: vec![commit.oid.clone()],
             file: file.clone(),
-            parent_oid: None,
-            total_commit_files: log.files.len(),
+            parent_oid: parent_oid.clone(),
+            total_commit_files: log.files().len(),
             merge: commit.parents.len() > 1,
             missing_parent: log.missing_parent.is_some(),
         };
@@ -589,15 +636,20 @@ impl Inspector {
             .scroll_to_item(index, ScrollStrategy::Nearest);
         let root = log.target.root.clone();
         let oid = commit.oid.clone();
-        let parent = commit
-            .parents
-            .first()
-            .cloned()
+        let parent = parent_oid
+            .clone()
+            .or_else(|| commit.parents.first().cloned())
             .unwrap_or_else(|| tr!(COMMON_BEFORE).into());
         self.load_patch(
             file.path.clone(),
             (parent, oid.clone()),
-            move || git_history::file_diff(&root, &oid, &file).map(Source::Log),
+            move || {
+                match parent_oid {
+                    Some(parent) => git_history::file_diff_to_parent(&root, &parent, &oid, &file),
+                    None => git_history::file_diff(&root, &oid, &file),
+                }
+                .map(Source::Log)
+            },
             cx,
         );
     }
@@ -835,12 +887,12 @@ impl Inspector {
         .h_full();
         let files = uniform_list(
             "inspector-files",
-            log.files.len(),
+            log.files().len(),
             cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                 let log = view.log.as_ref().unwrap();
                 range
                     .map(|i| {
-                        let f = &log.files[i];
+                        let f = &log.files()[i];
                         div()
                             .id(("inspect-file", i))
                             .role(Role::ListItem)
@@ -856,7 +908,7 @@ impl Inspector {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
-                                    if !v.log.as_ref().is_some_and(|log| i < log.files.len()) {
+                                    if !v.log.as_ref().is_some_and(|log| i < log.files().len()) {
                                         return;
                                     }
                                     v.log_file_focus.focus(w, cx);
@@ -918,6 +970,27 @@ impl Inspector {
                                         .text_color(rgb(theme().muted)),
                                 ),
                         )
+                    })
+                    .when(!log.parents.is_empty(), |col| {
+                        col.child(div().flex().flex_wrap().gap(px(4.)).px(px(8.)).children(
+                            log.parents.iter().enumerate().map(|(i, parent)| {
+                                text_button(
+                                    ("log-parent", i),
+                                    tr_format!(
+                                        CommonParent,
+                                        num = parent.parent_index,
+                                        commit = history::short_oid(&parent.parent_oid)
+                                    ),
+                                    log.parent == i,
+                                )
+                                .h(px(24.))
+                                .on_click(
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.select_log_parent(i, cx)
+                                    }),
+                                )
+                            }),
+                        ))
                     })
                     .child(
                         div()

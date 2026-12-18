@@ -1760,6 +1760,7 @@ impl CodeEditor {
                 .is_some_and(|r| r.start <= a && b <= r.end);
 
             let background_color = if in_sel {
+                color = theme().editor_selection_fg;
                 Some(rgb(theme().editor_selection_bg).into())
             } else {
                 match_hit.map(|active| {

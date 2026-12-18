@@ -18,6 +18,8 @@ actions!(
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys(insert_bindings());
     let target = Some("EditMenuTarget");
     let menu = Some("EditMenuTarget && EditMenuOpen");
     cx.bind_keys([
@@ -28,6 +30,55 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextEditCommand, menu),
         KeyBinding::new("enter", InvokeEditCommand, menu),
     ]);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn insert_bindings() -> [KeyBinding; 4] {
+    use super::{code_editor, text_field};
+    [
+        KeyBinding::new("ctrl-insert", text_field::Copy, Some("TextField")),
+        KeyBinding::new("shift-insert", text_field::Paste, Some("TextField")),
+        KeyBinding::new("ctrl-insert", code_editor::Copy, Some("CodeEditor")),
+        KeyBinding::new("shift-insert", code_editor::Paste, Some("CodeEditor")),
+    ]
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn insert_shortcuts_follow_the_focused_editor() {
+    use super::{code_editor, text_field};
+    use gpui::{KeyContext, Keymap, Keystroke};
+    let map = Keymap::new(insert_bindings().into());
+    for focus in [
+        "TextField",
+        "TextField multiline",
+        "CodeEditor",
+        "WorkingFiles",
+    ] {
+        for key in ["ctrl-insert", "shift-insert", "insert", "alt-shift-insert"] {
+            let matched = map
+                .bindings_for_input(
+                    &[Keystroke::parse(key).unwrap()],
+                    &[
+                        KeyContext::parse("GitClient").unwrap(),
+                        KeyContext::parse(focus).unwrap(),
+                    ],
+                )
+                .0;
+            if focus == "WorkingFiles" || matches!(key, "insert" | "alt-shift-insert") {
+                assert!(matched.is_empty());
+                continue;
+            }
+            assert_eq!(matched.len(), 1);
+            let action = matched[0].action().as_any();
+            assert!(match (focus == "CodeEditor", key == "ctrl-insert") {
+                (true, true) => action.is::<code_editor::Copy>(),
+                (true, false) => action.is::<code_editor::Paste>(),
+                (false, true) => action.is::<text_field::Copy>(),
+                (false, false) => action.is::<text_field::Paste>(),
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

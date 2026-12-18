@@ -1,4 +1,5 @@
 use super::*;
+use githalo::i18n::SpellSettings;
 use std::ops::Range;
 use windows::{
     Win32::{
@@ -71,7 +72,11 @@ impl Drop for Apartment {
     }
 }
 
-fn suggestions(checker: &ISpellChecker, word: &str) -> WinResult<Option<Vec<String>>> {
+fn suggestions(
+    checker: &ISpellChecker,
+    word: &str,
+    suggest: bool,
+) -> WinResult<Option<Vec<String>>> {
     let query = HSTRING::from(word);
     // COM owns the enumerators. Each returned string belongs to the caller.
     unsafe {
@@ -82,7 +87,7 @@ fn suggestions(checker: &ISpellChecker, word: &str) -> WinResult<Option<Vec<Stri
             return Ok(None);
         }
         let mut list = Vec::new();
-        if let Ok(choices) = checker.Suggest(&query) {
+        if suggest && let Ok(choices) = checker.Suggest(&query) {
             for _ in 0..3 {
                 let mut value = [PWSTR::null()];
                 let mut count = 0;
@@ -103,7 +108,7 @@ fn suggestions(checker: &ISpellChecker, word: &str) -> WinResult<Option<Vec<Stri
     }
 }
 
-fn check(text: &str) -> WinResult<ResultSet> {
+fn check(text: &str, settings: &SpellSettings, suggest: bool) -> WinResult<ResultSet> {
     // All COM objects are scoped to this synchronous worker call.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -111,16 +116,29 @@ fn check(text: &str) -> WinResult<ResultSet> {
     let _apartment = Apartment;
     let factory: ISpellCheckerFactory =
         unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)? };
-    let engines = LANGS.map(|tag| unsafe { factory.CreateSpellChecker(&HSTRING::from(tag)).ok() });
+    let engines: [_; 2] = std::array::from_fn(|i| {
+        if !settings.languages[i] {
+            return None;
+        }
+        unsafe { factory.CreateSpellChecker(&HSTRING::from(LANGS[i])).ok() }
+    });
     let mut result = ResultSet::default();
     for (bytes, language) in words(text) {
-        if result.issues.len() == 5 {
+        if !settings.languages[language]
+            || (!settings.dictionary.is_empty()
+                && settings
+                    .dictionary
+                    .contains(&text[bytes.clone()].to_lowercase()))
+        {
+            continue;
+        }
+        if result.issues.len() == if suggest { 5 } else { 64 } {
             result.more = true;
             break;
         }
         match engines[language]
             .as_ref()
-            .and_then(|checker| suggestions(checker, &text[bytes.clone()]).ok())
+            .and_then(|checker| suggestions(checker, &text[bytes.clone()], suggest).ok())
         {
             Some(Some(replacements)) => result.issues.push(Issue {
                 bytes,
@@ -136,83 +154,146 @@ fn check(text: &str) -> WinResult<ResultSet> {
 }
 
 impl DesktopView {
-    pub(super) fn spelling_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        icon_button("commit-spelling", Icon::RepoBook, tr!(WORKFLOW_SPELL))
-            .size(px(22.))
-            .on_click(cx.listener(|view, event: &gpui::ClickEvent, w, cx| {
-                let Some(draft) = view.draft().cloned() else {
+    pub(super) fn schedule_spelling(&self, draft: &Entity<TextField>, cx: &mut Context<Self>) {
+        let settings = self.spelling.clone();
+        draft.update(cx, |field, cx| {
+            field.spell_task = None;
+            field.misspellings.clear();
+            cx.notify();
+            if !settings.automatic
+                || !settings.languages.contains(&true)
+                || field.text().is_empty()
+                || field.text().len() > 64 * 1024
+                || field.is_composing()
+            {
+                return;
+            }
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(450));
+            field.spell_task = Some(cx.spawn(async move |weak, cx| {
+                delay.await;
+                let Ok(Some(text)) = weak.read_with(cx, |field, _| {
+                    (!field.is_composing()).then(|| field.text().to_owned())
+                }) else {
                     return;
                 };
-                let input = draft.read(cx);
-                if input.is_composing() || input.text().trim().is_empty() {
-                    return;
-                }
-                let text = input.text().to_owned();
-                let pos = event.position();
-                let task = cx.background_spawn(async move {
-                    let report = check(&text).map_err(|e| e.to_string());
-                    (text, report)
+                let (text, ranges) = cx
+                    .background_spawn(async move {
+                        let result = check(&text, &settings, false).unwrap_or_default();
+                        (
+                            text,
+                            result.issues.into_iter().map(|issue| issue.bytes).collect(),
+                        )
+                    })
+                    .await;
+                let _ = weak.update(cx, |field, cx| {
+                    if field.text() == text && !field.is_composing() {
+                        field.misspellings = ranges;
+                        cx.notify();
+                    }
                 });
-                cx.spawn_in(w, async move |weak, cx| {
-                    let (text, result) = task.await;
-                    let _ = cx.update(|window, cx| {
-                        let _ = weak.update(cx, |v, cx| {
-                            let in_commit_form = v.accepts_commit_spelling();
-                            if (v.overlay.is_some() && !in_commit_form)
-                                || !v.working_patch_open()
-                                || v.draft() != Some(&draft)
-                                || draft.read(cx).text() != text
-                                || draft.read(cx).is_composing()
-                            {
-                                return;
-                            }
-                            if in_commit_form {
-                                let report = match result {
-                                    Ok(result)
-                                        if !result.issues.is_empty()
-                                            || !result.missing.is_empty() =>
-                                    {
-                                        Ok(Rc::new(Report {
-                                            draft,
-                                            text,
-                                            result,
-                                        }))
-                                    }
-                                    Ok(_) => Err(tr!(WORKFLOW_SPELL_CLEAN).into()),
-                                    Err(error) => {
-                                        Err(format!("{} · {error}", tr!(WORKFLOW_DICTIONARY)))
-                                    }
-                                };
-                                v.show_commit_spelling(report, window, cx);
-                                return;
-                            }
-                            match result {
+            }));
+        });
+    }
+
+    pub(super) fn change_spelling(
+        &mut self,
+        update: impl FnOnce(&mut SpellSettings),
+        cx: &mut Context<Self>,
+    ) {
+        update(std::sync::Arc::make_mut(&mut self.spelling));
+        self.refresh_spelling(cx);
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub(super) fn spelling_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.spelling.languages.contains(&true);
+        components::command_icon_button(
+            "commit-spelling",
+            Icon::RepoBook,
+            tr!(WORKFLOW_SPELL),
+            enabled,
+        )
+        .size(px(22.))
+        .on_click(cx.listener(move |view, event: &gpui::ClickEvent, w, cx| {
+            if !enabled {
+                return;
+            }
+            let Some(draft) = view.draft().cloned() else {
+                return;
+            };
+            let input = draft.read(cx);
+            if input.is_composing() || input.text().trim().is_empty() {
+                return;
+            }
+            let text = input.text().to_owned();
+            let pos = event.position();
+            let settings = view.spelling.clone();
+            let task = cx.background_spawn(async move {
+                let report = check(&text, &settings, true).map_err(|e| e.to_string());
+                (text, report)
+            });
+            cx.spawn_in(w, async move |weak, cx| {
+                let (text, result) = task.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |v, cx| {
+                        let in_commit_form = v.accepts_commit_spelling();
+                        if (v.overlay.is_some() && !in_commit_form)
+                            || !v.working_patch_open()
+                            || v.draft() != Some(&draft)
+                            || draft.read(cx).text() != text
+                            || draft.read(cx).is_composing()
+                        {
+                            return;
+                        }
+                        if in_commit_form {
+                            let report = match result {
                                 Ok(result)
                                     if !result.issues.is_empty() || !result.missing.is_empty() =>
                                 {
-                                    v.open_menu(
-                                        MenuKind::Spelling(Rc::new(Report {
-                                            draft,
-                                            text,
-                                            result,
-                                        })),
-                                        pos,
-                                        window,
-                                        cx,
-                                    )
+                                    Ok(Rc::new(Report {
+                                        draft,
+                                        text,
+                                        result,
+                                    }))
                                 }
-                                Ok(_) => v.notice = Some(tr!(WORKFLOW_SPELL_CLEAN).into()),
-                                Err(e) => {
-                                    v.notice = Some(format!("{} · {e}", tr!(WORKFLOW_DICTIONARY)))
+                                Ok(_) => Err(tr!(WORKFLOW_SPELL_CLEAN).into()),
+                                Err(error) => {
+                                    Err(format!("{} · {error}", tr!(WORKFLOW_DICTIONARY)))
                                 }
+                            };
+                            v.show_commit_spelling(report, window, cx);
+                            return;
+                        }
+                        match result {
+                            Ok(result)
+                                if !result.issues.is_empty() || !result.missing.is_empty() =>
+                            {
+                                v.open_menu(
+                                    MenuKind::Spelling(Rc::new(Report {
+                                        draft,
+                                        text,
+                                        result,
+                                    })),
+                                    pos,
+                                    window,
+                                    cx,
+                                )
                             }
-                            cx.notify();
-                        });
+                            Ok(_) => v.notice = Some(tr!(WORKFLOW_SPELL_CLEAN).into()),
+                            Err(e) => {
+                                v.notice = Some(format!("{} · {e}", tr!(WORKFLOW_DICTIONARY)))
+                            }
+                        }
+                        cx.notify();
                     });
-                })
-                .detach();
-            }))
-            .into_any_element()
+                });
+            })
+            .detach();
+        }))
+        .into_any_element()
     }
 }
 
@@ -262,6 +343,28 @@ pub(super) fn items(report: &Rc<Report>, cx: &mut Context<DesktopView>) -> Vec<A
                 },
             ));
         }
+        let expected = Rc::clone(report);
+        rows.push(overlay::menu_item(
+            ("spell-add", i),
+            tr_format!(WorkflowSpellAdd, word),
+            None,
+            cx,
+            move |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                if v.draft() == Some(&expected.draft)
+                    && expected.draft.read(cx).text() == expected.text
+                {
+                    let word =
+                        expected.text[expected.result.issues[i].bytes.clone()].to_lowercase();
+                    v.change_spelling(
+                        |prefs| {
+                            prefs.dictionary.insert(word);
+                        },
+                        cx,
+                    );
+                }
+            },
+        ));
     }
     if report.result.more {
         rows.push(overlay::menu_item(
@@ -286,7 +389,7 @@ mod tests {
     }
     #[test]
     fn windows_provider_reports_absent_languages_or_detects_typos() {
-        let result = check("tehhhhh ашипппка").unwrap();
+        let result = check("tehhhhh ашипппка", &SpellSettings::default(), true).unwrap();
         eprintln!(
             "Windows spelling: {} findings, missing providers {:?}",
             result.issues.len(),
@@ -298,6 +401,19 @@ mod tests {
                     || result.issues.iter().any(|issue| issue.bytes.start == pos),
                 "{tag}"
             );
+        }
+    }
+
+    #[test]
+    fn dictionary_and_language_choices_apply_to_both_modes() {
+        let settings = SpellSettings {
+            languages: [true, false],
+            dictionary: BTreeSet::from(["tehhhhh".into()]),
+            ..Default::default()
+        };
+        for suggest in [false, true] {
+            let result = check("Tehhhhh ашипппка", &settings, suggest).unwrap();
+            assert!(result.issues.is_empty() && result.missing.is_empty());
         }
     }
 }

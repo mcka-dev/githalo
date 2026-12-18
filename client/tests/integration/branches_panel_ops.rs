@@ -354,6 +354,30 @@ fn recent_for_branch_filters_commit_history() {
         subjects_b,
         vec!["commit only on branch-b", "initial commit"]
     );
+
+    let a = "refs/heads/branch-a";
+    let b = "refs/heads/branch-b";
+    let both = history::toggle_log_ref(Some(b), a).unwrap();
+    assert_eq!(history::toggle_log_ref(Some(a), b).as_ref(), Some(&both));
+    assert_eq!(history::toggle_log_ref(Some(&both), a).as_deref(), Some(b));
+    assert_eq!(history::toggle_log_ref(Some(b), b), None);
+    let union = history::recent_for_branch(root, 50, Some(&both)).unwrap();
+    assert_eq!(union.len(), 3);
+    assert_eq!(union[2].subject, "initial commit");
+    assert_ne!(union[0].oid, union[1].oid);
+    let limited = history::recent_for_branch(root, 2, Some(&both)).unwrap();
+    assert_eq!(limited, union[..2]);
+    let stale = history::toggle_log_ref(Some(a), "refs/heads/removed").unwrap();
+    assert_eq!(
+        history::recent_for_branch(root, 50, Some(&stale)).unwrap(),
+        only_a
+    );
+    assert!(
+        history::recent_for_branch(root, 50, Some("refs/heads/gone\nrefs/tags/gone"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(history::recent_for_branch(root, 50, Some("HEAD\n--all")).is_err());
 }
 
 #[test]

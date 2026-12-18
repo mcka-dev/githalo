@@ -1856,12 +1856,11 @@ impl DesktopView {
                                     theme().text
                                 }))
                                 .when(!cancel_disabled, |btn| {
-                                    btn.button_feedback_for(ButtonTone::Danger)
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
+                                    btn.button_feedback_for(ButtonTone::Danger).on_click(
+                                        cx.listener(|view, _, _, cx| {
                                             view.dispatch(Action::CancelBatchFetch, cx);
-                                        },
-                                    ))
+                                        }),
+                                    )
                                 })
                                 .child(if cancel_disabled {
                                     tr!(SIDEBAR_STOPPING)

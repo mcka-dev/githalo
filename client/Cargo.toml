@@ -4,11 +4,12 @@ version = "0.10.7"
 edition = "2024"
 license = "Apache-2.0"
 description = "A fast, native desktop Git client built with Rust and GPUI."
-repository = "https://github.com/chobitsX/githalo"
+repository = "https://github.com/mcka-dev/githalo"
 publish = false
 
 [features]
 default = ["desktop"]
+windows-package = ["desktop"]
 desktop = ["dep:gpui", "dep:gpui_platform", "dep:image"]
 
 [dependencies]
