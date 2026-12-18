@@ -42,6 +42,15 @@ In **Working Tree → Changed files**, use **Ctrl+click** to toggle individual f
 
 Right-click a selected file or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
 
+### Working with a local branch
+
+Right-click a local branch in **Branches and tags** or select it and press **Shift+F10**. With workflow shortcuts enabled, **Alt+Page Up** previews a push of that branch. **Push To…** (**Alt+Shift+Page Up**) lets you choose a destination such as `origin/review/topic` without changing the branch's upstream.
+
+- **Set Tracked Branch…** and **Stop Tracking…** change the upstream of the selected branch.
+- **Fast-Forward Merge** updates an inactive branch to its fetched upstream without checking it out. It requires a branch that is strictly behind and free in all worktrees.
+- **Format Patch** exports the selected branch's tip as a single email patch. Choose a new filename.
+- **Reset…** (**Ctrl+R**) asks you to confirm a hard reset of the **current branch** to the selected tip. This discards tracked working changes. **Reset Advanced…** (**Ctrl+Shift+R**) offers Soft, Mixed, Hard and Keep.
+
 ### Undoing the last commit
 
 Choose **Local → Undo Last Commit…** or press **Ctrl+Alt+R**. Review the current branch, the commit to undo and the new HEAD, then choose **Undo Commit**. The command uses the current HEAD even if you selected an older commit in the log. A merge returns to its first parent.

@@ -34,6 +34,7 @@ pub(super) struct ResetDialog {
     pub(super) target: WorktreeTarget,
     pub(super) oid: String,
     pub(super) mode: ResetMode,
+    advanced: bool,
 }
 
 pub(super) struct RevertDialog {
@@ -191,6 +192,16 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_branch_reset(oid, true, window, cx);
+    }
+
+    pub(super) fn open_branch_reset(
+        &mut self,
+        oid: String,
+        advanced: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_start_repo_op() {
             return;
         }
@@ -201,7 +212,12 @@ impl DesktopView {
             Dialog::Reset(ResetDialog {
                 target: target.clone(),
                 oid: oid.clone(),
-                mode: ResetMode::Mixed,
+                mode: if advanced {
+                    ResetMode::Mixed
+                } else {
+                    ResetMode::Hard
+                },
+                advanced,
             }),
             window,
             cx,
@@ -1340,65 +1356,67 @@ impl DesktopView {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme().muted))
-                                    .child(tr!(REPOSITORY_RESET_MODE)),
-                            )
-                            .children(modes.into_iter().enumerate().map(|(i, item)| {
-                                let selected = mode == item;
-                                let is_hard = item == ResetMode::Hard;
-                                div()
-                                    .id(("reset-mode", i))
-                                    .role(Role::Button)
-                                    .aria_label(item.label())
-                                    .aria_selected(selected)
-                                    .tab_index(0)
-                                    .px(px(9.))
-                                    .py(px(6.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(if selected {
-                                        if is_hard {
-                                            theme().danger_border
+                    .when(form.advanced, |body| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(theme().muted))
+                                        .child(tr!(REPOSITORY_RESET_MODE)),
+                                )
+                                .children(modes.into_iter().enumerate().map(|(i, item)| {
+                                    let selected = mode == item;
+                                    let is_hard = item == ResetMode::Hard;
+                                    div()
+                                        .id(("reset-mode", i))
+                                        .role(Role::Button)
+                                        .aria_label(item.label())
+                                        .aria_selected(selected)
+                                        .tab_index(0)
+                                        .px(px(9.))
+                                        .py(px(6.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(if selected {
+                                            if is_hard {
+                                                theme().danger_border
+                                            } else {
+                                                theme().active_border
+                                            }
                                         } else {
-                                            theme().active_border
-                                        }
-                                    } else {
-                                        theme().border
-                                    }))
-                                    .bg(rgb(if selected {
-                                        if is_hard {
-                                            theme().danger_bg
+                                            theme().border
+                                        }))
+                                        .bg(rgb(if selected {
+                                            if is_hard {
+                                                theme().danger_bg
+                                            } else {
+                                                theme().accent_bg
+                                            }
                                         } else {
-                                            theme().accent_bg
-                                        }
-                                    } else {
-                                        theme().panel
-                                    }))
-                                    .button_feedback()
-                                    .text_color(rgb(if is_hard && selected {
-                                        theme().error
-                                    } else {
-                                        theme().text
-                                    }))
-                                    .child(item.label())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::Reset(form))) =
-                                            &mut view.overlay
-                                        {
-                                            form.mode = item;
-                                            cx.notify();
-                                        }
-                                    }))
-                            })),
-                    )
+                                            theme().panel
+                                        }))
+                                        .button_feedback()
+                                        .text_color(rgb(if is_hard && selected {
+                                            theme().error
+                                        } else {
+                                            theme().text
+                                        }))
+                                        .child(item.label())
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            if let Some(Overlay::Dialog(Dialog::Reset(form))) =
+                                                &mut view.overlay
+                                            {
+                                                form.mode = item;
+                                                cx.notify();
+                                            }
+                                        }))
+                                })),
+                        )
+                    })
                     .when(mode == ResetMode::Hard, |box_div| {
                         let dirty = preview.dirty_files();
                         let warning = if dirty > 0 {

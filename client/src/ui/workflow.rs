@@ -136,10 +136,12 @@ fn bindings() -> Vec<KeyBinding> {
         (
             Some("WorkflowKeys > BranchesTree"),
             &[
+                ("alt-shift-pageup", Command::BranchPushTo),
                 ("ctrl-g", Command::Checkout),
                 ("ctrl-m", Command::Merge),
                 ("ctrl-d", Command::Rebase),
                 ("ctrl-r", Command::Reset),
+                ("ctrl-shift-r", Command::ResetAdvanced),
                 ("ctrl-c", Command::CopyBranch),
             ][..],
         ),
@@ -753,6 +755,8 @@ mod tests {
             ("BranchesTree", "ctrl-m", Command::Merge),
             ("BranchesTree", "ctrl-d", Command::Rebase),
             ("BranchesTree", "ctrl-r", Command::Reset),
+            ("BranchesTree", "ctrl-shift-r", Command::ResetAdvanced),
+            ("BranchesTree", "alt-shift-pageup", Command::BranchPushTo),
             ("CommitLog", "ctrl-r", Command::ResetCommit),
             ("BranchesTree", "ctrl-c", Command::CopyBranch),
             ("WorkingFiles", "ctrl-e", Command::Edit),

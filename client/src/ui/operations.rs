@@ -106,7 +106,15 @@ pub(super) struct BranchForm {
     error: Option<SharedString>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BranchDestination {
+    Track,
+    Stop,
+    Push,
+}
+
 pub(super) struct SetUpstreamForm {
+    mode: BranchDestination,
     pub(super) snapshot: Arc<BranchSnapshot>,
     pub(super) reference: OsString,
     pub(super) branch_name: String,
@@ -239,6 +247,8 @@ impl DesktopView {
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
+                            view.branches_ui.selected_key =
+                                Some(format!("ref:{}", action_ref.to_string_lossy()));
                             view.replace_menu(
                                 MenuKind::BranchActions {
                                     snapshot: action_snapshot.clone(),
@@ -292,69 +302,28 @@ impl DesktopView {
             ),
         ];
         let enabled = self.daily_can_write() && self.active_worktree() == Some(snapshot.worktree());
-        if enabled && !is_current && !occupied {
-            let snap = snapshot.clone();
-            let reference = reference.to_os_string();
-            items.push(menu_item(
-                "branch-action-switch",
-                tr!(REVIEW_CHECKOUT_BRANCH),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.dispatch_daily(
-                        DailyAction::SwitchBranch {
-                            snapshot: snap.clone(),
-                            reference: reference.clone(),
-                        },
-                        cx,
-                    );
-                },
-            ));
+        if !self
+            .active_branch_snapshot()
+            .is_some_and(|s| Arc::ptr_eq(&s, snapshot))
+            || self.selected_reference() != Some(reference)
+        {
+            return items;
         }
-        if enabled && !is_current && self.can_start_repo_op() {
-            let reference = reference.to_os_string();
-            let rebase_ref = reference.clone();
-            items.push(menu_item(
-                "branch-action-merge",
-                tr!(REVIEW_MERGE_INTO_CURRENT_ACTION),
-                Some(tr_format!(ReviewMergeIntoCurrentHead, name)),
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_merge_dialog(reference.clone(), window, cx);
-                },
-            ));
-            items.push(menu_item(
-                "branch-action-rebase",
-                tr!(REVIEW_REBASE_CURRENT_ONTO_ACTION),
-                Some(tr_format!(ReviewReplayCurrentCommitsOnto, name)),
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_rebase_dialog(rebase_ref.clone(), window, cx);
-                },
-            ));
-        }
-        if enabled {
-            let snap = snapshot.clone();
-            let reference = reference.to_os_string();
-            let current_name = name.to_owned();
-            let up_snap = snapshot.clone();
-            let up_ref = reference.clone();
-            let up_name = current_name.clone();
-            let branch_meta = snapshot.branches().iter().find(|b| b.reference == up_ref);
-            let current_upstream = branch_meta.and_then(|b| b.upstream.as_ref()).map(|u| {
-                let text = u.to_string_lossy();
-                text.strip_prefix("refs/remotes/")
-                    .unwrap_or(&text)
-                    .to_owned()
-            });
-            let ahead = branch_meta.map_or(0, |b| b.ahead);
-            let behind = branch_meta.map_or(0, |b| b.behind);
-            let upstream_gone = branch_meta.is_some_and(|b| b.upstream_gone);
+        items.extend(self.workflow_items(super::commands::LOCAL_BRANCH_MENU, cx));
+        if enabled
+            && let Some(branch) = snapshot
+                .branches()
+                .iter()
+                .find(|b| b.reference == reference)
+        {
+            let current_upstream = branch
+                .upstream
+                .as_ref()
+                .map(|u| super::branches::short_branch_display(&u.to_string_lossy()).to_owned());
+            let behind = branch.behind;
+            let upstream_gone = branch.upstream_gone;
             if !occupied && let Some(up) = current_upstream.as_deref() {
-                let pull_ref = (!is_current).then(|| up_ref.clone());
+                let pull_ref = (!is_current).then(|| reference.to_owned());
                 let pull_label = if is_current {
                     tr!(COMMON_PULL_ACTION)
                 } else {
@@ -373,6 +342,7 @@ impl DesktopView {
                 } else {
                     tr_format!(CommonFastForwardWithoutCheckout, up)
                 };
+                items.push(menu_rule());
                 items.push(menu_item(
                     "branch-action-pull",
                     pull_label,
@@ -389,88 +359,6 @@ impl DesktopView {
                     },
                 ));
             }
-            let push_ref = (!is_current).then(|| up_ref.clone());
-            let push_sub = if is_current {
-                (ahead > 0).then(|| tr_format!(ReviewCommitAheadPush, ahead))
-            } else if ahead > 0 {
-                Some(tr_format!(CommonPushAheadNoCheckout, name, ahead))
-            } else {
-                Some(tr_format!(CommonPushRemoteWithoutCheckout, name))
-            };
-            items.push(menu_item(
-                "branch-action-push",
-                tr!(COMMON_PUSH_ACTION),
-                push_sub,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.prepare_remote_for_branch(
-                        RemoteOperation::Push,
-                        push_ref.clone(),
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            items.push(menu_rule());
-            items.push(menu_item(
-                "branch-action-upstream",
-                tr!(COMMON_SET_UPSTREAM_BRANCH_ACTION),
-                current_upstream
-                    .clone()
-                    .map(|u| tr_format!(CommonCurrent, upstream = u))
-                    .or_else(|| Some(tr!(REVIEW_BIND_OR_UNSET_REMOTE_TRACKING_BRANCH).into())),
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_set_upstream_dialog(
-                        up_snap.clone(),
-                        up_ref.clone(),
-                        up_name.clone(),
-                        current_upstream.clone(),
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            items.push(menu_item(
-                "branch-action-rename",
-                tr!(REVIEW_RENAME_BRANCH_ACTION),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_rename_branch_dialog(
-                        snap.clone(),
-                        reference.clone(),
-                        current_name.clone(),
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-        if enabled && !is_current && !occupied {
-            items.push(menu_rule());
-            let snap = snapshot.clone();
-            let reference = reference.to_os_string();
-            let delete_name = name.to_owned();
-            items.push(menu_item(
-                "branch-action-delete",
-                tr!(REVIEW_DELETE_BRANCH_ACTION),
-                Some(tr!(REVIEW_SAFE_DELETE_OR_FORCE_DELETE).into()),
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_delete_branch_dialog(
-                        snap.clone(),
-                        reference.clone(),
-                        delete_name.clone(),
-                        window,
-                        cx,
-                    );
-                },
-            ));
         }
         items
     }
@@ -609,15 +497,53 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_branch_destination(
+            snapshot,
+            reference,
+            branch_name,
+            current_upstream,
+            BranchDestination::Track,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_branch_destination(
+        &mut self,
+        snapshot: Arc<BranchSnapshot>,
+        reference: OsString,
+        branch_name: String,
+        current_upstream: Option<String>,
+        mode: BranchDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = snapshot.worktree().clone();
         if self.active_worktree() != Some(&target) {
             return;
         }
-        let initial = current_upstream.clone().unwrap_or_default();
+        let initial = if mode == BranchDestination::Push {
+            let remotes = snapshot.remotes();
+            current_upstream
+                .clone()
+                .filter(|u| snapshot.push_destination(u).is_some())
+                .or_else(|| {
+                    remotes
+                        .iter()
+                        .find(|r| *r == "origin")
+                        .or_else(|| remotes.first())
+                        .map(|r| format!("{r}/{branch_name}"))
+                })
+                .unwrap_or_default()
+        } else {
+            current_upstream.clone().unwrap_or_default()
+        };
         let input = cx
             .new(|cx| TextField::new(msg::REVIEW_REMOTE_BRANCH_E_G_ORIGIN_MAIN, initial, true, cx));
         self.open_confirmation(
             Dialog::SetUpstream(SetUpstreamForm {
+                mode,
                 snapshot,
                 reference,
                 branch_name,
@@ -628,8 +554,10 @@ impl DesktopView {
             window,
             cx,
         );
-        self.dispatch_repo_op(RepoOpAction::LoadRemoteBranches { target }, cx);
-        input.focus_handle(cx).focus(window, cx);
+        if mode != BranchDestination::Stop {
+            self.dispatch_repo_op(RepoOpAction::LoadRemoteBranches { target }, cx);
+            input.focus_handle(cx).focus(window, cx);
+        }
     }
 
     fn confirm_set_upstream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -650,6 +578,32 @@ impl DesktopView {
             return;
         }
         let upstream = field.text().trim().to_owned();
+        if form.mode == BranchDestination::Push {
+            if form.snapshot.push_destination(&upstream).is_none() {
+                form.error = Some(tr!(WORKFLOW_INVALID_DESTINATION).into());
+                cx.notify();
+                return;
+            }
+            let snapshot = form.snapshot.clone();
+            let reference = form.reference.clone();
+            self.close_overlay(window, cx);
+            self.open_git_review(
+                ReviewDialog::Push {
+                    force_with_lease: false,
+                    up_to: None,
+                    branch_ref: Some(reference.clone()),
+                },
+                snapshot.worktree().clone(),
+                DailyAction::PreparePushTo {
+                    snapshot,
+                    reference,
+                    destination: upstream,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         if upstream.is_empty() {
             form.error = Some(tr!(REVIEW_ENTER_REMOTE_BRANCH_NAME_OR_CLICK_UNSET_UPSTREAM).into());
             form.input.focus_handle(cx).focus(window, cx);
@@ -685,9 +639,60 @@ impl DesktopView {
             .filter(|(t, _)| t == form.snapshot.worktree())
             .map(|(_, list)| list.as_slice());
         let loading = self.workspace.repo_ops.remote_branches_loading;
-        let unset_snap = form.snapshot.clone();
-        let unset_ref = form.reference.clone();
-        let has_upstream = form.current_upstream.is_some();
+        let stop_tracking =
+            |view: &mut DesktopView, window: &mut Window, cx: &mut Context<DesktopView>| {
+                let Some(Overlay::Dialog(Dialog::SetUpstream(form))) = &view.overlay else {
+                    return;
+                };
+                let action = RepoOpAction::SetBranchUpstream {
+                    snapshot: form.snapshot.clone(),
+                    reference: form.reference.clone(),
+                    upstream: None,
+                };
+                view.close_overlay(window, cx);
+                view.dispatch_repo_op(action, cx);
+            };
+        let pushing = form.mode == BranchDestination::Push;
+        let has_upstream = form.current_upstream.is_some() && !pushing;
+        if form.mode == BranchDestination::Stop {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(dialog_heading(tr!(WORKFLOW_STOP_TRACKING)))
+                .child(review_detail(
+                    tr!(REVIEW_LOCAL_BRANCH),
+                    form.branch_name.clone(),
+                ))
+                .child(review_detail(
+                    tr!(REVIEW_CURRENT_UPSTREAM),
+                    form.current_upstream.clone().unwrap_or_default(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            text_button("cancel-stop-tracking", tr!(COMMON_CANCEL), false)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.close_overlay(window, cx)
+                                })),
+                        )
+                        .child(
+                            danger_button(
+                                "stop-tracking",
+                                tr!(WORKFLOW_STOP_CONFIRM),
+                                enabled && has_upstream,
+                            )
+                            .when(enabled && has_upstream, |btn| {
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    stop_tracking(view, window, cx);
+                                }))
+                            }),
+                        ),
+                );
+        }
 
         let branch_chips = match remote_branches {
             _ if loading => div()
@@ -729,6 +734,13 @@ impl DesktopView {
                     }))
                     .into_any_element()
             }
+            _ if pushing => div()
+                .text_color(rgb(theme().subtle))
+                .child(review_detail(
+                    tr!(REVIEW_REMOTE),
+                    form.snapshot.remotes().join(", "),
+                ))
+                .into_any_element(),
             _ => div()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
@@ -744,7 +756,11 @@ impl DesktopView {
             .on_action(
                 cx.listener(|view, _: &Confirm, window, cx| view.confirm_set_upstream(window, cx)),
             )
-            .child(dialog_heading(tr!(COMMON_SET_UPSTREAM_BRANCH)))
+            .child(dialog_heading(if pushing {
+                tr!(WORKFLOW_PUSH_TO)
+            } else {
+                tr!(COMMON_SET_UPSTREAM_BRANCH)
+            }))
             .child(review_detail(
                 tr!(REVIEW_LOCAL_BRANCH),
                 form.branch_name.clone(),
@@ -764,9 +780,11 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(tr!(
-                                REVIEW_SELECT_UPSTREAM_BRANCH_BELOW_OR_ENTER_ONE_MANUALLY
-                            )),
+                            .child(if pushing {
+                                tr!(WORKFLOW_PUSH_DESTINATION)
+                            } else {
+                                tr!(REVIEW_SELECT_UPSTREAM_BRANCH_BELOW_OR_ENTER_ONE_MANUALLY)
+                            }),
                     )
                     .child(form.input.clone())
                     .child(branch_chips),
@@ -790,15 +808,7 @@ impl DesktopView {
                             )
                             .when(enabled, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.close_overlay(window, cx);
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::SetBranchUpstream {
-                                            snapshot: unset_snap.clone(),
-                                            reference: unset_ref.clone(),
-                                            upstream: None,
-                                        },
-                                        cx,
-                                    );
+                                    stop_tracking(view, window, cx);
                                 }))
                             }),
                         )
@@ -812,7 +822,11 @@ impl DesktopView {
                     .child(
                         command_button(
                             "confirm-set-upstream",
-                            tr!(REVIEW_SAVE_UPSTREAM),
+                            if pushing {
+                                tr!(REVIEW_PUSH_PREVIEW)
+                            } else {
+                                tr!(REVIEW_SAVE_UPSTREAM)
+                            },
                             true,
                             enabled,
                         )
@@ -1347,7 +1361,18 @@ impl DesktopView {
                 .unwrap_or(tr!(COMMON_NO_UPSTREAM))
                 .to_owned()
         } else {
-            remote_name.clone()
+            self.workspace
+                .daily
+                .branches
+                .as_ref()
+                .and_then(|s| {
+                    s.branches()
+                        .iter()
+                        .find(|b| b.reference == preview.branch_ref())
+                })
+                .and_then(|b| b.upstream.as_ref())
+                .map(|r| super::branches::short_branch_display(&r.to_string_lossy()).to_owned())
+                .unwrap_or_else(|| tr!(COMMON_NO_UPSTREAM).to_owned())
         };
         let technical = div()
             .flex()
@@ -1416,9 +1441,10 @@ impl DesktopView {
         let local = endpoint(local_label, &local_name);
         let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name);
         let (from, to) = if pull { (dest, local) } else { (local, dest) };
-        let quick_switcher = (!matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
-            .then(|| self.remote_branch_quick_switcher(preview, cx))
-            .flatten();
+        let quick_switcher = (!preview.explicit_destination()
+            && !matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
+        .then(|| self.remote_branch_quick_switcher(preview, cx))
+        .flatten();
         let mut body = div()
             .flex()
             .flex_col()

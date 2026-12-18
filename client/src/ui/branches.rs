@@ -20,7 +20,7 @@ use gpui::{
 
 use super::components::*;
 use super::daily::check_indicator;
-use super::operations::review_detail;
+use super::operations::{BranchDestination, review_detail};
 use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
 use super::{
     Confirm, DeleteSelectedBranch, DesktopView, RenameSelectedBranch, TextField, text_field,
@@ -1554,13 +1554,85 @@ impl DesktopView {
             )
     }
 
-    fn selected_reference(&self) -> Option<&std::ffi::OsStr> {
+    pub(super) fn selected_reference(&self) -> Option<&std::ffi::OsStr> {
         Some(std::ffi::OsStr::new(
             self.branches_ui
                 .selected_key
                 .as_deref()?
                 .strip_prefix("ref:")?,
         ))
+    }
+
+    pub(super) fn can_push_current_to(&self) -> bool {
+        !self.workspace.daily.branches_loading
+            && self.active_branch_snapshot().is_some_and(|s| {
+                !s.remotes().is_empty()
+                    && s.branches()
+                        .iter()
+                        .any(|b| Some(b.reference.as_os_str()) == s.branch_ref())
+            })
+    }
+
+    pub(super) fn push_current_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.active_branch_snapshot()
+            && let Some(local) = snapshot
+                .branches()
+                .iter()
+                .find(|b| Some(b.reference.as_os_str()) == snapshot.branch_ref())
+        {
+            self.branch_destination(&snapshot, local, BranchDestination::Push, window, cx);
+        }
+    }
+
+    fn branch_destination(
+        &mut self,
+        snapshot: &Arc<BranchSnapshot>,
+        local: &LocalBranch,
+        mode: BranchDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let upstream = local
+            .upstream
+            .as_ref()
+            .map(|u| short_branch_display(&u.to_string_lossy()).to_owned());
+        self.open_branch_destination(
+            snapshot.clone(),
+            local.reference.clone(),
+            local.name.to_string_lossy().into_owned(),
+            upstream,
+            mode,
+            window,
+            cx,
+        );
+    }
+
+    fn export_branch_tip(
+        &self,
+        snapshot: Arc<BranchSnapshot>,
+        branch: &LocalBranch,
+        cx: &mut Context<Self>,
+    ) {
+        let reference = branch.reference.clone();
+        let suggested = format!("{}.patch", &branch.oid[..12]);
+        let prompt = cx.prompt_for_new_path(&snapshot.worktree().root, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = prompt.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    githalo::branch_ops::format_branch_patch(&snapshot, &reference, &dest)
+                        .map(|()| tr_format!(ChangeSavedPatch, dest = dest.display()))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.notice = Some(result.unwrap_or_else(|e| e));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn branch_command_available(&self, action: Command) -> bool {
@@ -1587,7 +1659,28 @@ impl DesktopView {
         match action {
             Command::CopyBranch | Command::BranchLog => true,
             Command::BranchPush => self.daily_can_write() && local.is_some(),
-            Command::Reset => self.can_start_repo_op(),
+            Command::BranchPushTo => {
+                self.daily_can_write() && local.is_some() && !snapshot.remotes().is_empty()
+            }
+            Command::BranchRename | Command::SetTracked => {
+                self.daily_can_write() && local.is_some()
+            }
+            Command::StopTracking => {
+                self.daily_can_write() && local.is_some_and(|b| b.upstream.is_some())
+            }
+            Command::FormatPatch => local.is_some(),
+            Command::FastForward => {
+                self.daily_can_write()
+                    && local
+                        .and_then(|b| snapshot.fast_forward_target(b))
+                        .is_some()
+            }
+            Command::BranchDelete => {
+                self.daily_can_write()
+                    && snapshot.branch_ref() != Some(reference)
+                    && local.is_some_and(|b| b.worktree_path.is_none())
+            }
+            Command::Reset | Command::ResetAdvanced => self.can_start_repo_op(),
             Command::Checkout => {
                 self.daily_can_write()
                     && snapshot.branch_ref() != Some(reference)
@@ -1642,9 +1735,38 @@ impl DesktopView {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(name));
                 }
             }
-            Command::Reset => {
+            Command::BranchRename => self.trigger_rename_selected_branch(window, cx),
+            Command::BranchDelete => self.trigger_delete_selected_branch(window, cx),
+            Command::SetTracked | Command::StopTracking | Command::BranchPushTo => {
+                if let Some(b) = local {
+                    let mode = match action {
+                        Command::SetTracked => BranchDestination::Track,
+                        Command::StopTracking => BranchDestination::Stop,
+                        _ => BranchDestination::Push,
+                    };
+                    self.branch_destination(&snapshot, b, mode, window, cx);
+                }
+            }
+            Command::FormatPatch => {
+                if let Some(b) = local {
+                    self.export_branch_tip(snapshot.clone(), b, cx);
+                }
+            }
+            Command::FastForward => self.dispatch_repo_op(
+                RepoOpAction::FastForwardTracked {
+                    snapshot,
+                    reference: reference.to_owned(),
+                },
+                cx,
+            ),
+            Command::Reset | Command::ResetAdvanced => {
                 if let Some(oid) = local.map(|b| &b.oid).or_else(|| remote.map(|b| &b.oid)) {
-                    self.open_reset_dialog(oid.clone(), window, cx);
+                    self.open_branch_reset(
+                        oid.clone(),
+                        action == Command::ResetAdvanced || remote.is_some(),
+                        window,
+                        cx,
+                    );
                 }
             }
             Command::Checkout => {
@@ -2211,9 +2333,9 @@ impl DesktopView {
                 let is_fav = self.favorite_branches.contains(ref_str);
                 let is_filtered = self.workspace.branch_filter.as_deref() == Some(ref_str.as_str());
 
-                let mut items = self.workflow_items(super::commands::BRANCH_MENU, cx);
-                items.push(menu_rule());
+                let mut items = self.workflow_items(super::commands::LOCAL_BRANCH_MENU, cx);
                 if enabled {
+                    items.push(menu_rule());
                     let oid_c = oid.clone();
                     let name_c = name.clone();
                     items.push(menu_item(
@@ -2260,8 +2382,7 @@ impl DesktopView {
                     ));
                 }
 
-                // Group 2: Compare with current / Show Diff with Working Tree
-                if !items.is_empty() {
+                if enabled {
                     items.push(menu_rule());
                 }
                 if !*is_current && let Some(from_oid) = head_oid.clone() {
@@ -2368,31 +2489,6 @@ impl DesktopView {
                         ));
                     }
                 }
-                if enabled {
-                    let up_snap = snapshot.clone();
-                    let up_ref = reference.clone();
-                    let up_name = name.clone();
-                    let up_cur = upstream.clone();
-                    items.push(menu_item(
-                        "bt-set-upstream",
-                        tr!(COMMON_SET_UPSTREAM_BRANCH_ACTION),
-                        up_cur
-                            .clone()
-                            .map(|u| tr_format!(CommonCurrent, upstream = u)),
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_set_upstream_dialog(
-                                up_snap.clone(),
-                                up_ref.clone(),
-                                up_name.clone(),
-                                up_cur.clone(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ));
-                }
                 {
                     let filter_ref = ref_str.clone();
                     let jump_oid = oid.clone();
@@ -2444,50 +2540,6 @@ impl DesktopView {
                     ));
                 }
 
-                // Group 6: Rename / Delete
-                if enabled {
-                    items.push(menu_rule());
-                    let r_snap = snapshot.clone();
-                    let r_ref = reference.clone();
-                    let r_name = name.clone();
-                    items.push(menu_item_shortcut(
-                        "bt-rename",
-                        tr!(COMMON_RENAME_ACTION),
-                        "F2",
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_rename_branch_dialog(
-                                r_snap.clone(),
-                                r_ref.clone(),
-                                r_name.clone(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ));
-                    if !*is_current && !*occupied {
-                        let d_snap = snapshot.clone();
-                        let d_ref = reference.clone();
-                        let d_name = name.clone();
-                        items.push(menu_item_shortcut(
-                            "bt-delete",
-                            tr!(BRANCH_MENU_DELETE),
-                            if cfg!(windows) { "Delete" } else { "⌫" },
-                            cx,
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.open_delete_branch_dialog(
-                                    d_snap.clone(),
-                                    d_ref.clone(),
-                                    d_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ));
-                    }
-                }
                 items
             }
             BranchMenuTarget::Remote {
@@ -3608,6 +3660,7 @@ fn render_branch_row(
                     window.listener_for(
                         entity,
                         move |view, event: &gpui::MouseDownEvent, window, cx| {
+                            view.branches_ui.focus.focus(window, cx);
                             view.branches_ui.selected_key = Some(key.clone());
                             if let Some(kind) = view.selected_branch_menu() {
                                 view.open_menu(kind, event.position, window, cx);

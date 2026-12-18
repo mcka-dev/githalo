@@ -19,7 +19,7 @@ mod remote;
 pub use remote::{
     PullStrategy, PushOptions, RemoteFailure, RemoteOperation, RemoteOutcome, RemotePreview,
     RemoteProgress, preview_pull, preview_pull_branch, preview_push, preview_push_branch,
-    run_remote, run_remote_with_options, run_remote_with_progress,
+    preview_push_to, run_remote, run_remote_with_options, run_remote_with_progress,
 };
 
 const HEADS: &[u8] = b"refs/heads/";
@@ -124,6 +124,7 @@ pub struct TagBranch {
 pub struct BranchSnapshot {
     state: WorktreeState,
     branches: Vec<LocalBranch>,
+    remotes: Vec<String>,
     remote_branches: Vec<RemoteBranch>,
     tags: Vec<TagBranch>,
 }
@@ -143,6 +144,37 @@ impl BranchSnapshot {
 
     pub fn branches(&self) -> &[LocalBranch] {
         &self.branches
+    }
+
+    pub fn remotes(&self) -> &[String] {
+        &self.remotes
+    }
+
+    pub fn push_destination<'a>(&self, destination: &'a str) -> Option<(&'a str, &'a str)> {
+        let (remote, branch) = split_remote_branch(destination, &self.remotes)?;
+        (self.remotes.iter().any(|r| r == remote) && !branch.is_empty()).then_some((remote, branch))
+    }
+
+    pub fn fast_forward_target(&self, branch: &LocalBranch) -> Option<&str> {
+        if self.branch_ref() == Some(&branch.reference)
+            || branch.worktree_path.is_some()
+            || branch.upstream_gone
+            || branch.ahead != 0
+            || branch.behind == 0
+        {
+            return None;
+        }
+        let upstream = branch.upstream.as_ref()?;
+        self.remote_branches
+            .iter()
+            .find(|b| &b.reference == upstream)
+            .map(|b| b.oid.as_str())
+            .or_else(|| {
+                self.branches
+                    .iter()
+                    .find(|b| &b.reference == upstream)
+                    .map(|b| b.oid.as_str())
+            })
     }
 
     pub fn remote_branches(&self) -> &[RemoteBranch] {
@@ -247,6 +279,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
     Ok(BranchSnapshot {
         state,
         branches,
+        remotes,
         remote_branches,
         tags,
     })
@@ -522,6 +555,71 @@ fn split_remote_branch<'a>(full_short: &'a str, remotes: &[String]) -> Option<(&
     full_short.split_once('/')
 }
 
+pub fn fast_forward_tracked(
+    snapshot: &BranchSnapshot,
+    reference: &OsStr,
+) -> Result<String, String> {
+    let branch = snapshot
+        .branches
+        .iter()
+        .find(|b| b.reference == reference)
+        .ok_or(STALE.get())?;
+    let oid = snapshot.fast_forward_target(branch).ok_or(STALE.get())?;
+    let current = read_branches(snapshot.worktree())?;
+    if current.state != snapshot.state
+        || !current
+            .branches
+            .iter()
+            .any(|b| b == branch && current.fast_forward_target(b) == Some(oid))
+    {
+        return Err(STALE.get().into());
+    }
+    remote::fast_forward_non_current(&current.state, reference, &branch.oid, oid)
+}
+
+/// Export only the selected tip. Never replace an existing file or publish partial output.
+pub fn format_branch_patch(
+    snapshot: &BranchSnapshot,
+    reference: &OsStr,
+    dest: &std::path::Path,
+) -> Result<(), String> {
+    let branch = snapshot
+        .branches
+        .iter()
+        .find(|b| b.reference == reference)
+        .ok_or(STALE.get())?;
+    snapshot.state.verify()?;
+    if exact_ref_oid(&snapshot.state, reference)? != branch.oid {
+        return Err(STALE.get().into());
+    }
+    let io_error = |e: std::io::Error| tr_format!(CommonFailedWritePatchFile, e);
+    let temp = tempfile::NamedTempFile::new_in(dest.parent().ok_or(tr!(WORKFLOW_PATCH_FAILED))?)
+        .map_err(io_error)?;
+    checked(
+        snapshot
+            .state
+            .command()
+            .args([
+                "format-patch",
+                "--stdout",
+                "--no-cover-letter",
+                "--binary",
+                // A plain -1 can walk past a merge and export an unrelated ancestor.
+                "--root",
+                &format!("{}^!", branch.oid),
+                "--",
+            ])
+            .stdout(temp.as_file().try_clone().map_err(io_error)?),
+        tr!(WORKFLOW_PATCH_FAILED),
+    )?;
+    if temp.as_file().metadata().map_err(io_error)?.len() == 0 {
+        return Err(tr!(WORKFLOW_PATCH_EMPTY).into());
+    }
+    temp.persist_noclobber(dest)
+        .map_err(|e| io_error(e.error))?;
+    Ok(())
+}
+
 /// Set or unset the upstream tracking branch for a local branch.
 pub fn set_branch_upstream(
     snapshot: &BranchSnapshot,
@@ -536,6 +634,16 @@ pub fn set_branch_upstream(
     let state = &snapshot.state;
     state.verify()?;
     if exact_ref_oid(state, reference)? != branch.oid {
+        return Err(STALE.get().into());
+    }
+    let current = checked(
+        state
+            .command()
+            .args(["for-each-ref", "--format=%(upstream)", "--"])
+            .arg(reference),
+        tr!(BRANCH_FAILED_READ_BRANCHES_TAGS),
+    )?;
+    if optional_os(line_content(&current)?)? != branch.upstream {
         return Err(STALE.get().into());
     }
     let output = match upstream.map(str::trim).filter(|s| !s.is_empty()) {

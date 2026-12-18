@@ -52,6 +52,157 @@ fn setup_repo_with_remote() -> (tempfile::TempDir, WorktreeTarget, std::path::Pa
 }
 
 #[test]
+fn push_to_uses_selected_tip_and_custom_destination_without_changing_tracking() {
+    let (_dir, target, bare) = setup_repo_with_remote();
+    let root = &target.root;
+    git(root, &["branch", "test"]);
+    let selected = git(root, &["rev-parse", "test"]);
+    git(root, &["commit", "--allow-empty", "-m", "current only"]);
+    git(root, &["config", "push.default", "nothing"]);
+    git(
+        root,
+        &["remote", "add", "other/team", bare.to_str().unwrap()],
+    );
+    let snapshot = read_branches(&target).unwrap();
+    let (remote, dest) = snapshot
+        .push_destination("other/team/review/topic")
+        .unwrap();
+    assert_eq!((remote, dest), ("other/team", "review/topic"));
+    assert!(snapshot.push_destination("unknown/topic").is_none());
+    let source = OsStr::new("refs/heads/test");
+    assert!(branch_ops::preview_push_to(&target, source, remote, "bad:ref").is_err());
+    let preview = branch_ops::preview_push_to(&target, source, remote, dest).unwrap();
+    assert!(preview.explicit_destination());
+    assert!(!preview.is_current_branch());
+    assert_eq!(preview.head_oid(), selected);
+    branch_ops::run_remote(&preview).unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/review/topic"]),
+        selected
+    );
+    assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        git(
+            root,
+            &["for-each-ref", "--format=%(upstream)", "refs/heads/test"]
+        ),
+        ""
+    );
+    let stale = branch_ops::preview_push_to(&target, source, remote, "stale").unwrap();
+    git(root, &["branch", "-f", "test", "main"]);
+    assert!(branch_ops::run_remote(&stale).is_err());
+    assert!(git(&bare, &["branch", "--list", "stale"]).is_empty());
+}
+
+#[test]
+fn fast_forward_uses_fetched_upstream_only_and_rejects_stale_or_diverged_refs() {
+    let (_dir, target, _) = setup_repo_with_remote();
+    let root = &target.root;
+    git(root, &["branch", "--track", "test", "origin/main"]);
+    let reference = OsStr::new("refs/heads/test");
+    git(root, &["commit", "--allow-empty", "-m", "upstream"]);
+    git(root, &["push", "origin", "main"]);
+    let upstream = git(root, &["rev-parse", "origin/main"]);
+    git(root, &["commit", "--allow-empty", "-m", "unpublished"]);
+    let current = git(root, &["rev-parse", "HEAD"]);
+    fs::write(root.join("README.md"), "unsaved\n").unwrap();
+    git(root, &["remote", "set-url", "origin", "../missing.git"]);
+    let snap = read_branches(&target).unwrap();
+    git(root, &["branch", "--set-upstream-to=main", "test"]);
+    assert!(branch_ops::set_branch_upstream(&snap, reference, None).is_err());
+    assert_eq!(
+        git(root, &["rev-parse", "--abbrev-ref", "test@{upstream}"]),
+        "main"
+    );
+    git(root, &["branch", "--set-upstream-to=origin/main", "test"]);
+    assert!(branch_ops::fast_forward_tracked(&snap, OsStr::new("refs/heads/main")).is_err());
+    git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    assert!(branch_ops::fast_forward_tracked(&snap, reference).is_err());
+    git(root, &["update-ref", "refs/remotes/origin/main", &upstream]);
+    assert_eq!(
+        branch_ops::fast_forward_tracked(&snap, reference).unwrap(),
+        upstream
+    );
+    assert_eq!(git(root, &["rev-parse", "test"]), upstream);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), current);
+    assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        "unsaved\n"
+    );
+    git(root, &["branch", "-f", "test", "main"]);
+    let other = git(
+        root,
+        &["commit-tree", "HEAD^{tree}", "-p", &upstream, "-m", "other"],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", &other]);
+    assert!(branch_ops::fast_forward_tracked(&read_branches(&target).unwrap(), reference).is_err());
+    assert_eq!(git(root, &["rev-parse", "test"]), current);
+}
+
+#[test]
+fn format_patch_exports_only_selected_commit_and_never_clobbers_files() {
+    let (dir, target, _) = setup_repo_with_remote();
+    let root = &target.root;
+    fs::write(root.join("README.md"), "branch change\n").unwrap();
+    git(root, &["commit", "-am", "selected tip"]);
+    git(root, &["branch", "test"]);
+    let oid = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["commit", "--allow-empty", "-m", "current only"]);
+    let snap = read_branches(&target).unwrap();
+    let reference = OsStr::new("refs/heads/test");
+    let dest = dir.path().join("tip.patch");
+    branch_ops::format_branch_patch(&snap, reference, &dest).unwrap();
+    let patch = fs::read_to_string(&dest).unwrap();
+    assert!(patch.starts_with(&format!("From {oid} ")));
+    assert!(patch.contains("selected tip") && patch.contains("+branch change"));
+    assert!(!patch.contains("initial commit") && !patch.contains("current only"));
+    fs::write(&dest, "keep").unwrap();
+    assert!(branch_ops::format_branch_patch(&snap, reference, &dest).is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "keep");
+    git(root, &["branch", "-f", "test", "main"]);
+    assert!(
+        branch_ops::format_branch_patch(&snap, reference, &dir.path().join("stale.patch")).is_err()
+    );
+}
+
+#[test]
+fn format_patch_does_not_substitute_a_parent_for_a_merge_tip() {
+    let (dir, target, _) = setup_repo_with_remote();
+    let root = &target.root;
+    let reference = OsStr::new("refs/heads/test");
+    git(root, &["branch", "test"]);
+    let dest = dir.path().join("initial.patch");
+    branch_ops::format_branch_patch(&read_branches(&target).unwrap(), reference, &dest).unwrap();
+    assert!(fs::read_to_string(dest).unwrap().contains("initial commit"));
+    let side = git(
+        root,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "side"],
+    );
+    git(root, &["commit", "--allow-empty", "-m", "main"]);
+    let merge = git(
+        root,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-p",
+            &side,
+            "-m",
+            "merge",
+        ],
+    );
+    git(root, &["branch", "-f", "test", &merge]);
+    let dest = dir.path().join("merge.patch");
+    assert!(
+        branch_ops::format_branch_patch(&read_branches(&target).unwrap(), reference, &dest)
+            .is_err()
+    );
+    assert!(!dest.exists());
+}
+
+#[test]
 fn read_branches_includes_local_remote_and_tags() {
     let (_dir, target, _bare) = setup_repo_with_remote();
     let root = &target.root;

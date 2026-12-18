@@ -51,6 +51,7 @@ fn native_workflow_round_trip() {
         "Original body\n\nSecond paragraph",
     ]);
     let original = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    git(&["branch", "test"]);
     git(&["commit", "--allow-empty", "-qm", "undo from local menu"]);
     let undo_oid = git(&["rev-parse", "HEAD"]).trim().to_owned();
     git(&["remote", "add", "sample", "../fixture.git"]);
@@ -89,6 +90,7 @@ fn native_workflow_round_trip() {
                 let handle = opened.await.unwrap();
                 let mut phase = 0;
                 let mut undo_step = 0;
+                let mut branch_step = 0;
                 let mut staged = false;
                 let mut unstaged = false;
                 let mut opened_menu = false;
@@ -200,6 +202,66 @@ fn native_workflow_round_trip() {
                                         return false;
                                     }
                                     if v.workspace.daily.changes.as_ref().and_then(|s| s.head.oid.as_ref()) != Some(&original) {
+                                        return false;
+                                    }
+                                    if branch_step < 6 {
+                                        if v.workspace.daily.branches_loading || !v.can_start_repo_op() {
+                                            return false;
+                                        }
+                                        match branch_step {
+                                            0 => {
+                                                v.branches_ui.selected_key = Some("ref:refs/heads/test".into());
+                                                if v.selected_branch_menu().is_none() {
+                                                    return false;
+                                                }
+                                                for cmd in [Cmd::Checkout, Cmd::Merge, Cmd::Rebase, Cmd::BranchPush,
+                                                    Cmd::BranchPushTo, Cmd::BranchRename, Cmd::BranchLog, Cmd::Reset,
+                                                    Cmd::ResetAdvanced, Cmd::BranchDelete, Cmd::SetTracked, Cmd::CopyBranch,
+                                                    Cmd::FormatPatch] {
+                                                    assert!(v.branch_command_available(cmd), "{cmd:?}");
+                                                }
+                                                assert!(!v.branch_command_available(Cmd::StopTracking));
+                                                assert!(!v.branch_command_available(Cmd::FastForward));
+                                                v.branches_ui.focus.focus(w, cx);
+                                                key(w, cx, "shift-f10");
+                                            }
+                                            1 => {
+                                                assert!(matches!(v.visible_menu(cx), Some(MenuKind::BranchTreeItem(_))));
+                                                v.close_overlay(w, cx);
+                                                v.branches_ui.focus.focus(w, cx);
+                                                key(w, cx, "alt-shift-pageup");
+                                            }
+                                            2 => {
+                                                let Some(Overlay::Dialog(Dialog::SetUpstream(form))) = &v.overlay else { panic!("Push To") };
+                                                assert_eq!(form.branch_name, "test");
+                                                assert_eq!(form.input.read(cx).text(), "sample/test");
+                                                key(w, cx, "enter");
+                                            }
+                                            3 => {
+                                                let Some(githalo::workspace::ReviewKind::Remote(preview)) =
+                                                    v.workspace.daily.review.as_ref().map(|r| &r.kind) else { return false };
+                                                assert!(preview.explicit_destination());
+                                                assert_eq!(preview.branch_ref(), "refs/heads/test");
+                                                assert_eq!(preview.remote_ref(), "refs/heads/test");
+                                                v.close_overlay(w, cx);
+                                                v.branches_ui.focus.focus(w, cx);
+                                                key(w, cx, "ctrl-shift-r");
+                                            }
+                                            4 | 5 => {
+                                                let Some(Overlay::Dialog(Dialog::Reset(form))) = &v.overlay else { panic!("Reset") };
+                                                assert_eq!(form.oid, original);
+                                                assert_eq!(form.mode == githalo::history_ops::ResetMode::Hard, branch_step == 5);
+                                                v.close_overlay(w, cx);
+                                                if branch_step == 4 {
+                                                    v.branches_ui.focus.focus(w, cx);
+                                                    key(w, cx, "ctrl-r");
+                                                } else {
+                                                    v.working_focus.focus(w, cx);
+                                                }
+                                            }
+                                            _ => unreachable!(),
+                                        }
+                                        branch_step += 1;
                                         return false;
                                     }
                                     if !checked_remote{

@@ -466,6 +466,7 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         command(Command::Pick),
         command(Command::Revert),
         command(Command::Reset),
+        command(Command::ResetAdvanced),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_NEW_TAG_ACTION), MenuCreateTag),
         MenuItem::action(tr!(COMMON_MANAGE_TAGS_ACTION), MenuManageTags),
