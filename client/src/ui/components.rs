@@ -520,6 +520,7 @@ pub(super) enum Icon {
     HeadTag,
     HistoryClock,
     ListTree,
+    Lock,
     Maximize,
     Minus,
     More,
@@ -748,6 +749,23 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     draw(&[(5.5, 8.0), (13.2, 8.0)]);
                     draw(&[(5.5, 12.0), (13.2, 12.0)]);
                     &[(3.0, 8.0), (3.0, 12.0)]
+                }
+                Icon::Lock => {
+                    draw(&[(8., 9.), (8., 11.5)]);
+                    stroke.move_to(at(5., 6.5));
+                    stroke.line_to(at(5., 4.5));
+                    stroke.arc_to(rad(3.), px(0.), false, true, at(11., 4.5));
+                    stroke.line_to(at(11., 6.5));
+                    stroke.move_to(at(4., 6.5));
+                    stroke.line_to(at(12., 6.5));
+                    stroke.arc_to(rad(1.), px(0.), false, true, at(13., 7.5));
+                    stroke.line_to(at(13., 13.));
+                    stroke.arc_to(rad(1.), px(0.), false, true, at(12., 14.));
+                    stroke.line_to(at(4., 14.));
+                    stroke.arc_to(rad(1.), px(0.), false, true, at(3., 13.));
+                    stroke.line_to(at(3., 7.5));
+                    stroke.arc_to(rad(1.), px(0.), false, true, at(4., 6.5));
+                    &[]
                 }
                 Icon::Maximize => {
                     draw(&[(9.2, 2.8), (13.2, 2.8), (13.2, 6.8)]);
