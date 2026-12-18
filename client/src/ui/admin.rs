@@ -3341,6 +3341,8 @@ impl DesktopView {
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings_section {
             SettingsSection::General => self.refresh_global_git_probe(cx),
+            #[cfg(windows)]
+            SettingsSection::Updates => self.refresh_global_git_probe(cx),
             SettingsSection::CodeAndDiff => self.ensure_monospace_fonts_cached(window),
             _ => {}
         }
@@ -3370,13 +3372,16 @@ impl DesktopView {
                 let _ = tx.send_blocking(probe_git_executable(&raw));
             });
         cx.spawn(async move |view, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(SETTINGS_UNAVAILABLE).into()));
             let _ = view.update(cx, |view, cx| {
                 if view.git_probe_seq == seq {
                     view.git_probing = false;
                     view.git_probe_cache = Some(result);
+                    #[cfg(windows)]
+                    view.git_update_probe_ready(cx);
                     cx.notify();
                 }
             });
@@ -3406,6 +3411,9 @@ impl DesktopView {
     }
 
     fn apply_and_save_git_paths(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.git_probe_seq = self.git_probe_seq.wrapping_add(1);
+        self.git_probe_cache = None;
+        self.git_probing = false;
         let settings = GitBinarySettings {
             default_git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
@@ -3709,6 +3717,16 @@ impl DesktopView {
             div()
         };
 
+        #[cfg(windows)]
+        let probe_banner = probe_banner.when_some(
+            dialog
+                .probe_result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .filter(|_| wsl_distro.is_none())
+                .and_then(|info| self.git_version_hint(info)),
+            |banner, hint| banner.child(div().text_size(px(11.)).child(hint)),
+        );
         let return_to_settings = dialog.return_to_settings;
         let has_initial_override = match &dialog.repo {
             Some((_, _, root)) => self.lookup_repo_git_override(root).is_some(),
@@ -4944,7 +4962,8 @@ impl DesktopView {
                                     if section == SettingsSection::CodeAndDiff {
                                         view.ensure_monospace_fonts_cached(window);
                                     }
-                                    if section == SettingsSection::General
+                                    if (section == SettingsSection::General
+                                        || cfg!(windows) && section == SettingsSection::Updates)
                                         && view.git_probe_cache.is_none()
                                         && !view.git_probing
                                     {
@@ -6452,6 +6471,10 @@ impl DesktopView {
                 ),
         );
 
+        #[cfg(windows)]
+        {
+            card = card.child(self.git_update_row(false, cx));
+        }
         for (idx, (repo_id, name, root_path, root_str, git_path)) in
             override_rows.into_iter().enumerate()
         {
@@ -6803,81 +6826,80 @@ impl DesktopView {
     }
 
     fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
-                .child(
-                    settings_card()
-                        .child(
-                            settings_toggle_row(
-                                "settings-toggle-auto-updates",
-                                tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
-                                tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
-                                None,
-                                self.auto_check_updates,
-                                false,
-                                cx.listener(|view, _, _, cx| {
-                                    view.auto_check_updates = !view.auto_check_updates;
-                                    view.save_preferences();
-                                    view.restart_auto_update_loop(view.auto_check_updates, cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .rounded_t(px(7.)),
-                        )
-                        .child(
-                            div()
-                                .border_t_1()
-                                .border_color(rgb(theme().border))
-                                .px(px(14.))
-                                .py(px(11.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme().text))
-                                                .child(format!(
-                                                    "{} v{}",
-                                                    tr!(SETTINGS_CURRENT_VERSION),
-                                                    env!("CARGO_PKG_VERSION")
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(theme().subtle))
-                                                .child(tr!(
-                                                    SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    text_button(
-                                        "settings-check-updates-now",
-                                        tr!(SETTINGS_CHECK_NOW_ACTION),
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| {
-                                            view.open_update_dialog(window, cx);
-                                        },
+        #[cfg(windows)]
+        let automatic_hint = tr!(GFW_AUTO_HINT);
+        #[cfg(not(windows))]
+        let automatic_hint = tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW);
+        let card = settings_card()
+            .child(
+                settings_toggle_row(
+                    "settings-toggle-auto-updates",
+                    tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
+                    automatic_hint,
+                    None,
+                    self.auto_check_updates,
+                    false,
+                    cx.listener(|view, _, _, cx| {
+                        view.auto_check_updates = !view.auto_check_updates;
+                        view.save_preferences();
+                        view.restart_auto_update_loop(view.auto_check_updates, cx);
+                        cx.notify();
+                    }),
+                )
+                .rounded_t(px(7.)),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(theme().border))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme().text))
+                                    .child(format!(
+                                        "{} v{}",
+                                        tr!(SETTINGS_CURRENT_VERSION),
+                                        env!("CARGO_PKG_VERSION")
                                     )),
-                                ),
-                        ),
-                ),
-        )
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme().subtle))
+                                    .child(tr!(SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP)),
+                            ),
+                    )
+                    .child(
+                        text_button(
+                            "settings-check-updates-now",
+                            tr!(SETTINGS_CHECK_NOW_ACTION),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_update_dialog(window, cx);
+                        })),
+                    ),
+            );
+        #[cfg(windows)]
+        let card = card.child(self.git_update_row(false, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
+            .child(card)
     }
 
     #[cfg(windows)]

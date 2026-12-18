@@ -38,6 +38,12 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
 
+### Git for Windows updates
+
+Open **Edit → Preferences → Git** or **Updates** and select **Check Now** in the Git for Windows section. GitHalo compares the default executable with the [latest stable release](https://github.com/git-for-windows/git/releases), including the Windows build number. Automatic checks run at startup and once a day while the app stays open. The **Automatically Check for Updates** setting controls both GitHalo and Git for Windows checks.
+
+Click the version in the status bar to see the executable path and update options. Save any work in Git Bash first. **Update** starts the installed Git for Windows updater with a confirmation prompt. GitHalo checks the installed version again after setup starts. For bundled or portable copies, use the host application's updater or **Releases**. GitHalo does not launch updates for WSL or per-repository overrides.
+
 ### Author photos
 
 GitHalo shows initials by default. To load photos, enable **Edit → Preferences → Workspace & Layout → Panels & Commit Log → Show author photos from Gravatar**. This applies immediately to the main and separate Log Graph windows, Journal, commit details and file history.

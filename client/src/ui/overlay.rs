@@ -249,6 +249,8 @@ pub(super) enum Dialog {
     About,
     Shortcuts,
     AppUpdate,
+    #[cfg(windows)]
+    GitWindowsUpdate,
     CloseRepoTab(githalo::worktree::WorktreeTarget),
     UnsavedChanges(PendingDirtyAction),
     ErrorDetail {
@@ -3193,6 +3195,13 @@ impl DesktopView {
                     .aria_label(tr!(COMMON_KEYBOARD_SHORTCUTS))
                     .w(px(560.))
                     .child(self.shortcuts_dialog(cx));
+            }
+            #[cfg(windows)]
+            Dialog::GitWindowsUpdate => {
+                container = container
+                    .aria_label(tr!(GFW_TITLE))
+                    .w(px(480.))
+                    .child(self.git_update_dialog(cx));
             }
             Dialog::AppUpdate => {
                 container = container

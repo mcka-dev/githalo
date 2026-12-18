@@ -269,6 +269,10 @@ fn same<T>(held: &Option<Arc<T>>, supplied: &Arc<T>) -> bool {
 }
 
 impl Workspace {
+    pub fn has_active_writes(&self) -> bool {
+        self.writes.values().any(WriteRecord::running)
+    }
+
     pub fn writing(&self, id: WorktreeId) -> bool {
         self.writes.get(&id).is_some_and(WriteRecord::running)
     }

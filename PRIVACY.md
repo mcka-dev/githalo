@@ -16,6 +16,8 @@ If you configure a custom proxy, its address, bypass rules, and repository-speci
 
 ### 3. Network connections
 
+On Windows, automatic checks also query the public Git for Windows release on GitHub. Version comparison happens locally. Selecting **Update** launches the Git for Windows updater, which contacts gitforwindows.org and GitHub.
+
 Gravatar is off by default. If you enable author photos in **Preferences → Workspace & Layout**, GitHalo sends Gravatar a SHA-256 hash of each displayed author's trimmed, lowercase email address over HTTPS. The hash can be matched to a known email address. Gravatar also receives the requesting IP address. GitHalo caches photos in memory only. Disabling the option stops new requests and clears the cache.
 
 Automatic update checks are enabled by default and contact the GitHub API. The request User-Agent includes the GitHalo version. Update downloads contact GitHub and its download infrastructure. These services receive information necessary for network requests, such as the source IP address and request information. Update requests do not include repository files, commit contents, or your local repository list. Automatic update checks can be disabled in settings.

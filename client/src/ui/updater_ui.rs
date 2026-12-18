@@ -72,6 +72,8 @@ impl DesktopView {
                         return;
                     }
                     keep_going = true;
+                    #[cfg(windows)]
+                    view.maybe_check_git_update(cx);
                     if can_auto_check_in_state(&view.app_update) {
                         view.start_update_check(false, cx);
                     }
@@ -102,6 +104,8 @@ impl DesktopView {
 
     /// 窗口切回前台或定时巡检唤醒时按 1 小时冷却期检查更新。
     pub(super) fn maybe_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.maybe_check_git_update(cx);
         if !self.auto_check_updates || !can_auto_check_in_state(&self.app_update) {
             return;
         }

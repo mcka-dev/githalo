@@ -50,6 +50,8 @@ mod edit_menu;
 mod file_icons;
 mod file_search;
 mod file_viewer;
+#[cfg(windows)]
+mod git_update;
 mod graph;
 mod history;
 mod image_diff;
@@ -533,6 +535,8 @@ pub struct DesktopView {
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
+    #[cfg(windows)]
+    git_update: git_update::GitUpdate,
     auto_update_generation: u64,
     last_activation_reload: Option<Instant>,
     suppress_activation_reload_until: Option<Instant>,
@@ -981,6 +985,8 @@ impl DesktopView {
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
+            #[cfg(windows)]
+            git_update: git_update::GitUpdate::default(),
             auto_update_generation: 0,
             last_activation_reload: Some(Instant::now()),
             suppress_activation_reload_until: None,
@@ -3747,7 +3753,7 @@ impl DesktopView {
                 .map(|message| (message, theme().warning, true, false))
         };
 
-        div()
+        let bar = div()
             .h(rems(1.625))
             .flex_shrink_0()
             .px(px(12.))
@@ -3833,8 +3839,10 @@ impl DesktopView {
                                 })),
                         )
                     })
-            }))
-            .children(self.render_status_bar_update_pill(cx))
+            }));
+        #[cfg(windows)]
+        let bar = bar.children(self.git_update_pill(cx));
+        bar.children(self.render_status_bar_update_pill(cx))
     }
 }
 
