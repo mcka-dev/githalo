@@ -6088,6 +6088,19 @@ impl ParsedPatch {
         (!out_lines.is_empty()).then(|| out_lines.join("\n"))
     }
 
+    pub(super) fn select_all_diff(&self, split: bool) -> bool {
+        use DiffSelectionSide::*;
+        if !split {
+            return self.select_all_for_side(Unified);
+        }
+        let side = match self.selection.active_side() {
+            Some(SplitLeft) => SplitLeft,
+            _ => SplitRight,
+        };
+        self.select_all_for_side(side)
+            || (side == SplitRight && self.select_all_for_side(SplitLeft))
+    }
+
     /// 选中指定侧的全部有效代码行（供 `Cmd/Ctrl + A` 或右键全选使用）。
     pub(super) fn select_all_for_side(&self, side: DiffSelectionSide) -> bool {
         let row_count = match side {

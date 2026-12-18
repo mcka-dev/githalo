@@ -12,6 +12,7 @@ mod native_test;
 
 pub(super) struct IndexWindow {
     menu: Option<window_menu::Popup>,
+    menu_bounds: window_menu::MenuBounds,
     find: Entity<TextField>,
     search_pane: usize,
     owner: WeakEntity<DesktopView>,
@@ -201,6 +202,7 @@ impl IndexWindow {
         });
         Self {
             menu: None,
+            menu_bounds: Default::default(),
             find: cx.new(|cx| TextField::search(githalo::i18n::msg::WORKFLOW_FIND, cx)),
             search_pane: 1,
             owner,
@@ -501,14 +503,14 @@ impl Render for IndexWindow {
         window_menu::with_menu(
             root,
             self.menu.clone(),
-            window.viewport_size().height,
-            true,
+            window.viewport_size(),
+            WindowKind::Index,
+            &self.menu_bounds,
             window_menu::Availability {
-                file: None,
                 save: dirty && !self.saving,
                 reload: !dirty && !self.saving,
-                take_block: false,
                 edit_text: true,
+                ..Default::default()
             },
             cx,
         )

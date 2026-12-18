@@ -38,6 +38,12 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
 
+### Using the separate Log Graph window
+
+Open **Window → Open Log Window**. Press **F10** or click a menu heading, then move the pointer across headings to switch menus. Use the arrow keys to navigate, **Enter** to run a command, and **Esc** to dismiss the menu.
+
+Use **Go To → Search Commit Log…** to filter the loaded commits by subject, author, or hash. **Edit → Copy Commit Hash** copies the selected commit ID. Select a changed file to use **File → Open Repository Version**, **File → Create Patch…**, or **View → Compare with Local**. **Ctrl+F** searches the displayed diff.
+
 ### Selecting multiple changed files
 
 Press **Ctrl+F** in the list to filter by relative path. Use the state picker to narrow the results further. **Ctrl+A** selects matching files in the active list, even inside collapsed folders. Filtering leaves the index intact, so **Commit → Staged Changes** still includes hidden staged files. Click the **Journal** heading to collapse or expand the history panel.

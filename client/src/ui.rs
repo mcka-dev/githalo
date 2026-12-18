@@ -390,7 +390,7 @@ pub struct DesktopView {
     #[cfg(windows)]
     menu_titles: std::cell::RefCell<Vec<gpui::SharedString>>,
     #[cfg(windows)]
-    menu_button_bounds: Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    menu_button_bounds: window_menu::MenuBounds,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_visible: bool,
     popup_menu_anchor: Point<Pixels>,
@@ -2275,29 +2275,7 @@ impl DesktopView {
         } else {
             self.diff_side_by_side
         };
-        let preferred_side = if !split {
-            history::DiffSelectionSide::Unified
-        } else {
-            patch
-                .selection
-                .active_side()
-                .filter(|s| {
-                    matches!(
-                        s,
-                        history::DiffSelectionSide::SplitLeft
-                            | history::DiffSelectionSide::SplitRight
-                    )
-                })
-                .unwrap_or(history::DiffSelectionSide::SplitRight)
-        };
-        if patch.select_all_for_side(preferred_side) {
-            cx.notify();
-            return true;
-        }
-        if split
-            && preferred_side == history::DiffSelectionSide::SplitRight
-            && patch.select_all_for_side(history::DiffSelectionSide::SplitLeft)
-        {
+        if patch.select_all_diff(split) {
             cx.notify();
             return true;
         }
