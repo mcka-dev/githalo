@@ -135,12 +135,12 @@ fn files_height(preferred: Pixels, height: Pixels, scale: f32) -> Pixels {
 
 impl DesktopView {
     #[cfg(windows)]
-    fn active_application_menu(&self) -> Option<&gpui::Menu> {
+    fn active_application_section(&self) -> Option<usize> {
         match &self.overlay {
             Some(Overlay::Menu {
-                kind: MenuKind::Application(menu),
+                kind: MenuKind::Application { section, .. },
                 ..
-            }) => Some(menu),
+            }) => Some(*section),
             _ => None,
         }
     }
@@ -148,18 +148,25 @@ impl DesktopView {
     #[cfg(windows)]
     fn open_application_menu(
         &mut self,
-        index: usize,
-        left: Pixels,
+        section: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let button = self.menu_button_bounds.borrow().get(section).copied();
+        let Some(button) = button else {
+            return;
+        };
         if let Some(menu) = cx
             .get_menus()
-            .and_then(|menus| menus.into_iter().nth(index))
+            .and_then(|menus| menus.into_iter().nth(section))
         {
             self.open_menu(
-                MenuKind::Application(Rc::new(menu)),
-                gpui::point(left, APPLICATION_BAR_HEIGHT),
+                MenuKind::Application {
+                    section,
+                    menu: Rc::new(menu),
+                    submenu: None,
+                },
+                button.bottom_left(),
                 window,
                 cx,
             );
@@ -167,13 +174,92 @@ impl DesktopView {
     }
 
     #[cfg(windows)]
+    pub(super) fn application_submenu(&self) -> Option<&overlay::ApplicationSubmenu> {
+        match &self.overlay {
+            Some(Overlay::Menu {
+                kind: MenuKind::Application { submenu, .. },
+                ..
+            }) => submenu.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_application_submenu(
+        &mut self,
+        section: usize,
+        entry: usize,
+        anchor: gpui::Bounds<Pixels>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_application_section() != Some(section) {
+            return;
+        }
+        let already_open = self
+            .application_submenu()
+            .is_some_and(|submenu| submenu.entry == entry);
+        if !already_open {
+            self.close_application_submenu(window, cx);
+        }
+        let Some(Overlay::Menu {
+            kind: MenuKind::Application { submenu, .. },
+            ..
+        }) = &mut self.overlay
+        else {
+            return;
+        };
+        let submenu = submenu.get_or_insert_with(|| overlay::ApplicationSubmenu {
+            entry,
+            anchor,
+            focus: cx.focus_handle(),
+            trigger_focus: None,
+        });
+        let moved = submenu.anchor != anchor;
+        submenu.anchor = anchor;
+        if focus && !submenu.focus.contains_focused(window, cx) {
+            submenu.trigger_focus = window.focused(cx);
+            submenu.focus.focus(window, cx);
+        }
+        if !already_open || moved {
+            cx.notify();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn close_application_submenu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(Overlay::Menu {
+            kind: MenuKind::Application { submenu, .. },
+            ..
+        }) = &mut self.overlay
+        else {
+            return false;
+        };
+        let Some(submenu) = submenu.take() else {
+            return false;
+        };
+        if submenu.focus.contains_focused(window, cx) {
+            submenu
+                .trigger_focus
+                .as_ref()
+                .unwrap_or(&self.overlay_focus)
+                .focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    #[cfg(windows)]
     pub(super) fn step_main_menu(&self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(menu) = self.active_application_menu() {
-            let names = self.menu_titles.borrow();
-            if let Some(i) = names.iter().position(|name| name == &menu.name) {
-                let next = (i + if forward { 1 } else { names.len() - 1 }) % names.len();
-                w.dispatch_action(Box::new(MainMenu(next)), cx);
-            }
+        let count = self.menu_titles.borrow().len();
+        if let Some(section) = self.active_application_section().filter(|&i| i < count) {
+            let next = (section + if forward { 1 } else { count - 1 }) % count;
+            w.dispatch_action(Box::new(MainMenu(next)), cx);
         }
     }
     #[cfg(not(windows))]
@@ -184,19 +270,23 @@ impl DesktopView {
     #[cfg(windows)]
     pub(super) fn application_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let names = self.menu_titles.borrow();
-        let active = self.active_application_menu();
+        let active = self.active_application_section();
+        let button_bounds = self.menu_button_bounds.clone();
         let titles = div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .h_full()
+            .on_children_prepainted(move |bounds, _, _| {
+                *button_bounds.borrow_mut() = bounds;
+            })
             .when(active.is_some(), |titles| {
                 titles
                     .on_mouse_down_out(cx.listener(
                         |view, event: &gpui::MouseDownEvent, window, cx| {
                             if event.position.y < APPLICATION_BAR_HEIGHT
                                 && matches!(event.button, MouseButton::Left | MouseButton::Right)
-                                && view.active_application_menu().is_some()
+                                && view.active_application_section().is_some()
                             {
                                 view.close_overlay(window, cx);
                                 cx.stop_propagation();
@@ -212,8 +302,6 @@ impl DesktopView {
                     )
             })
             .children(names.iter().enumerate().map(|(i, name)| {
-                let selected = active.is_some_and(|menu| menu.name == *name);
-                let hover_name = name.clone();
                 div()
                     .id(("app-menu", i))
                     .role(Role::Button)
@@ -221,33 +309,26 @@ impl DesktopView {
                     .tab_index(0)
                     .flex_shrink_0()
                     .px(px(6.))
-                    .when(selected, |s| s.bg(rgb(theme().active)))
+                    .when(active == Some(i), |s| s.bg(rgb(theme().active)))
                     .rounded(px(4.))
                     .hover(|s| s.bg(rgb(theme().hover)))
                     .focus_visible(|s| s.bg(rgb(theme().active)))
                     .child(name.clone())
-                    .on_mouse_move(cx.listener(
-                        move |view, event: &gpui::MouseMoveEvent, window, cx| {
-                            if view
-                                .active_application_menu()
-                                .is_some_and(|menu| menu.name != hover_name)
-                            {
-                                view.open_application_menu(i, event.position.x, window, cx);
-                            }
-                        },
-                    ))
-                    .on_click(
-                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                            let is_active = view.active_application_menu().is_some_and(|menu| {
-                                view.menu_titles.borrow().get(i) == Some(&menu.name)
-                            });
-                            if is_active {
-                                view.close_overlay(window, cx);
-                            } else {
-                                view.open_application_menu(i, event.position().x, window, cx);
-                            }
-                        }),
-                    )
+                    .on_mouse_move(cx.listener(move |view, _, window, cx| {
+                        if view
+                            .active_application_section()
+                            .is_some_and(|section| section != i)
+                        {
+                            view.open_application_menu(i, window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.active_application_section() == Some(i) {
+                            view.close_overlay(window, cx);
+                        } else {
+                            view.open_application_menu(i, window, cx);
+                        }
+                    }))
             }));
         Some(
             div()
@@ -333,14 +414,7 @@ impl DesktopView {
             if v.overlay.is_some() && !matches!(v.overlay, Some(Overlay::Menu { .. })) {
                 return;
             }
-            let left = v
-                .menu_titles
-                .borrow()
-                .iter()
-                .take(a.0)
-                .map(|name| name.len() as f32 * 7. + 16.)
-                .sum::<f32>();
-            v.open_application_menu(a.0, px(left), w, cx);
+            v.open_application_menu(a.0, w, cx);
         }));
         root
     }
@@ -462,7 +536,9 @@ impl DesktopView {
 #[cfg(windows)]
 pub(super) fn application_items(
     view: &DesktopView,
+    section: Option<usize>,
     menu: &gpui::Menu,
+    active_submenu: Option<usize>,
     cx: &mut Context<DesktopView>,
 ) -> Vec<AnyElement> {
     use gpui::MenuItem::*;
@@ -473,18 +549,13 @@ pub(super) fn application_items(
             let id = ("app-command", i);
             match item {
                 Separator => Some(overlay::menu_rule()),
-                Submenu(child) if !child.disabled => {
-                    let child = Rc::new(child.clone());
-                    Some(overlay::menu_item(
-                        id,
-                        format!("{}  ›", child.name),
-                        None,
-                        cx,
-                        move |v, e, w, cx| {
-                            v.open_menu(MenuKind::Application(child.clone()), e.position(), w, cx);
-                        },
-                    ))
-                }
+                Submenu(child) if !child.disabled => Some(application_submenu_item(
+                    section?,
+                    i,
+                    child.name.clone(),
+                    active_submenu == Some(i),
+                    cx,
+                )),
                 Action {
                     name,
                     action,
@@ -523,6 +594,69 @@ pub(super) fn application_items(
             }
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn application_submenu_item(
+    section: usize,
+    entry: usize,
+    title: gpui::SharedString,
+    expanded: bool,
+    cx: &mut Context<DesktopView>,
+) -> AnyElement {
+    overlay::record_menu_height(27.);
+    let bounds = Rc::new(std::cell::Cell::new(None));
+    let open = Rc::new({
+        let bounds = bounds.clone();
+        move |view: &mut DesktopView, focus, window: &mut Window, cx: &mut Context<DesktopView>| {
+            if let Some(bounds) = bounds.get() {
+                view.open_application_submenu(section, entry, bounds, focus, window, cx);
+            }
+        }
+    });
+    let hover = open.clone();
+    let keyboard = open.clone();
+    div()
+        .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
+        .child(
+            div()
+                .id(("app-command", entry))
+                .role(Role::MenuItem)
+                .aria_label(title.clone())
+                .aria_expanded(expanded)
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(14.))
+                .min_h(px(27.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .when(expanded, |row| row.bg(rgb(theme().active)))
+                .hover(|row| row.bg(rgb(theme().active)))
+                .focus_visible(|row| row.bg(rgb(theme().active)))
+                .child(elide(title).flex_1())
+                .child(icon(Icon::ChevronRight, theme().subtle))
+                .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                    if *hovered {
+                        hover(view, false, window, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    open(view, true, window, cx);
+                    cx.stop_propagation();
+                }))
+                .on_key_down(
+                    cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "right" {
+                            keyboard(view, true, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

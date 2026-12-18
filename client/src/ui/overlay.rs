@@ -63,7 +63,11 @@ pub(super) enum MenuKind {
     RepositorySettings(WorktreeId),
     Workflow(&'static [super::commands::Command]),
     #[cfg(windows)]
-    Application(Rc<gpui::Menu>),
+    Application {
+        section: usize,
+        menu: Rc<gpui::Menu>,
+        submenu: Option<ApplicationSubmenu>,
+    },
     #[cfg(windows)]
     Spelling(Rc<super::spelling::Report>),
     RepoTab(githalo::worktree::WorktreeId),
@@ -120,6 +124,15 @@ pub(super) enum MenuKind {
         id: WorktreeId,
         move_from: Option<GroupId>,
     },
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct ApplicationSubmenu {
+    pub(super) entry: usize,
+    pub(super) anchor: Bounds<Pixels>,
+    pub(super) focus: FocusHandle,
+    pub(super) trigger_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -255,7 +268,7 @@ impl MenuKind {
     fn is_application_menu(&self) -> bool {
         #[cfg(windows)]
         {
-            matches!(self, Self::Application(_))
+            matches!(self, Self::Application { .. })
         }
         #[cfg(not(windows))]
         {
@@ -267,7 +280,7 @@ impl MenuKind {
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         #[cfg(windows)]
-        MenuKind::Application(_) => 310.,
+        MenuKind::Application { .. } => 310.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(_) => 320.,
         MenuKind::BranchTreeSettings => 272.,
@@ -957,7 +970,7 @@ impl DesktopView {
         self.remember_focus(window, cx);
         if kind.is_application_menu() {
             // Keep the menu bar and its dropdown in the same window for pointer tracking.
-            self.open_menu_overlay(kind, anchor + point(px(2.), px(4.)), window, cx);
+            self.open_menu_overlay(kind, anchor, window, cx);
             return;
         }
         if matches!(self.overlay, Some(Overlay::Menu { .. })) {
@@ -1283,6 +1296,13 @@ impl DesktopView {
     }
 
     pub(super) fn advance_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = &self.overlay_focus;
+        #[cfg(windows)]
+        let focus = self
+            .application_submenu()
+            .map(|submenu| &submenu.focus)
+            .filter(|focus| focus.contains_focused(window, cx))
+            .unwrap_or(focus);
         let step = |window: &mut Window, cx: &mut Context<Self>| {
             if reverse {
                 window.focus_prev(cx);
@@ -1291,8 +1311,8 @@ impl DesktopView {
             }
         };
         step(window, cx);
-        if self.overlay.is_some() && !self.overlay_focus.contains_focused(window, cx) {
-            self.overlay_focus.focus(window, cx);
+        if self.overlay.is_some() && !focus.contains_focused(window, cx) {
+            focus.focus(window, cx);
             window.focus_next(cx);
         }
     }
@@ -1529,7 +1549,18 @@ impl DesktopView {
                 } else {
                     px(24.)
                 };
-                div()
+                let panel = menu_panel(
+                    "popup-menu",
+                    px(menu_width_px(kind) * scale),
+                    window.viewport_size().height - height_inset,
+                );
+                #[cfg(windows)]
+                let panel = panel.when(kind.is_application_menu(), |panel| {
+                    panel.on_scroll(cx.listener(|view, _, window, cx| {
+                        view.close_application_submenu(window, cx);
+                    }))
+                });
+                let menu = div()
                     .absolute()
                     .inset_0()
                     .child(backdrop.when(application_dropdown, |backdrop| {
@@ -1540,8 +1571,7 @@ impl DesktopView {
                             .position(*anchor)
                             .snap_to_window_with_margin(px(8.))
                             .child(
-                                div()
-                                    .id("popup-menu")
+                                panel
                                     .on_key_down(cx.listener(
                                         |view, event: &gpui::KeyDownEvent, w, cx| {
                                             match event.keystroke.key.as_str() {
@@ -1551,29 +1581,22 @@ impl DesktopView {
                                                     cx,
                                                 ),
                                                 #[cfg(windows)]
-                                                "left" | "right" => view.step_main_menu(
-                                                    event.keystroke.key == "right",
-                                                    w,
-                                                    cx,
-                                                ),
+                                                "left" if view.close_application_submenu(w, cx) => {
+                                                }
+                                                #[cfg(windows)]
+                                                "left" | "right" => {
+                                                    view.step_main_menu(
+                                                        event.keystroke.key == "right",
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
                                                 _ => return,
                                             }
                                             cx.stop_propagation();
                                         },
                                     ))
-                                    .role(Role::Menu)
                                     .track_focus(&self.overlay_focus)
-                                    .tab_group()
-                                    .occlude()
-                                    .w(px(menu_width_px(kind) * scale))
-                                    .max_h(window.viewport_size().height - height_inset)
-                                    .overflow_y_scroll()
-                                    .p(px(4.))
-                                    .bg(rgb(theme().popup))
-                                    .border_1()
-                                    .border_color(rgb(theme().border_strong))
-                                    .rounded(px(8.))
-                                    .shadow(popup_shadow())
                                     .children(items)
                                     .with_animation(
                                         "menu-enter",
@@ -1581,8 +1604,10 @@ impl DesktopView {
                                         |menu, delta| menu.opacity(0.82 + 0.18 * delta),
                                     ),
                             ),
-                    )
-                    .into_any_element()
+                    );
+                #[cfg(windows)]
+                let menu = menu.children(self.render_application_submenu(kind, window, cx));
+                menu.into_any_element()
             }
             Overlay::Toolbar(picker) => div()
                 .absolute()
@@ -1603,10 +1628,76 @@ impl DesktopView {
         Some(gpui::deferred(overlay).with_priority(2).into_any_element())
     }
 
+    #[cfg(windows)]
+    fn render_application_submenu(
+        &self,
+        kind: &MenuKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Anchored> {
+        let MenuKind::Application {
+            menu,
+            submenu: Some(submenu),
+            ..
+        } = kind
+        else {
+            return None;
+        };
+        let gpui::MenuItem::Submenu(menu) = menu.items.get(submenu.entry)? else {
+            return None;
+        };
+        let viewport = window.viewport_size();
+        let scale = (self.ui_scale as f32 / 100.).max(1.);
+        let available_width = submenu
+            .anchor
+            .left()
+            .max(viewport.width - submenu.anchor.right());
+        let width = px(280. * scale).min((available_width - px(16.)).max(px(120.)));
+        Some(
+            anchored()
+                .attach(submenu.anchor, gpui::Anchor::TopRight)
+                .offset(point(px(5.), px(0.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    menu_panel(
+                        "application-submenu",
+                        width,
+                        viewport.height - super::workflow::APPLICATION_BAR_HEIGHT - px(16.),
+                    )
+                    .track_focus(&submenu.focus)
+                    .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => {
+                                view.advance_focus(event.keystroke.key == "up", window, cx)
+                            }
+                            "left" => {
+                                view.close_application_submenu(window, cx);
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .children(super::workflow::application_items(
+                        self, None, menu, None, cx,
+                    )),
+                ),
+        )
+    }
+
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             #[cfg(windows)]
-            MenuKind::Application(menu) => super::workflow::application_items(self, menu, cx),
+            MenuKind::Application {
+                section,
+                menu,
+                submenu,
+            } => super::workflow::application_items(
+                self,
+                Some(*section),
+                menu,
+                submenu.as_ref().map(|submenu| submenu.entry),
+                cx,
+            ),
             MenuKind::Workflow(items) => self.workflow_items(&[items], cx),
             #[cfg(windows)]
             MenuKind::Spelling(report) => super::spelling::items(report, cx),
@@ -3171,6 +3262,23 @@ impl DesktopView {
         }
         container
     }
+}
+
+fn menu_panel(id: &'static str, width: Pixels, height: Pixels) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Menu)
+        .tab_group()
+        .occlude()
+        .w(width)
+        .max_h(height)
+        .overflow_y_scroll()
+        .p(px(4.))
+        .bg(rgb(theme().popup))
+        .border_1()
+        .border_color(rgb(theme().border_strong))
+        .rounded(px(8.))
+        .shadow(popup_shadow())
 }
 
 pub(super) fn menu_item(
