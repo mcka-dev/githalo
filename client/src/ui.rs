@@ -748,6 +748,8 @@ impl DesktopView {
         let hovered_hint_bar = cx.new(|_| HoveredHintBar::new());
         let mut branches_ui = branches::BranchesPanelUi::new(cx);
         branches_ui.width = Some(px(prefs.branch_pane_width as f32));
+        let mut daily_ui = DailyUi::default();
+        daily_ui.draft_height = px(f32::from(prefs.commit_draft_height));
         let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
         let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
@@ -807,7 +809,9 @@ impl DesktopView {
             show_workflow_toolbar: prefs.show_workflow_toolbar,
             working_files_height: px(f32::from(prefs.working_files_height)),
             working_files_drag: None,
-            working_journal_height: None,
+            working_journal_height: prefs
+                .working_journal_height
+                .map(|height| px(f32::from(height))),
             working_journal_drag: None,
             working_focus: cx.focus_handle(),
             history_file_focus: cx.focus_handle(),
@@ -816,7 +820,7 @@ impl DesktopView {
             compare_windows: Vec::new(),
             compact_history_details: false,
             remote_details_expanded: false,
-            sidebar_width: None,
+            sidebar_width: prefs.repo_sidebar_width.map(|width| px(f32::from(width))),
             sidebar_drag: None,
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
@@ -825,12 +829,12 @@ impl DesktopView {
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
             file_search_ui: Default::default(),
-            history_details: HistoryDetails::default(),
+            history_details: HistoryDetails::new(prefs.commit_diff_preview_split),
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
             branches_ui,
             file_viewer_ui,
-            daily_ui: DailyUi::default(),
+            daily_ui,
             stash_ui: StashUi::default(),
             shelf_ui: ShelfUi::default(),
             worktrees_ui,
@@ -890,7 +894,7 @@ impl DesktopView {
             active_diff_patch: None,
             commit_refs_expanded: prefs.commit_refs_expanded,
             multi_commit_details_expanded: false,
-            multi_commit_details_height: px(220.),
+            multi_commit_details_height: px(f32::from(prefs.multi_commit_details_height)),
             multi_commit_details_drag: None,
             pending_push_commit: None,
             graph_worktree: false,
@@ -1025,6 +1029,8 @@ impl DesktopView {
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
             commit_details_right_split: self.commit_details_right_split,
+            multi_commit_details_height: f32::from(self.multi_commit_details_height).round() as u16,
+            commit_diff_preview_split: self.history_details.preview.saved_split(),
             diff_side_by_side: self.diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
@@ -1048,12 +1054,19 @@ impl DesktopView {
             workflow_keys: self.workflow_keys,
             show_workflow_toolbar: self.show_workflow_toolbar,
             working_files_height: f32::from(self.working_files_height).round() as u16,
+            working_journal_height: self
+                .working_journal_height
+                .map(|height| f32::from(height).round() as u16),
+            commit_draft_height: f32::from(self.daily_ui.draft_height).round() as u16,
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
             open_tabs: self.repo_tabs.pinned(),
+            repo_sidebar_width: self
+                .sidebar_width
+                .map(|width| f32::from(width).round() as u16),
             branch_pane_width: self
                 .branches_ui
                 .width
@@ -3465,13 +3478,38 @@ impl DesktopView {
 
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
         let scale = self.ui_scale as f32 / 100.;
-        let min_w = px(216. * scale);
         let default_min = px(sidebar::DEFAULT_SIDEBAR_MIN_WIDTH * scale);
         let default_max = px(352. * scale);
+        let width = self
+            .sidebar_width
+            .unwrap_or_else(|| (viewport * 0.225).clamp(default_min, default_max));
+        self.clamp_sidebar_width(width, viewport)
+    }
+
+    fn clamp_sidebar_width(&self, width: Pixels, viewport: Pixels) -> Pixels {
+        let scale = self.ui_scale as f32 / 100.;
+        let min_w = px(216. * scale);
         let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
-        self.sidebar_width
-            .unwrap_or_else(|| (viewport * 0.225).clamp(default_min, default_max))
-            .clamp(min_w, max)
+        width.clamp(min_w, max)
+    }
+
+    fn finish_panel_resizes(&mut self, cx: &mut Context<Self>) {
+        let resized = [
+            self.sidebar_drag.take().is_some(),
+            self.branches_ui.drag.take().is_some(),
+            self.branches_drawer_drag.take().is_some(),
+            self.working_files_drag.take().is_some(),
+            self.working_journal_drag.take().is_some(),
+            self.daily_ui.draft_drag.take().is_some(),
+            self.multi_commit_details_drag.take().is_some(),
+            self.commit_details_bottom_drag.take().is_some(),
+            self.history_details.preview.finish_drag(),
+        ];
+        if resized.contains(&true) {
+            self.save_preferences();
+        }
+        self.finish_commit_details_split(cx);
+        self.file_viewer_ui.markdown_split_drag = None;
     }
 
     fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
@@ -3964,8 +4002,14 @@ impl Render for DesktopView {
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
                     #[cfg(target_os = "linux")]
                     view.linux_window.handle_drag(event, window);
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.finish_panel_resizes(cx);
+                        return;
+                    }
                     if let Some((origin, width)) = view.sidebar_drag {
-                        view.sidebar_width = Some(width + event.position.x - origin);
+                        let requested = width + event.position.x - origin;
+                        view.sidebar_width =
+                            Some(view.clamp_sidebar_width(requested, window.viewport_size().width));
                         cx.notify();
                     } else if let Some((origin, width)) = view.branches_ui.drag {
                         view.branches_ui.width = Some(width + event.position.x - origin);
@@ -3980,14 +4024,10 @@ impl Render for DesktopView {
                             (start_h + event.position.y - origin_y).clamp(px(160.), px(900.));
                         cx.notify();
                     } else if let Some((origin_y, start_h, limits)) = &view.working_journal_drag {
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            let next = *start_h + *origin_y - event.position.y;
-                            view.working_journal_height =
-                                Some(next.clamp(*limits.start(), *limits.end()));
-                            cx.notify();
-                        } else {
-                            view.working_journal_drag = None;
-                        }
+                        let next = *start_h + *origin_y - event.position.y;
+                        view.working_journal_height =
+                            Some(next.clamp(*limits.start(), *limits.end()));
+                        cx.notify();
                     } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
                         let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
                         view.daily_ui.draft_height = next;
@@ -4036,47 +4076,13 @@ impl Render for DesktopView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.working_files_drag.take().is_some()
-                        || view.branches_ui.drag.is_some()
-                        || view.branches_drawer_drag.is_some()
-                    {
-                        view.save_preferences();
-                    }
-                    view.sidebar_drag = None;
-                    view.branches_ui.drag = None;
-                    view.branches_drawer_drag = None;
-                    view.working_journal_drag = None;
-                    view.daily_ui.draft_drag = None;
-                    view.multi_commit_details_drag = None;
-                    if view.commit_details_bottom_drag.take().is_some() {
-                        view.save_preferences();
-                    }
-                    view.finish_commit_details_split(cx);
-                    view.history_details.preview.end_drag();
-                    view.file_viewer_ui.markdown_split_drag = None;
+                    view.finish_panel_resizes(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.working_files_drag.take().is_some()
-                        || view.branches_ui.drag.is_some()
-                        || view.branches_drawer_drag.is_some()
-                    {
-                        view.save_preferences();
-                    }
-                    view.sidebar_drag = None;
-                    view.branches_ui.drag = None;
-                    view.branches_drawer_drag = None;
-                    view.working_journal_drag = None;
-                    view.daily_ui.draft_drag = None;
-                    view.multi_commit_details_drag = None;
-                    if view.commit_details_bottom_drag.take().is_some() {
-                        view.save_preferences();
-                    }
-                    view.finish_commit_details_split(cx);
-                    view.history_details.preview.end_drag();
-                    view.file_viewer_ui.markdown_split_drag = None;
+                    view.finish_panel_resizes(cx);
                 }),
             );
         let root = if let Some(source) = self.fullscreen_diff {

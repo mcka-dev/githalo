@@ -531,9 +531,11 @@ impl DesktopView {
                             MouseButton::Left,
                             cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
                                 if event.click_count >= 2 {
-                                    view.working_journal_height = None;
                                     view.working_journal_drag = None;
-                                    cx.notify();
+                                    if view.working_journal_height.take().is_some() {
+                                        view.save_preferences();
+                                        cx.notify();
+                                    }
                                 } else {
                                     view.working_journal_drag = Some((
                                         event.position.y,

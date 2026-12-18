@@ -1,4 +1,4 @@
-use githalo::i18n::msg;
+use githalo::i18n::{DEFAULT_COMMIT_DRAFT_HEIGHT, msg};
 use githalo::tr;
 use githalo::tr_format;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -62,8 +62,6 @@ fn working_empty_tooltip(_kind: DiffBlockKind) -> String {
 use super::operations::ReviewDialog;
 use super::overlay::{Dialog, MenuKind, Overlay, menu_item, menu_rule};
 use super::{CommitAndPushNow, CommitNow, DesktopView, TextField, text_field};
-
-const DEFAULT_DRAFT_HEIGHT: f32 = 92.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CheckState {
@@ -706,7 +704,7 @@ impl Default for DailyUi {
             applying_block: false,
             local_undo_target: None,
             local_undo_stack: Vec::new(),
-            draft_height: px(DEFAULT_DRAFT_HEIGHT),
+            draft_height: px(f32::from(DEFAULT_COMMIT_DRAFT_HEIGHT)),
             compact_composer_open: false,
             draft_drag: None,
             review_patch: None,
@@ -2080,8 +2078,10 @@ impl DesktopView {
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count >= 2 {
-                        view.daily_ui.draft_height = px(DEFAULT_DRAFT_HEIGHT);
+                        view.daily_ui.draft_height = px(f32::from(DEFAULT_COMMIT_DRAFT_HEIGHT));
+                        view.daily_ui.draft_drag = None;
                         view.sync_commit_draft_height(cx);
+                        view.save_preferences();
                         cx.notify();
                     } else {
                         view.daily_ui.draft_drag =
