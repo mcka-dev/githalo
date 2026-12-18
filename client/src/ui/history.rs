@@ -1163,6 +1163,9 @@ impl DesktopView {
                                     exact_time
                                 ))
                                 .aria_selected(selected)
+                                .when(commit.is_unpushed, |row| {
+                                    row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
+                                })
                                 .tab_index(0)
                                 .relative()
                                 .when(selected, |row| {
@@ -3813,8 +3816,6 @@ fn commit_columns(
 ) -> impl IntoElement {
     let max_refs = usize::from(width >= px(445.));
     let extra_refs = commit.refs.len().saturating_sub(max_refs);
-    let subj_view = render_styled_subject(subject(commit));
-
     div()
         .flex()
         .flex_1()
@@ -3828,7 +3829,7 @@ fn commit_columns(
                 .items_center()
                 .min_w_0()
                 .gap(px(5.))
-                .child(subj_view)
+                .child(commit_subject(commit))
                 .when(!commit.refs.is_empty() && width >= px(315.), |row| {
                     row.children(
                         commit
@@ -3879,6 +3880,12 @@ fn commit_columns(
                     .child(format_commit_time(commit, now, time_format)),
             )
         })
+}
+
+pub(super) fn commit_subject(commit: &Commit) -> Div {
+    render_styled_subject(subject(commit)).when(commit.is_unpushed, |title| {
+        title.font_weight(FontWeight::SEMIBOLD)
+    })
 }
 
 fn render_styled_subject(raw: &str) -> Div {

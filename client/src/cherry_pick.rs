@@ -685,6 +685,7 @@ impl Checkout {
             date,
             timestamp,
             refs: Vec::new(),
+            is_unpushed: false,
         })
     }
 }

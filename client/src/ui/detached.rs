@@ -597,10 +597,13 @@ impl Inspector {
                             .h(px(28.))
                             .gap(px(8.))
                             .when(log.selected == Some(i), |r| r.bg(rgb(theme().active)))
+                            .when(commit.is_unpushed, |r| {
+                                r.aria_description(tr!(LOG_UNPUSHED_COMMIT))
+                            })
                             .when(log.visible.is_none(), |r| {
                                 r.child(graph::cell(log.graph.clone(), i, width))
                             })
-                            .child(elide(commit.subject.clone()).flex_1())
+                            .child(super::history::commit_subject(commit))
                             .child(elide(commit.author.clone()).w(px(132.)))
                             .on_click(cx.listener(move |v, _, _, cx| v.select_commit(i, cx)))
                     })

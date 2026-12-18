@@ -4,7 +4,7 @@ use crate::wsl::GitCommandExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -51,6 +51,8 @@ pub struct Commit {
     /// 提交作者 Unix 时间戳（秒，来自 Git `%at`；缺省时回退到 `date`）。
     pub timestamp: Option<i64>,
     pub refs: Vec<CommitRef>,
+    /// True when no locally known remote-tracking branch contains this commit.
+    pub is_unpushed: bool,
 }
 
 fn format_fallback_relative_label(
@@ -456,9 +458,65 @@ pub fn recent_for_branch(
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs,
+            is_unpushed: false,
         });
     }
+    mark_unpushed(root, &mut commits);
     Ok(commits)
+}
+
+fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
+    if commits.is_empty() {
+        return;
+    }
+    let mut input = String::new();
+    let mut visible = HashMap::with_capacity(commits.len());
+    for (index, commit) in commits.iter().enumerate() {
+        input.push_str(&commit.oid);
+        input.push('\n');
+        visible.insert(commit.oid.as_str(), index);
+    }
+    let Ok(mut child) = read_command(root)
+        .args(["rev-list", "--not", "--remotes", "--not", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .git_spawn()
+    else {
+        return;
+    };
+    let mut stdin = child.stdin.take().expect("piped Git stdin");
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let mut unpushed = Vec::new();
+    // The walk can include ancestors beyond the loaded page. Keep only matching rows.
+    let succeeded = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = loop {
+            match reader.read_line(&mut line) {
+                Ok(0) => break true,
+                Ok(_) => {
+                    if let Some(index) = visible.remove(line.trim_end()) {
+                        unpushed.push(index);
+                    }
+                    line.clear();
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    break false;
+                }
+            }
+        };
+        let status = child.wait();
+        read && status.is_ok_and(|status| status.success())
+            && writer.join().is_ok_and(|r| r.is_ok())
+    });
+    if succeeded {
+        for index in unpushed {
+            commits[index].is_unpushed = true;
+        }
+    }
 }
 
 fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
@@ -1551,8 +1609,10 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs: Vec::new(),
+            is_unpushed: false,
         });
     }
+    mark_unpushed(root, &mut commits);
     Ok(commits)
 }
 
@@ -2602,6 +2662,7 @@ mod tests {
             date: authored.format("%Y-%m-%d").to_string(),
             timestamp: Some(authored.timestamp()),
             refs: vec![],
+            is_unpushed: false,
         };
         let exact = authored.format("%Y-%m-%d %H:%M:%S").to_string();
         let minutes = authored.format("%Y-%m-%d %H:%M").to_string();

@@ -584,6 +584,60 @@ fn containing_refs_sorts_head_local_branches_remote_branches_and_tags() {
 }
 
 #[test]
+fn history_marks_commits_until_a_remote_tracking_branch_contains_them() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["commit", "--allow-empty", "-m", "Base"]);
+    let base = run_git(root, &["rev-parse", "HEAD"]);
+    assert!(history::recent(root).unwrap()[0].is_unpushed);
+
+    run_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+    run_git(
+        root,
+        &["commit", "--allow-empty", "-m", "Shared with mirror"],
+    );
+    let shared = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(
+        root,
+        &["commit", "--allow-empty", "-m", "First local commit"],
+    );
+    let first_local = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(
+        root,
+        &["commit", "--allow-empty", "-m", "Second local commit"],
+    );
+    let tip = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["tag", "local-only"]);
+    run_git(root, &["update-ref", "refs/remotes/mirror/topic", &shared]);
+
+    let commits = history::recent(root).unwrap();
+    assert_eq!(
+        commits
+            .iter()
+            .map(|commit| (commit.oid.as_str(), commit.is_unpushed))
+            .collect::<Vec<_>>(),
+        [
+            (tip.as_str(), true),
+            (first_local.as_str(), true),
+            (shared.as_str(), false),
+            (base.as_str(), false),
+        ],
+    );
+
+    run_git(root, &["update-ref", "refs/remotes/mirror/topic", &tip]);
+    let filtered = history::recent_for_branch(root, 1, Some(&first_local)).unwrap();
+    assert_eq!(filtered[0].oid, first_local);
+    assert!(!filtered[0].is_unpushed);
+    assert!(
+        history::recent(root)
+            .unwrap()
+            .iter()
+            .all(|commit| !commit.is_unpushed)
+    );
+}
+
+#[test]
 fn full_context_diff_returns_entire_file_and_supports_staging_single_block() {
     use githalo::staging::{self, DiffSide};
     use githalo::worktree::{WorktreeId, WorktreeTarget};
