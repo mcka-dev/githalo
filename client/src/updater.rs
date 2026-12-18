@@ -220,9 +220,15 @@ pub fn should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
 
 /// 请求 GitHub Releases API 检测是否有更新版本（内置瞬态故障重试与 macOS 系统代理探测）。
 pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome, String> {
+    let body = fetch_release_json(LATEST_RELEASE_API, current_version)?;
+    evaluate_release_json(&body, current_version)
+}
+
+fn fetch_release_json(api: &str, current_version: &str) -> Result<String, String> {
     let user_agent = format!("GitHalo/{current_version}");
     let header_ua = format!("User-Agent: {user_agent}");
     let args = [
+        "--disable",
         "--proto",
         "=https",
         "--proto-redir",
@@ -241,8 +247,8 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
         "X-GitHub-Api-Version: 2022-11-28",
         "-H",
     ];
-    let extra = [header_ua, LATEST_RELEASE_API.to_owned()];
-    let attempts = resolve_updater_proxy_attempts(LATEST_RELEASE_API, 3)?;
+    let extra = [header_ua, api.to_owned()];
+    let attempts = resolve_updater_proxy_attempts(api, 3)?;
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
@@ -252,7 +258,7 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
         if output.exit_code == Some(0) {
             let body = String::from_utf8(output.stdout)
                 .map_err(|_| tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE).to_owned())?;
-            return evaluate_release_json(&body, current_version);
+            return Ok(body);
         }
 
         let lower = output.stderr.to_ascii_lowercase();
@@ -274,6 +280,9 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
 
     Err(tr!(UPDATER_UPDATE_CHECK_FAILED_UPDATER).into())
 }
+
+#[cfg(windows)]
+pub mod git_windows;
 
 /// 解析 GitHub Release JSON 并与当前版本比对。
 pub fn evaluate_release_json(

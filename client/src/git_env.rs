@@ -36,6 +36,8 @@ impl GitBinarySettings {
 /// 异步探测到的 Git 版本及真实可执行文件位置。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitProbeResult {
+    #[cfg(windows)]
+    pub supports_windows_update: bool,
     pub executable: PathBuf,
     pub version_line: String,
     pub is_system_default: bool,
@@ -358,7 +360,9 @@ pub fn probe_git_executable_for_repo(
 
     let resolved = resolve_git_executable(raw)?;
     let is_system_default = resolved.is_none();
-    let program = resolved.clone().unwrap_or_else(|| PathBuf::from("git"));
+    #[cfg(windows)]
+    let resolved = resolved.or_else(locate_system_git);
+    let program = resolved.unwrap_or_else(|| PathBuf::from("git"));
 
     let mut cmd = crate::platform::background_command(&program);
     let prepend_dir = (!is_system_default).then(|| program.parent()).flatten();
@@ -397,13 +401,15 @@ pub fn probe_git_executable_for_repo(
         ));
     }
 
-    let executable = if is_system_default {
+    let executable = if is_system_default && !program.is_absolute() {
         locate_system_git().unwrap_or(program)
     } else {
         program
     };
 
     Ok(GitProbeResult {
+        #[cfg(windows)]
+        supports_windows_update: crate::updater::git_windows::install_root(&executable).is_some(),
         executable,
         version_line,
         is_system_default,
@@ -459,6 +465,8 @@ fn probe_wsl_git_executable(distro: &str, raw: &str) -> Result<GitProbeResult, S
     };
 
     Ok(GitProbeResult {
+        #[cfg(windows)]
+        supports_windows_update: false,
         executable: PathBuf::from(located),
         version_line,
         is_system_default,
@@ -718,16 +726,26 @@ fn build_git_path(
     std::env::join_paths(paths).ok()
 }
 
-fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
+pub(crate) fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
     let existing = std::env::var_os("PATH");
     if let Some(joined) = build_git_path(existing.as_deref(), prepend_dir, fallback_path_dirs()) {
         cmd.env("PATH", joined);
     }
 }
 
+#[cfg(windows)]
 fn locate_system_git() -> Option<PathBuf> {
-    let locator = if cfg!(windows) { "where" } else { "which" };
-    let mut cmd = crate::platform::background_command(locator);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(fallback_path_dirs().iter().cloned())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("git.exe"))
+        .find(|exe| exe.is_file())
+}
+
+#[cfg(not(windows))]
+fn locate_system_git() -> Option<PathBuf> {
+    let mut cmd = crate::platform::background_command("which");
     apply_git_path(&mut cmd, None);
     let output = cmd.arg("git").stdin(Stdio::null()).git_output().ok()?;
     if !output.status.success() {
