@@ -157,6 +157,19 @@ impl DesktopView {
         self.dispatch_cherry_pick(CherryPickAction::Abort { status }, cx);
     }
 
+    fn log_context_item(&self, cx: &mut Context<Self>) -> AnyElement {
+        super::branches::menu_item_shortcut(
+            "context-open-commit-log",
+            tr!(WORKFLOW_HISTORY),
+            if self.workflow_keys { "Ctrl+L" } else { "" },
+            cx,
+            |view, _, window, cx| {
+                view.close_overlay(window, cx);
+                view.open_log(cx);
+            },
+        )
+    }
+
     pub(super) fn commit_menu_items(&self, oid: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(commit) = self
             .workspace
@@ -183,6 +196,8 @@ impl DesktopView {
             .unwrap_or_else(|| tr!(CHERRY_PICK_DIALOG_CURRENT_REPOSITORY).to_owned());
 
         let mut items = Vec::new();
+        items.push(self.log_context_item(cx));
+        items.push(menu_rule());
         let is_head = commit.refs.iter().any(|r| r.kind == CommitRefKind::Head);
         let can_undo = can_pick && is_head && !commit.parents.is_empty();
         if can_pick {
@@ -499,6 +514,7 @@ impl DesktopView {
             .unwrap_or_else(|| tr!(CHERRY_PICK_DIALOG_CURRENT_REPOSITORY).to_owned());
 
         let mut items = Vec::new();
+        items.push(self.log_context_item(cx));
         if count == 2 {
             let newer = &selected[0];
             let older = &selected[1];

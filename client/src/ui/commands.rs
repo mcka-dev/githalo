@@ -1058,6 +1058,8 @@ mod tests {
             Investigate,
             Flow,
             StashSelection,
+            SetExec,
+            UnsetExec,
             Assume,
             Skip,
             Remove,

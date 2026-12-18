@@ -7546,7 +7546,7 @@ fn segmented_option_tab(
         .child(label.into())
 }
 
-fn checkbox_mark(checked: bool) -> Div {
+pub(super) fn checkbox_mark(checked: bool) -> Div {
     let t = theme();
     div()
         .size(px(14.))

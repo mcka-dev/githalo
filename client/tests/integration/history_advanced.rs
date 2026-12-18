@@ -33,6 +33,34 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn log_ref_union_deduplicates_ancestors_respects_limits_and_never_falls_back_to_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--initial-branch=main"]);
+    git(root, &["config", "commit.gpgSign", "false"]);
+    git(root, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+    let topic = git(root, &["commit-tree", &tree, "-p", &base, "-m", "topic"]);
+    git(root, &["update-ref", "refs/remotes/sample/topic", &topic]);
+    git(root, &["update-ref", "refs/tags/topic", &topic]);
+    git(root, &["commit", "--allow-empty", "-m", "main"]);
+    let refs = "refs/heads/main\nrefs/tags/topic\nrefs/remotes/sample/topic";
+    let all = history::recent_for_branch(root, 20, Some(refs)).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].oid, base);
+    assert_eq!(all.iter().filter(|c| c.oid == topic).count(), 1);
+    let limited = history::recent_for_branch(root, 2, Some(refs)).unwrap();
+    assert_eq!(&limited[..], &all[..2]);
+    assert!(
+        history::recent_for_branch(root, 20, Some("refs/heads/gone\nrefs/tags/missing"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(history::recent_for_branch(root, 20, Some("HEAD\n--all")).is_err());
+}
+
+#[test]
 fn selected_log_message_preserves_paragraphs_and_detects_remote_tracking_history() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

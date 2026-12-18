@@ -128,7 +128,7 @@ fn native_workflow_round_trip() {
                 let mut discard_step=0;
                 let completed = Rc::new(std::cell::Cell::new(0));
                 let mut last = String::new();
-                for _ in 0..300 {
+                for _ in 0..450 {
                     background.timer(Duration::from_millis(100)).await;
                     let done = handle
                         .update(cx, |v, w, cx| {
@@ -679,7 +679,7 @@ fn native_workflow_round_trip() {
                                     v.open_branch_log(merge.clone(), cx);
                                     "merge log"
                                 }
-                                21..=26 | 28 | 30..=43 | 45..=48 => {
+                                21..=26 | 28 | 30..=43 | 45..=58 => {
                                     if completed.get() != phase {
                                         let completed = completed.clone();
                                         let step = phase;
@@ -696,7 +696,7 @@ fn native_workflow_round_trip() {
                                         });
                                         return false;
                                     }
-                                    if phase >= 30 { "log menu" } else { "log file keyboard" }
+                                    if phase >= 49 { "graph selection and refs" } else if phase >= 30 { "log menu" } else { "log file keyboard" }
                                 }
                                 27 if v.custom_tabs.active().is_some() => {
                                     use super::super::change_menu::CustomMainTabKind;
@@ -717,7 +717,7 @@ fn native_workflow_round_trip() {
                             };
                             recorded.lock().unwrap().push(step.to_owned());
                             phase += 1;
-                            phase == 49
+                            phase == 59
                         })
                         .unwrap();
                     if done {
@@ -737,7 +737,7 @@ fn native_workflow_round_trip() {
         }
     }
     let report = report.lock().unwrap();
-    assert_eq!(report.len(), 50, "{report:?}");
+    assert_eq!(report.len(), 60, "{report:?}");
     assert_eq!(git(&["branch", "--show-current"]).trim(), "test");
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(
