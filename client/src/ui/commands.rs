@@ -2,6 +2,7 @@ use super::*;
 use Command::*;
 use githalo::staging::{ChangeKind, ChangesSnapshot, DiffSide, FileChange};
 use gpui::SharedString;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub(super) const FILE_LOG_SHORTCUT: &str = "Ctrl+L";
@@ -284,13 +285,10 @@ impl<'a> Availability<'a> {
     fn new(view: &'a DesktopView) -> Self {
         let d = &view.workspace.daily;
         let file = (|| {
-            if !view.working_patch_available() || d.changes_loading || d.awaiting_validation() {
+            if !view.files_ready() || view.working_group().is_some() {
                 return None;
             }
             let snapshot = d.changes.as_ref()?;
-            if Some(&snapshot.worktree) != view.active_worktree() {
-                return None;
-            }
             let (side, path) = d.selection.as_ref()?;
             SelectedFile::find(snapshot, *side, path, &mut view.file_positions.borrow_mut())
         })();
@@ -302,6 +300,19 @@ impl<'a> Availability<'a> {
     }
     fn allows(&self, c: Command) -> bool {
         let v = self.view;
+        if let Some(group) = v.working_group() {
+            let ready = v.files_ready();
+            let writable = ready && self.writable;
+            match c {
+                Stage => return writable && group.stage,
+                Unstage => return writable && group.unstage,
+                Ignore => return writable && group.untracked,
+                Discard | Shelve | Commit => return writable && group.clean,
+                CopyName | CopyPath | CopyRelative | Root => return ready,
+                Log => return false,
+                _ => {}
+            }
+        }
         let history = v.workspace.panel == Panel::Repositories
             && v.workspace.selected_commit.is_some()
             && v.workspace.selected_commits.len() <= 1;
@@ -401,6 +412,60 @@ impl DesktopView {
         if !context.allows(c) {
             return;
         }
+        if let Some(group) = self.working_group()
+            && let Some(snapshot) = self.workspace.daily.changes.clone()
+        {
+            match c {
+                Stage | Unstage => {
+                    return self.dispatch_stage_action(
+                        snapshot,
+                        group.index_paths(c == Stage),
+                        c == Stage,
+                        cx,
+                    );
+                }
+                Commit => return self.open_commit_dialog(w, cx),
+                Discard => {
+                    return self.open_rollback_files_dialog(
+                        snapshot.head.clone(),
+                        group.rollback_targets(&snapshot),
+                        w,
+                        cx,
+                    );
+                }
+                Shelve => return self.open_shelve_dialog(group.paths(), w, cx),
+                Ignore => {
+                    return self.open_confirmation(
+                        Dialog::IgnorePath {
+                            snapshot,
+                            paths: group.paths(),
+                        },
+                        w,
+                        cx,
+                    );
+                }
+                CopyName | CopyPath | CopyRelative => {
+                    let mut text = String::new();
+                    for (_, path) in group.entries() {
+                        if !text.is_empty() {
+                            text.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
+                        }
+                        append_path(&mut text, c, &snapshot.worktree.root, path);
+                    }
+                    return cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                Root => {
+                    if let Err(err) =
+                        file_viewer::open_with_default_app(&snapshot.worktree.root, cx)
+                    {
+                        self.notice = Some(err);
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match c {
             Pull => w.dispatch_action(Box::new(TriggerPull), cx),
             Push => w.dispatch_action(Box::new(TriggerPush), cx),
@@ -485,7 +550,14 @@ impl DesktopView {
                     Discard => self.open_rollback_dialog(snapshot.head.clone(), side, file, w, cx),
                     Delete => self.open_delete_project_entry_dialog(path, false, w, cx),
                     Shelve => self.open_shelve_dialog(vec![path], w, cx),
-                    Ignore => self.open_confirmation(Dialog::IgnorePath { snapshot, path }, w, cx),
+                    Ignore => self.open_confirmation(
+                        Dialog::IgnorePath {
+                            snapshot,
+                            paths: vec![path],
+                        },
+                        w,
+                        cx,
+                    ),
                     Conflict | Resolve => self.open_resolve_conflict_dialog(path, w, cx),
                     Blame => {
                         if let Some(oid) = snapshot.head.oid.clone() {
@@ -528,21 +600,22 @@ impl DesktopView {
 }
 
 pub(super) fn copy_path(c: Command, root: &std::path::Path, path: &std::path::Path, cx: &App) {
-    let text = match c {
-        CopyName => path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+    let mut text = String::new();
+    append_path(&mut text, c, root, path);
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
+fn append_path(text: &mut String, c: Command, root: &std::path::Path, path: &std::path::Path) {
+    match c {
+        CopyName => text.push_str(&path.file_name().unwrap_or_default().to_string_lossy()),
         CopyPath => {
             let absolute = root.join(path);
             #[cfg(windows)]
             let absolute = githalo::platform::shell_path(&absolute);
-            absolute.to_string_lossy().into_owned()
+            text.push_str(&absolute.to_string_lossy());
         }
-        _ => path.to_string_lossy().into_owned(),
-    };
-    cx.write_to_clipboard(ClipboardItem::new_string(text));
+        _ => text.push_str(&path.to_string_lossy()),
+    }
 }
 
 const REMOTE: &[Command] = &[Pull, Sync, Push];
@@ -750,12 +823,19 @@ impl Availability<'_> {
             .file
             .as_ref()
             .map(|f| (Arc::downgrade(f.snapshot), f.side, f.file.path.clone()));
+        let selection = self.view.working_group().map(Rc::downgrade);
         let repo = self.view.active_worktree().cloned();
         let branch = self.view.branches_ui.selected_key.clone();
         let commit = self.view.workspace.selected_commit.clone();
         branches::menu_item_shortcut(id, label, shortcut, cx, move |v, _, w, cx| {
             v.close_overlay(w, cx);
-            if v.active_worktree() != repo.as_ref()
+            let same_selection = match (&selection, v.working_group()) {
+                (Some(expected), Some(current)) => expected.as_ptr() == Rc::as_ptr(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_selection
+                || v.active_worktree() != repo.as_ref()
                 || (matches!(
                     command,
                     Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush

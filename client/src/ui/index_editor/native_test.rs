@@ -53,6 +53,7 @@ fn native_workflow_round_trip() {
     let original = git(&["rev-parse", "HEAD"]).trim().to_owned();
     git(&["remote", "add", "sample", "../fixture.git"]);
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
+    std::fs::write(repo.join("second.txt"), "another\n").unwrap();
     let root = repo.clone();
     let previous = std::env::var_os("GITHALO_DB");
     // Run in a separate test process. No other thread reads this environment.
@@ -72,6 +73,7 @@ fn native_workflow_round_trip() {
                         w,
                         AppPreferences {
                             start_working_tree: true,
+                            commit_staging_view: true,
                             workflow_keys: true,
                             ..Default::default()
                         },
@@ -88,6 +90,9 @@ fn native_workflow_round_trip() {
                 let mut unstaged = false;
                 let mut opened_menu = false;
                 let mut opened_popup = false;
+                let mut checked_selection_commit = false;
+                let mut selected_all = false;
+                let mut selected_staged = false;
                 let mut checked_remote=false;
                 let mut opened_settings=false;
                 let mut discard_step=0;
@@ -179,17 +184,32 @@ fn native_workflow_round_trip() {
                                         opened_menu = true;
                                         return false;
                                     }
-                                    if !opened_popup {
+                                    if !selected_all {
                                         assert!(matches!(v.visible_menu(cx), Some(MenuKind::Application { menu, .. }) if menu.name=="Local"));
                                         v.close_overlay(w, cx);
+                                        v.working_focus.focus(w, cx);
+                                        key(w, cx, "ctrl-a");
+                                        selected_all = true;
+                                        return false;
+                                    }
+                                    if !opened_popup {
+                                        assert_eq!(v.working_group().unwrap().len(), 2);
                                         v.working_focus.focus(w, cx);
                                         key(w, cx, "shift-f10");
                                         opened_popup = true;
                                         return false;
                                     }
+                                    if !checked_selection_commit {
+                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::WorkingChange(
+                                            super::super::daily::WorkingChangeMenuTarget::Selection(group)
+                                        )) if group.len() == 2));
+                                        v.close_overlay(w, cx);
+                                        v.run_workflow(Cmd::Commit, w, cx);
+                                        checked_selection_commit = true;
+                                        return false;
+                                    }
                                     if !staged {
-                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::WorkingChange(_))),
-                                            "popup={}, overlay={}, focused={}", v.popup_menu_visible, v.overlay.is_some(), v.working_focus.contains_focused(w, cx));
+                                        assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))));
                                         v.close_overlay(w, cx);
                                     }
                                     let snapshot = v.workspace.daily.changes.as_ref().unwrap();
@@ -212,31 +232,51 @@ fn native_workflow_round_trip() {
                                         return false;
                                     }
                                     if !unstaged {
-                                        if snapshot.staged.len() != 1
+                                        if snapshot.staged.len() != 2
                                             || !snapshot.unstaged.is_empty()
                                         {
                                             return false;
                                         }
                                         v.working_focus.focus(w,cx);
+                                        if !selected_staged {
+                                            key(w, cx, "ctrl-a");
+                                            selected_staged = true;
+                                            return false;
+                                        }
+                                        assert_eq!(v.working_group().unwrap().len(), 2);
                                         key(w,cx,"ctrl-shift-t");
                                         unstaged = true;
                                         return false;
                                     }
-                                    if !snapshot.staged.is_empty() || snapshot.unstaged.len() != 1 {
+                                    if !snapshot.staged.is_empty() || snapshot.unstaged.len() != 2 {
                                         return false;
                                     }
-                                    if discard_step==0{
+                                    if discard_step == 0 {
+                                        v.working_focus.focus(w, cx);
+                                        key(w, cx, "shift-down");
+                                        discard_step = 1;
+                                        return false;
+                                    }
+                                    if discard_step == 1 {
+                                        assert_eq!(v.working_group().unwrap().len(), 2);
                                         v.working_focus.focus(w,cx);
                                         key(w,cx,"ctrl-z");
-                                        discard_step=1;
+                                        discard_step = 2;
                                         return false;
                                     }
-                                    if discard_step==1{
-                                        assert!(matches!(v.overlay,Some(Overlay::Dialog(Dialog::RollbackFile(_)))));
-                                        key(w,cx,"escape");
-                                        discard_step=2;
+                                    if discard_step == 2 {
+                                        assert!(matches!(&v.overlay, Some(Overlay::Dialog(Dialog::RollbackFile(dialog))) if dialog.files.len() == 2));
+                                        key(w, cx, "escape");
+                                        discard_step = 3;
                                         return false;
                                     }
+                                    if discard_step == 3 {
+                                        v.working_focus.focus(w, cx);
+                                        key(w, cx, "up");
+                                        discard_step = 4;
+                                        return false;
+                                    }
+                                    assert!(v.working_group().is_none());
                                     assert!(v.overlay.is_none());
                                     assert_eq!(std::fs::read(root.join("file.txt")).unwrap(),b"working\n");
                                     assert_eq!(

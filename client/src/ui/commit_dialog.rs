@@ -21,7 +21,7 @@ use gpui::{
 use super::{
     CommitAndPushNow, CommitNow, DesktopView, TextField,
     components::*,
-    daily::check_indicator,
+    daily::{WorkingSelection, check_indicator},
     overlay::{Dialog, Overlay, dialog_heading},
     text_field,
 };
@@ -30,6 +30,7 @@ use super::{
 enum Source {
     Staged,
     Local,
+    Selected,
 }
 
 struct AmendDraft {
@@ -52,6 +53,7 @@ struct MessageLog {
 pub(super) struct CommitDialog {
     target: WorktreeTarget,
     source: Option<Source>,
+    selected: Option<Rc<WorkingSelection>>,
     selection: BTreeMap<PathBuf, bool>,
     amend: Option<AmendDraft>,
     log: Option<MessageLog>,
@@ -67,6 +69,7 @@ impl CommitDialog {
         Self {
             target,
             source: None,
+            selected: None,
             selection: BTreeMap::new(),
             amend: None,
             log: None,
@@ -99,6 +102,11 @@ impl CommitDialog {
 
     fn scope(&self, snapshot: &ChangesSnapshot) -> CommitScope {
         match self.source(Some(snapshot)) {
+            Source::Selected => self
+                .selected
+                .as_ref()
+                .expect("selected source")
+                .commit_scope(),
             Source::Staged => CommitScope::AllStaged,
             Source::Local => CommitScope::CheckedPaths {
                 include_full: snapshot
@@ -145,7 +153,15 @@ impl DesktopView {
             self.dispatch(Action::ShowPanel(Panel::Commit), cx);
             self.graph_worktree = graph;
         }
-        self.open_confirmation(Dialog::Commit(CommitDialog::new(target)), w, cx);
+        let mut form = CommitDialog::new(target);
+        if let Some(group) = self.working_group() {
+            if !self.files_ready() || !group.clean {
+                return;
+            }
+            form.source = Some(Source::Selected);
+            form.selected = Some(group.clone());
+        }
+        self.open_confirmation(Dialog::Commit(form), w, cx);
         self.focus_commit_message(w, cx);
         self.refresh_app_menus(cx);
     }
@@ -158,9 +174,17 @@ impl DesktopView {
     }
 
     fn form_snapshot(&self, form: &CommitDialog) -> Option<&ChangesSnapshot> {
-        self.workspace.daily.changes.as_deref().filter(|snapshot| {
-            snapshot.worktree == form.target && Some(&form.target) == self.active_worktree()
-        })
+        let snapshot = self.workspace.daily.changes.as_ref()?;
+        if form.source == Some(Source::Selected)
+            && !form
+                .selected
+                .as_ref()
+                .is_some_and(|group| group.matches_snapshot(snapshot))
+        {
+            return None;
+        }
+        (snapshot.worktree == form.target && Some(&form.target) == self.active_worktree())
+            .then_some(snapshot)
     }
 
     pub(super) fn close_commit_subdialog(
@@ -483,18 +507,26 @@ impl DesktopView {
         }
         let snapshot = self.form_snapshot(form);
         let source = form.source(snapshot);
-        let files = snapshot.map_or(&[][..], |snap| match source {
-            Source::Staged => &snap.staged[..],
-            Source::Local => &snap.unstaged[..],
+        let (rows, count) = snapshot.map_or((0, 0), |snap| match source {
+            Source::Staged => (snap.staged.len(), snap.staged.len()),
+            Source::Local => (
+                snap.unstaged.len(),
+                snap.unstaged
+                    .iter()
+                    .filter(|file| form.includes_local(file))
+                    .count(),
+            ),
+            Source::Selected => {
+                let n = form.selected.as_ref().map_or(0, |g| g.len());
+                (n, n)
+            }
         });
-        let count = files
-            .iter()
-            .filter(|file| source == Source::Staged || form.includes_local(file))
-            .count();
         let amend = form.amend.is_some();
         let amend_ready = snapshot.is_some_and(|snapshot| form.amend_oid(snapshot).is_some());
         let can_amend = snapshot.is_some_and(|snapshot| snapshot.head.oid.is_some());
-        let enabled = self.commit_request_ready(cx) && if amend { amend_ready } else { count > 0 };
+        let enabled = snapshot.is_some()
+            && self.commit_request_ready(cx)
+            && if amend { amend_ready } else { count > 0 };
         let published = form.amend.as_ref().is_some_and(|amend| amend.published);
         let status = if published && !form.allow_published_amend {
             tr!(COMMIT_FORM_PUBLISHED)
@@ -510,6 +542,11 @@ impl DesktopView {
             }
         } else if self.workspace.daily.changes_summary.has_conflicts {
             tr!(COMMIT_RESOLVE_CONFLICTS_BEFORE_COMMITTING)
+        } else if snapshot.is_none()
+            && source == Source::Selected
+            && !self.workspace.daily.changes_loading
+        {
+            tr!(COMMIT_FORM_SELECTION_CHANGED)
         } else if snapshot.is_none() || self.workspace.daily.changes_loading {
             tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)
         } else {
@@ -518,7 +555,7 @@ impl DesktopView {
         let table_snapshot = self.workspace.daily.changes.clone();
         let list = uniform_list(
             "commit-form-files",
-            files.len(),
+            rows,
             cx.processor(move |view, range: Range<usize>, _, cx| {
                 let Some(Overlay::Dialog(Dialog::Commit(form))) = &view.overlay else {
                     return Vec::new();
@@ -529,17 +566,22 @@ impl DesktopView {
                 else {
                     return Vec::new();
                 };
-                let files = match source {
-                    Source::Staged => &snapshot.staged,
-                    Source::Local => &snapshot.unstaged,
-                };
                 range
                     .filter_map(|index| {
-                        files.get(index).map(|file| {
-                            let enabled = source == Source::Local
-                                && !matches!(file.kind, ChangeKind::Conflicted(_));
-                            let path = file.path.clone();
-                            let checked = form.includes_local(file);
+                        let file = match source {
+                            Source::Staged => snapshot.staged.get(index),
+                            Source::Local => snapshot.unstaged.get(index),
+                            Source::Selected => None,
+                        };
+                        let path = if source == Source::Selected {
+                            form.selected.as_ref()?.path_at(index)?
+                        } else {
+                            file?.path.as_path()
+                        };
+                        let enabled = source == Source::Local
+                            && file.is_some_and(|f| !matches!(f.kind, ChangeKind::Conflicted(_)));
+                        let checked = file.is_some_and(|f| form.includes_local(f));
+                        Some(
                             div()
                                 .id(("commit-form-file", index))
                                 .h(px(26.))
@@ -548,6 +590,7 @@ impl DesktopView {
                                 .items_center()
                                 .gap(px(8.))
                                 .when(enabled, |row| {
+                                    let toggle_path = path.to_owned();
                                     row.role(Role::CheckBox)
                                         .tab_index(0)
                                         .aria_toggled(if checked {
@@ -558,7 +601,8 @@ impl DesktopView {
                                         .button_feedback()
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(form) = view.commit_form_mut() {
-                                                form.selection.insert(path.clone(), !checked);
+                                                form.selection
+                                                    .insert(toggle_path.clone(), !checked);
                                                 cx.notify();
                                             }
                                         }))
@@ -566,13 +610,13 @@ impl DesktopView {
                                 .when(source == Source::Local, |row| {
                                     row.child(check_indicator(checked))
                                 })
-                                .child(elide(file_name(&file.path)).w(px(200.)))
+                                .child(elide(file_name(path)).w(px(200.)))
                                 .child(
-                                    elide(directory_name(&file.path))
+                                    elide(directory_name(path))
                                         .flex_1()
                                         .text_color(rgb(theme().muted)),
                                 )
-                        })
+                        )
                     })
                     .collect()
             }),
@@ -614,6 +658,14 @@ impl DesktopView {
                         .flex()
                         .gap(px(8.))
                         .items_center()
+                        .when(form.selected.is_some(), |row| {
+                            row.child(mode(
+                                Source::Selected,
+                                "commit-source-selected",
+                                tr!(COMMIT_FORM_SELECTED),
+                                cx,
+                            ))
+                        })
                         .child(mode(
                             Source::Staged,
                             "commit-source-staged",

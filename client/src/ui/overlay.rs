@@ -213,7 +213,7 @@ pub(super) enum Dialog {
     DeleteProjectEntry(DeleteProjectEntryDialog),
     IgnorePath {
         snapshot: Arc<githalo::staging::ChangesSnapshot>,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
     },
     GutterHunkPreview(GutterHunkPreviewDialog),
     ResolveConflict(ResolveConflictDialog),
@@ -2933,13 +2933,19 @@ impl DesktopView {
                     .w(px(460.))
                     .child(self.project_entry_form_dialog(form, cx));
             }
-            Dialog::IgnorePath { snapshot, path } => {
+            Dialog::IgnorePath { snapshot, paths } => {
                 let expected = snapshot.clone();
-                let path = path.clone();
+                let paths = paths.clone();
                 container = container
                     .aria_label(tr!(COMMIT_ADD_GITIGNORE))
                     .child(dialog_heading(tr!(COMMIT_ADD_GITIGNORE)))
-                    .child(elide(path.display().to_string()))
+                    .child(
+                        div()
+                            .id("ignore-file-list")
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .children(paths.iter().map(|path| elide(path.display().to_string()))),
+                    )
                     .child(buttons.child(
                         text_button("confirm-ignore", tr!(COMMIT_ADD_GITIGNORE), true).on_click(
                             cx.listener(move |v, _, w, cx| {
@@ -2957,7 +2963,7 @@ impl DesktopView {
                                     v.dispatch_daily(
                                         DailyAction::AddToGitignore {
                                             target: expected.worktree.clone(),
-                                            paths: vec![path.clone()],
+                                            paths: paths.clone(),
                                         },
                                         cx,
                                     );

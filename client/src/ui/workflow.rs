@@ -7,6 +7,9 @@ actions!(
         FindNext,
         NextFile,
         PreviousFile,
+        ExtendDown,
+        ExtendUp,
+        SelectWorkingFiles,
         FilePopup,
         OpenProjectFileLog
     ]
@@ -59,6 +62,14 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f3", FindNext, Some("Inspector")),
         KeyBinding::new("up", PreviousFile, files),
         KeyBinding::new("down", NextFile, files),
+        KeyBinding::new("shift-up", ExtendUp, files),
+        KeyBinding::new("shift-down", ExtendDown, files),
+        KeyBinding::new(primary_keystroke!("a"), SelectWorkingFiles, files),
+        KeyBinding::new(
+            primary_keystroke!("c"),
+            Invoke(Command::CopyRelative),
+            files,
+        ),
         KeyBinding::new("f4", Invoke(Command::Show), Some("GitClient")),
         KeyBinding::new("f5", Invoke(Command::Refresh), Some("GitClient")),
         KeyBinding::new("ctrl-alt-t", Invoke(Command::Index), files),
@@ -398,6 +409,13 @@ impl DesktopView {
             }))
             .on_action(cx.listener(|v, _: &NextFile, w, cx| v.move_selected_file(true, w, cx)))
             .on_action(cx.listener(|v, _: &PreviousFile, w, cx| v.move_selected_file(false, w, cx)))
+            .on_action(
+                cx.listener(|v, _: &ExtendDown, _, cx| v.move_working_selection(true, true, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &ExtendUp, _, cx| v.move_working_selection(false, true, cx)),
+            )
+            .on_action(cx.listener(|v, _: &SelectWorkingFiles, _, cx| v.select_all_working(cx)))
             .on_action(cx.listener(|v, _: &FilePopup, w, cx| {
                 if v.overlay.is_some() {
                     return;
@@ -417,17 +435,17 @@ impl DesktopView {
                     && let Some((side, path)) = v.workspace.daily.selection.clone()
                     && let Some(snapshot) = v.workspace.daily.changes.clone()
                 {
-                    v.open_menu(
-                        MenuKind::WorkingChange(daily::WorkingChangeMenuTarget::File {
+                    let target = if let Some(group) = v.working_group() {
+                        daily::WorkingChangeMenuTarget::Selection(group.clone())
+                    } else {
+                        daily::WorkingChangeMenuTarget::File {
                             snapshot,
                             side,
                             path,
                             check_state: None,
-                        }),
-                        anchor,
-                        w,
-                        cx,
-                    );
+                        }
+                    };
+                    v.open_menu(MenuKind::WorkingChange(target), anchor, w, cx);
                 }
             }));
         #[cfg(windows)]
@@ -447,7 +465,7 @@ impl DesktopView {
         if self.history_file_focus.contains_focused(w, cx) {
             self.navigate_commit_file(forward, cx);
         } else if self.working_focus.contains_focused(w, cx) {
-            self.move_working_selection(forward, cx);
+            self.move_working_selection(forward, false, cx);
         }
     }
 

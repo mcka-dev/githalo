@@ -36,6 +36,12 @@ On Windows, new profiles enable **File and history shortcuts**. In this profile,
 
 GitHalo also includes project file search and editing, cross-repository commit search, linked worktree management, and Stash and Shelf views. Push previews show the source and destination branches before you send changes.
 
+### Selecting multiple changed files
+
+In **Working Tree → Changed files**, use **Ctrl+click** to toggle individual files, **Shift+click** or **Shift+Up/Down** to select a range, and **Ctrl+Shift+click** to add a range. **Ctrl+A** selects visible files in the active list. **Esc** returns to the file shown in the diff.
+
+Right-click a selected file or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
+
 ### Shallow history
 
 When a selected commit's parent is outside the downloaded history, **More history is needed** appears in the changed-files panel. Use **Copy fetch command** or run the following in the affected repository. Then select **Retry** to load the commit's changes.
