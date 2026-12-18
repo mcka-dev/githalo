@@ -949,11 +949,9 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.branches_ui.focus.focus(window, cx);
-        if matches!(
+        if !matches!(
             row,
-            BranchTreeRow::Head { .. }
-                | BranchTreeRow::AllBranches { .. }
-                | BranchTreeRow::Tag { .. }
+            BranchTreeRow::Section { .. } | BranchTreeRow::Folder { .. }
         ) && self.workspace.panel != githalo::workspace::Panel::Repositories
         {
             self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
@@ -993,14 +991,27 @@ impl DesktopView {
                 }
                 cx.notify();
             }
-            BranchTreeRow::LocalBranch { key, .. } | BranchTreeRow::RemoteBranch { key, .. } => {
-                // A second click on a different row must only select that row.
-                if self.branches_ui.selected_key.as_deref() != Some(key) {
-                    self.branches_ui.selected_key = Some(key.clone());
-                    cx.notify();
-                } else if click_count == 2 {
+            BranchTreeRow::LocalBranch {
+                key, ref_str, oid, ..
+            }
+            | BranchTreeRow::RemoteBranch {
+                key, ref_str, oid, ..
+            } => {
+                // A second click on a different row must never check it out.
+                if click_count == 2 && self.branches_ui.selected_key.as_deref() == Some(key) {
                     self.run_selected_branch(Command::Checkout, window, cx);
+                    return;
                 }
+                self.branches_ui.selected_key = Some(key.clone());
+                match self.branches_click_mode {
+                    BranchClickMode::Filter => {
+                        if self.workspace.branch_filter.as_deref() != Some(ref_str) {
+                            self.dispatch(Action::SetBranchFilter(Some(ref_str.clone())), cx);
+                        }
+                    }
+                    BranchClickMode::Navigate => self.jump_to_commit_oid(oid, cx),
+                }
+                cx.notify();
             }
             BranchTreeRow::Tag {
                 key, ref_str, oid, ..

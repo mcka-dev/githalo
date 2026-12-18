@@ -212,7 +212,7 @@ pub fn parse_locale_hint(raw: &str) -> Option<Locale> {
     Some(Locale::from_language(&primary))
 }
 
-/// Log behavior when clicking HEAD or a tag in the branches sidebar.
+/// Log behavior when clicking a branch, HEAD or a tag in the branches sidebar.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BranchClickMode {
     #[default]
