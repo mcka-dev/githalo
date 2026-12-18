@@ -121,6 +121,18 @@ pub(super) enum Item {
     FindPrevious,
     FindCommit,
     CopyHash,
+    CopyMessage,
+    LogAt,
+    LogWorking,
+    LogPick,
+    LogRevert,
+    LogBranch,
+    LogTag,
+    LogReset,
+    LogRebase,
+    LogCompare,
+    LogUndo,
+    LogPush,
     Changed(FileAction),
     Previous,
     Next,
@@ -140,10 +152,23 @@ pub(super) enum Item {
 }
 
 impl Item {
-    fn enabled(self, availability: Availability) -> bool {
+    pub(super) fn enabled(self, availability: Availability) -> bool {
         match self {
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
-            CopyHash => availability.has_commit,
+            CopyHash | CopyMessage => availability.has_commit,
+            LogAt => availability.graph.count == 1,
+            LogWorking => availability.graph.active,
+            LogCompare => availability.graph.active && availability.graph.count == 2,
+            LogPick | LogRevert => {
+                availability.graph.pick
+                    && availability.graph.count > 0
+                    && !availability.graph.batch_merge
+            }
+            LogReset | LogRebase => availability.graph.pick && availability.graph.count == 1,
+            LogUndo => availability.graph.pick && availability.graph.undo,
+            LogBranch | LogTag | LogPush => {
+                availability.graph.write && availability.graph.count == 1
+            }
             Copy if availability.log => availability.can_copy,
             SelectAll if availability.log => availability.can_select_all,
             Previous | Next | Split if availability.log => availability.has_diff,
@@ -184,6 +209,24 @@ impl Item {
             FindNext => (tr!(WORKFLOW_NEXT), "F3"),
             FindPrevious => (tr!(WORKFLOW_PREVIOUS), "Shift+F3"),
             CopyHash => (tr!(EDITOR_COPY_COMMIT_HASH), ""),
+            CopyMessage => (tr!(CHERRY_PICK_DIALOG_COPY_COMMIT_MESSAGE), ""),
+            LogAt => (tr!(WORKFLOW_HISTORY), "Ctrl+L"),
+            LogWorking => (tr!(COMMIT_WORKING_TREE), ""),
+            LogPick => (tr!(CHERRY_PICK_DIALOG_CHERRY_PICK_COMMIT_ACTION), ""),
+            LogRevert => (tr!(CHERRY_PICK_DIALOG_REVERT_COMMIT_ACTION), ""),
+            LogBranch => (tr!(CHERRY_PICK_DIALOG_NEW_BRANCH_HERE_ACTION), ""),
+            LogTag => (tr!(CHERRY_PICK_DIALOG_NEW_TAG_ACTION), ""),
+            LogReset => (
+                tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
+                "Ctrl+R",
+            ),
+            LogRebase => (tr!(CHERRY_PICK_DIALOG_INTERACTIVE_REBASE_HERE_ACTION), ""),
+            LogCompare => (
+                tr!(CHERRY_PICK_DIALOG_COMPARE_SELECTED_2_COMMITS_ACTION),
+                "",
+            ),
+            LogUndo => (tr!(CHERRY_PICK_DIALOG_UNDO_COMMIT_ACTION), ""),
+            LogPush => (tr!(CHERRY_PICK_DIALOG_PUSH_UP_HERE_ACTION), ""),
             FindCommit => (tr!(MENU_SEARCH_COMMIT_LOG_ACTION), ""),
             Changed(FileAction::NewTab) => (tr!(CHANGE_SHOW_DIFF_NEW_TAB), "Ctrl+D"),
             Changed(action) => action.caption(),
@@ -261,6 +304,45 @@ impl Popup {
         }
     }
 
+    pub(super) fn for_log_commit(position: Point<Pixels>, availability: Availability) -> Self {
+        const RULE: Item = Changed(FileAction::Rule);
+        let items: &'static [Item] = if availability.graph.count > 1 {
+            &[
+                LogCompare,
+                RULE,
+                LogPick,
+                LogRevert,
+                RULE,
+                CopyHash,
+                CopyMessage,
+            ]
+        } else {
+            &[
+                LogAt,
+                RULE,
+                LogPick,
+                LogRevert,
+                LogReset,
+                LogRebase,
+                LogUndo,
+                RULE,
+                LogPush,
+                LogBranch,
+                LogTag,
+                RULE,
+                CopyHash,
+                CopyMessage,
+            ]
+        };
+        Self {
+            scroll: Default::default(),
+            section: None,
+            position,
+            items,
+            selected: items.iter().position(|i| i.enabled(availability)),
+        }
+    }
+
     pub(super) fn for_log_file(position: Point<Pixels>, state: FileState) -> Self {
         const ITEMS: [Item; FileAction::MENU.len()] = {
             let mut list = [Changed(FileAction::Rule); FileAction::MENU.len()];
@@ -329,9 +411,20 @@ pub(super) fn bind_keys(cx: &mut App) {
 }
 
 fn file_bindings() -> Vec<KeyBinding> {
+    let graph = Some("Inspector > (InspectorGraph && !MenuOpen)");
     let files = Some("Inspector > InspectorFiles");
     let list = Some("Inspector > (InspectorFiles && !MenuOpen)");
     let mut keys = vec![
+        KeyBinding::new("shift-f10", workflow::FilePopup, graph),
+        KeyBinding::new("menu", workflow::FilePopup, graph),
+        KeyBinding::new("ctrl-c", Run(CopyHash), graph),
+        KeyBinding::new("ctrl-l", Run(LogAt), graph),
+        KeyBinding::new("ctrl-r", Run(LogReset), graph),
+        KeyBinding::new("up", LogSelectPrev, graph),
+        KeyBinding::new("ctrl-a", LogSelectAll, graph),
+        KeyBinding::new("down", LogSelectNext, graph),
+        KeyBinding::new("shift-down", LogExtendNext, graph),
+        KeyBinding::new("shift-up", LogExtendPrev, graph),
         KeyBinding::new("shift-f10", workflow::FilePopup, files),
         KeyBinding::new("menu", workflow::FilePopup, files),
         KeyBinding::new("up", workflow::PreviousFile, list),
@@ -383,6 +476,7 @@ fn sections(kind: WindowKind) -> [(&'static str, &'static [Item]); 5] {
                     RULE,
                     Changed(File::Patch),
                     RULE,
+                    Reload,
                     Close,
                 ],
             ),
@@ -417,6 +511,7 @@ fn sections(kind: WindowKind) -> [(&'static str, &'static [Item]); 5] {
                 tr!(WORKFLOW_GO_TO),
                 &[
                     FindCommit,
+                    LogWorking,
                     Changed(File::Log),
                     Changed(File::Blame),
                     Changed(File::History),
@@ -478,7 +573,18 @@ fn sections(kind: WindowKind) -> [(&'static str, &'static [Item]); 5] {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(super) struct GraphState {
+    pub(super) count: usize,
+    pub(super) active: bool,
+    pub(super) pick: bool,
+    pub(super) write: bool,
+    pub(super) undo: bool,
+    pub(super) batch_merge: bool,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct Availability {
+    pub(super) graph: GraphState,
     pub(super) file: Option<FileState>,
     pub(super) log: bool,
     pub(super) has_commit: bool,
@@ -590,13 +696,23 @@ pub(super) fn with_menu<T: MenuHost>(
             continue;
         }
         let (name, hint) = item.caption();
+        let count = availability.graph.count;
+        let name: gpui::SharedString = match item {
+            LogPick if count > 1 => {
+                tr_format!(CherryPickDialogCherryPickSelectedCommitsAction, count).into()
+            }
+            LogRevert if count > 1 => {
+                tr_format!(CherryPickDialogRevertSelectedCommitsAction, count).into()
+            }
+            _ => name.into(),
+        };
         let id = ("window-command", offset);
         if !item.enabled(availability) {
-            menu = menu.child(commands::disabled_item(id, name.into(), hint, false));
+            menu = menu.child(commands::disabled_item(id, name, hint, false));
             continue;
         }
         menu = menu.child(
-            shortcut_row(id, name.into(), hint)
+            shortcut_row(id, name, hint)
                 .when(popup.selected == Some(offset), |s| {
                     s.bg(rgb(theme().active))
                 })
@@ -672,6 +788,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn graph_commands_require_the_right_selection_and_worktree() {
+        let mut a = Availability {
+            has_commit: true,
+            graph: GraphState {
+                count: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(CopyHash.enabled(a) && LogAt.enabled(a));
+        for item in [
+            LogWorking, LogCompare, LogPick, LogRevert, LogBranch, LogPush, LogReset, LogTag,
+            LogRebase, LogUndo,
+        ] {
+            assert!(!item.enabled(a));
+        }
+        a.graph.active = true;
+        a.graph.write = true;
+        a.graph.pick = true;
+        assert!(LogReset.enabled(a) && LogTag.enabled(a));
+        assert!(!LogUndo.enabled(a));
+        a.graph.count = 2;
+        assert!(!LogReset.enabled(a) && !LogAt.enabled(a));
+        assert!(LogCompare.enabled(a) && LogPick.enabled(a));
+        a.graph.batch_merge = true;
+        assert!(!LogPick.enabled(a) && !LogRevert.enabled(a));
+        let menu = Popup::for_log_commit(Default::default(), a);
+        assert_eq!(menu.items[menu.selected.unwrap()], LogCompare);
     }
 
     #[test]
@@ -779,7 +926,8 @@ mod tests {
             .iter()
             .flat_map(|(_, items)| items.iter().copied())
             .collect();
-        for command in [Save, Reload, Undo, Redo, Cut, Paste, TakeLeft, TakeRight] {
+        assert!(all.contains(&Reload));
+        for command in [Save, Undo, Redo, Cut, Paste, TakeLeft, TakeRight] {
             assert!(!all.contains(&command));
         }
         let empty = Availability {

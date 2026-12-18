@@ -1276,6 +1276,14 @@ impl DesktopView {
         };
         div()
             .key_context("CommitLog")
+            .on_action(cx.listener(|v, _: &super::DiffCopy, _, cx| {
+                if v.overlay.is_none() && !v.workspace.selected_commits.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        v.workspace.selected_commits.join("\n"),
+                    ));
+                    cx.stop_propagation();
+                }
+            }))
             .track_focus(&self.log_focus)
             .on_action(cx.listener(|view, _: &LogSelectPrev, _, cx| {
                 view.move_commit_selection(-1, false, cx);
@@ -3982,7 +3990,7 @@ fn middle_truncate_branch(name: &str, max_chars: usize) -> String {
 
 /// Compact ref badge for single-line commit log rows: middle-truncates long names so the
 /// distinguishing trailing part stays visible without starving the commit subject.
-fn ref_pill_compact(reference: &CommitRef) -> Div {
+pub(super) fn ref_pill_compact(reference: &CommitRef) -> Div {
     match reference.kind {
         CommitRefKind::Head => pill(
             format!("● {}", middle_truncate_branch(&reference.name, 24)),

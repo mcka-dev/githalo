@@ -42,6 +42,12 @@ On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields a
 
 Open **Window → Open Log Window**. Press **F10** or click a menu heading, then move the pointer across headings to switch menus. Use the arrow keys to navigate, **Enter** to run a command, and **Esc** to dismiss the menu.
 
+In the main graph or Journal, right-click a selection and choose **Log** to open it in a separate window. In the repository log, click a branch or tag to view its history. Use the checkboxes or **Ctrl+click** to combine histories. **All Branches** clears the filter. **Load earlier** expands the loaded history. **F5** refreshes this window and restores the selection by commit ID when possible.
+
+- **Ctrl+click** a second commit to compare the lower revision with the upper revision in the separate window. In the main graph, select two commits and choose **Compare**.
+- **Shift+click** or **Shift+Up/Down** selects a range of visible commits. **Ctrl+A** selects all filtered rows when the graph has focus.
+- **Shift+F10** opens the selected commit's menu. **Ctrl+C** copies the selected hashes. Write operations open dialogs in the main window and require the same active worktree.
+
 Use **Go To → Search Commit Log…** to filter the loaded commits by subject, author, or hash. **Edit → Copy Commit Hash** copies the selected commit ID. Select a changed file to use **File → Open Repository Version**, **File → Create Patch…**, or **View → Compare with Local**. **Ctrl+F** focuses the top search box. It first searches the displayed diff. If the diff has no matches, **Log** beside the counter means that the arrows now navigate matching commit subjects, authors, or hashes in the filtered, loaded history. The lower field filters commits independently.
 
 In Log Graph, Compare, and Index Editor, use **Aa** to match case or enter `:42` to jump to line 42. The counter shows the current match and total. **0/3** means there are three results and none is selected. Use the up and down buttons, **Shift+Enter** and **Enter** in the search box, or **Shift+F3** and **F3** to cycle through results. In editing mode the search follows the active pane.
