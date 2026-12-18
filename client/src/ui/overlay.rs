@@ -3264,7 +3264,7 @@ impl DesktopView {
     }
 }
 
-fn menu_panel(id: &'static str, width: Pixels, height: Pixels) -> gpui::Stateful<gpui::Div> {
+pub(super) fn menu_panel(id: &'static str, width: Pixels, height: Pixels) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(Role::Menu)

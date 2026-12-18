@@ -13,6 +13,9 @@ use gpui::{
 
 use super::components::{Icon, icon, icon_button, theme};
 
+mod edit_menu;
+use edit_menu::{EditCommand, EditMenu};
+
 actions!(
     text_field,
     [
@@ -41,12 +44,18 @@ actions!(
         Paste,
         Undo,
         Redo,
+        OpenEditMenu,
+        CloseEditMenu,
+        PreviousEditCommand,
+        NextEditCommand,
+        InvokeEditCommand,
     ]
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
     const CONTEXT: Option<&str> = Some("TextField");
     const MULTILINE: Option<&str> = Some("TextField && multiline");
+    const MENU: Option<&str> = Some("TextField && TextFieldMenu");
     let (
         select_all,
         cut,
@@ -123,6 +132,12 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(paste, Paste, CONTEXT),
         KeyBinding::new(undo, Undo, CONTEXT),
         KeyBinding::new(redo, Redo, CONTEXT),
+        KeyBinding::new("shift-f10", OpenEditMenu, CONTEXT),
+        KeyBinding::new("menu", OpenEditMenu, CONTEXT),
+        KeyBinding::new("escape", CloseEditMenu, MENU),
+        KeyBinding::new("up", PreviousEditCommand, MENU),
+        KeyBinding::new("down", NextEditCommand, MENU),
+        KeyBinding::new("enter", InvokeEditCommand, MENU),
     ];
     if !cfg!(target_os = "macos") {
         bindings.push(KeyBinding::new("ctrl-y", Redo, CONTEXT));
@@ -174,6 +189,7 @@ pub(super) struct TextField {
     marked: Option<Range<usize>>,
     layout: Option<FieldLayout>,
     dragging: bool,
+    edit_menu: Option<EditMenu>,
     /// 多行模式下由鼠标滚轮控制的垂直滚动偏移。
     scroll_y: Pixels,
     /// 为 true 时下一帧 layout 将光标自动滚入视口；滚轮滚动时保持 false 防止被弹回。
@@ -220,6 +236,7 @@ impl TextField {
             marked: None,
             layout: None,
             dragging: false,
+            edit_menu: None,
             scroll_y: px(0.),
             follow_caret: true,
             undo_stack: Vec::new(),
@@ -297,6 +314,7 @@ impl TextField {
         self.caret = len;
         self.marked = None;
         self.layout = None;
+        self.edit_menu = None;
         self.scroll_y = px(0.);
         self.follow_caret = true;
         self.undo_stack.clear();
@@ -512,6 +530,7 @@ impl TextField {
     }
 
     fn move_caret(&mut self, target: usize, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        self.edit_menu = None;
         if !extend {
             self.anchor = target;
         }
@@ -623,12 +642,7 @@ impl TextField {
         }
     }
 
-    fn scroll_wheel(
-        &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
             return;
         }
@@ -794,6 +808,7 @@ impl EntityInputHandler for TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_edit_menu(cx);
         let target = range
             .map(|range| self.byte_range(range))
             .or_else(|| self.marked.clone())
@@ -1119,7 +1134,9 @@ impl Render for TextField {
             }))
             .rounded(px(4.))
             .cursor(CursorStyle::IBeam)
-            .key_context(if self.multiline {
+            .key_context(if self.edit_menu.is_some() {
+                "TextField TextFieldMenu"
+            } else if self.multiline {
                 "TextField multiline"
             } else {
                 "TextField"
@@ -1130,6 +1147,10 @@ impl Render for TextField {
             .track_focus(&self.focus)
             .tab_index(0)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::open_edit_menu_at_pointer),
+            )
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_up(
@@ -1141,7 +1162,9 @@ impl Render for TextField {
                 cx.listener(|field, _, _, _| field.dragging = false),
             )
             .on_action(cx.listener(|field, _: &Backspace, w, cx| field.delete(false, w, cx)))
-            .on_action(cx.listener(|field, _: &DeleteForward, w, cx| field.delete(true, w, cx)))
+            .on_action(cx.listener(|field, _: &DeleteForward, w, cx| {
+                field.run_edit_command(EditCommand::Delete, w, cx)
+            }))
             .on_action(cx.listener(|field, _: &Left, w, cx| field.step(false, false, w, cx)))
             .on_action(cx.listener(|field, _: &Right, w, cx| field.step(true, false, w, cx)))
             .on_action(cx.listener(|field, _: &SelectLeft, w, cx| field.step(false, true, w, cx)))
@@ -1188,27 +1211,45 @@ impl Render for TextField {
                 }
             }))
             .on_action(cx.listener(|field, _: &SelectAll, w, cx| {
-                field.anchor = 0;
-                field.move_caret(field.text.len(), true, w, cx);
+                field.run_edit_command(EditCommand::SelectAll, w, cx)
             }))
-            .on_action(cx.listener(|field, _: &Copy, _, cx| field.copy(cx)))
-            .on_action(cx.listener(|field, _: &Cut, w, cx| {
-                if !field.selection().is_empty() {
-                    field.copy(cx);
-                    field.replace_text_in_range(None, "", w, cx);
-                }
+            .on_action(cx.listener(|field, _: &Copy, w, cx| {
+                field.run_edit_command(EditCommand::Copy, w, cx)
             }))
+            .on_action(
+                cx.listener(|field, _: &Cut, w, cx| {
+                    field.run_edit_command(EditCommand::Cut, w, cx)
+                }),
+            )
             .on_action(cx.listener(|field, _: &Paste, w, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    field.replace_text_in_range(None, &text, w, cx);
-                }
+                field.run_edit_command(EditCommand::Paste, w, cx)
             }))
-            .on_action(cx.listener(|field, _: &Undo, w, cx| field.undo(w, cx)))
-            .on_action(cx.listener(|field, _: &Redo, w, cx| field.redo(w, cx)))
+            .on_action(cx.listener(|field, _: &Undo, w, cx| {
+                field.run_edit_command(EditCommand::Undo, w, cx)
+            }))
+            .on_action(cx.listener(|field, _: &Redo, w, cx| {
+                field.run_edit_command(EditCommand::Redo, w, cx)
+            }))
+            .on_action(
+                cx.listener(|field, _: &OpenEditMenu, w, cx| field.open_edit_menu_at_caret(w, cx)),
+            )
+            .on_action(cx.listener(|field, _: &CloseEditMenu, _, cx| field.close_edit_menu(cx)))
+            .on_action(
+                cx.listener(|field, _: &PreviousEditCommand, _, cx| {
+                    field.step_edit_menu(false, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|field, _: &NextEditCommand, _, cx| field.step_edit_menu(true, cx)),
+            )
+            .on_action(cx.listener(|field, _: &InvokeEditCommand, w, cx| {
+                field.invoke_selected_edit_command(w, cx)
+            }))
             .when(self.search, |field| {
                 field.gap(px(5.)).child(icon(Icon::Search, theme().subtle))
             })
-            .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()));
+            .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()))
+            .children(self.render_edit_menu(window, cx));
         if !self.search {
             return input.into_any_element();
         }
