@@ -2089,13 +2089,10 @@ impl DesktopView {
         let p_markers = path.to_path_buf();
 
         let mut items = vec![
-            menu_item(
+            super::overlay::marked_menu_item(
                 "gutter-blame",
-                if blame_on {
-                    tr!(EDITOR_ANNOTATE_GIT_BLAME)
-                } else {
-                    tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR)
-                },
+                tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR),
+                blame_on,
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -2152,13 +2149,10 @@ impl DesktopView {
         ));
 
         items.push(menu_rule());
-        items.push(menu_item(
+        items.push(super::overlay::marked_menu_item(
             "gutter-soft-wrap",
-            if soft_wrap {
-                tr!(EDITOR_SOFT_WRAP)
-            } else {
-                tr!(EDITOR_SOFT_WRAP_EDITOR)
-            },
+            tr!(EDITOR_SOFT_WRAP_EDITOR),
+            soft_wrap,
             None,
             cx,
             move |view, _, window, cx| {
@@ -2171,13 +2165,10 @@ impl DesktopView {
                 }
             },
         ));
-        items.push(menu_item(
+        items.push(super::overlay::marked_menu_item(
             "gutter-show-lines",
-            if show_lines {
-                tr!(EDITOR_SHOW_LINE_NUMBERS)
-            } else {
-                tr!(EDITOR_SHOW_LINE_NUMBERS_EDITOR)
-            },
+            tr!(EDITOR_SHOW_LINE_NUMBERS_EDITOR),
+            show_lines,
             None,
             cx,
             move |view, _, window, cx| {
@@ -2190,13 +2181,10 @@ impl DesktopView {
                 }
             },
         ));
-        items.push(menu_item(
+        items.push(super::overlay::marked_menu_item(
             "gutter-show-markers",
-            if show_markers {
-                tr!(EDITOR_SHOW_GIT_GUTTER_MARKERS)
-            } else {
-                tr!(EDITOR_SHOW_GIT_GUTTER_MARKERS_EDITOR)
-            },
+            tr!(EDITOR_SHOW_GIT_GUTTER_MARKERS_EDITOR),
+            show_markers,
             None,
             cx,
             move |view, _, window, cx| {

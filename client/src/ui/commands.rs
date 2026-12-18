@@ -937,13 +937,12 @@ pub(super) fn disabled_item(
     hint: &'static str,
     unsupported: bool,
 ) -> AnyElement {
-    div()
+    super::overlay::menu_row(false)
         .id(id)
         .role(Role::MenuItem)
         .aria_label(label.clone())
         .aria_disabled(true)
         .min_h(px(27.))
-        .px(px(8.))
         .flex()
         .items_center()
         .justify_between()
@@ -958,7 +957,7 @@ pub(super) fn disabled_item(
             .to_owned(),
         ))
         .child(label)
-        .child(div().text_size(px(11.)).child(hint))
+        .child(div().flex_shrink_0().text_size(px(11.)).child(hint))
         .into_any_element()
 }
 

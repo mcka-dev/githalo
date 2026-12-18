@@ -340,20 +340,6 @@ fn ctx_item(
         } else {
             theme().subtle
         })))
-        .when_some(checked, |row, is_checked| {
-            row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(if is_checked {
-                        theme().brand_text
-                    } else {
-                        theme().subtle
-                    }))
-                    .child(if is_checked { "✓" } else { "" }),
-            )
-        })
         .when_some(shortcut, |row, key| {
             row.child(
                 div()
@@ -364,15 +350,15 @@ fn ctx_item(
             )
         });
 
-    let mut row = div()
+    let mut row = super::overlay::menu_row(checked.unwrap_or(false))
         .id(id)
         .role(Role::MenuItem)
+        .when_some(checked, |row, value| row.aria_toggled(value.into()))
         .aria_label(label)
         .flex()
         .flex_col()
         .justify_center()
         .min_h(px(26.))
-        .px(px(8.))
         .py(px(3.))
         .rounded(px(4.))
         .child(title_row)

@@ -278,7 +278,7 @@ impl DesktopView {
             .w(width)
             .flex()
             .flex_col()
-            .p(px(7.))
+            .p(px(if repositories { 7. } else { 4. }))
             .gap(px(4.))
             .bg(rgb(theme().popup))
             .border_1()
@@ -474,31 +474,33 @@ impl DesktopView {
     ) -> AnyElement {
         let command = entry.command();
         let scope = self.workspace.selected;
-        let row = div()
-            .id(("toolbar-row", index))
-            .role(match entry {
-                PickerRow::Repository(_) => Role::ListBoxOption,
-                PickerRow::Action { .. } => Role::MenuItem,
-            })
-            .aria_selected(selected)
-            .h(height)
-            .w_full()
-            .min_w_0()
-            .px(px(8.))
-            .gap(px(7.))
-            .flex()
-            .items_center()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .when(selected, |r| {
-                r.bg(rgb(theme().active)).aria_active_descendant()
-            })
-            .selectable_button_feedback(selected)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if scope == view.workspace.selected {
-                    view.run_toolbar_action(command, window, cx);
-                }
-            }));
+        let row = match entry {
+            PickerRow::Repository(_) => div().px(px(8.)),
+            PickerRow::Action { .. } => super::overlay::menu_row(false),
+        }
+        .id(("toolbar-row", index))
+        .role(match entry {
+            PickerRow::Repository(_) => Role::ListBoxOption,
+            PickerRow::Action { .. } => Role::MenuItem,
+        })
+        .aria_selected(selected)
+        .h(height)
+        .w_full()
+        .min_w_0()
+        .gap(px(7.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .when(selected, |r| {
+            r.bg(rgb(theme().active)).aria_active_descendant()
+        })
+        .selectable_button_feedback(selected)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if scope == view.workspace.selected {
+                view.run_toolbar_action(command, window, cx);
+            }
+        }));
         match entry {
             PickerRow::Repository(id) => {
                 let Some(repo) = self.workspace.repo(*id) else {
@@ -588,7 +590,7 @@ impl DesktopView {
                 ..
             } => row
                 .aria_label(label.clone())
-                .child(icon(*symbol, theme().muted))
+                .child(super::overlay::menu_indicator().child(icon(*symbol, theme().muted)))
                 .child(elide(label.clone()).flex_1())
                 .when(!shortcut.is_empty(), |r| {
                     r.child(
@@ -604,8 +606,7 @@ impl DesktopView {
 }
 
 fn section_label(label: &str) -> Div {
-    div()
-        .px(px(8.))
+    super::overlay::menu_row(false)
         .pt(px(5.))
         .pb(px(1.))
         .text_size(rems(0.70))

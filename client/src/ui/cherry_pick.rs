@@ -265,12 +265,11 @@ impl DesktopView {
                 tr!(CHERRY_PICK_DIALOG_REPOSITORY_CURRENTLY_BUSY)
             };
             items.push(
-                div()
+                super::overlay::menu_row(false)
                     .flex()
                     .flex_col()
                     .min_h(px(27.))
                     .justify_center()
-                    .px(px(8.))
                     .py(px(3.))
                     .text_color(rgb(theme().subtle))
                     .child("Cherry-pick / Revert / Reset")
@@ -572,12 +571,11 @@ impl DesktopView {
                 tr!(CHERRY_PICK_DIALOG_REPOSITORY_CURRENTLY_BUSY)
             };
             items.push(
-                div()
+                super::overlay::menu_row(false)
                     .flex()
                     .flex_col()
                     .min_h(px(27.))
                     .justify_center()
-                    .px(px(8.))
                     .py(px(3.))
                     .text_color(rgb(theme().subtle))
                     .child(tr!(CHERRY_PICK_DIALOG_BATCH_CHERRY_PICK_REVERT))

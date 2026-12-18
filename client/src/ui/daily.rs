@@ -3980,22 +3980,26 @@ impl DesktopView {
         .into_iter()
         .enumerate()
         .map(|(i, kind)| {
-            let mut label = WorkingFilter {
+            let label = WorkingFilter {
                 kind: kind.clone(),
                 ..Default::default()
             }
             .label();
-            if self.daily_ui.filter.kind == kind {
-                label.insert_str(0, "✓ ");
-            }
-            menu_item(("working-state", i), label, None, cx, move |v, _, w, cx| {
-                v.close_overlay(w, cx);
-                if v.daily_ui.filter.kind != kind {
-                    v.daily_ui.filter.kind = kind.clone();
-                    v.filter_working_files(v.daily_ui.filter.path.clone(), cx);
-                }
-                v.working_focus.focus(w, cx);
-            })
+            super::overlay::marked_menu_item(
+                ("working-state", i),
+                label,
+                self.daily_ui.filter.kind == kind,
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    if v.daily_ui.filter.kind != kind {
+                        v.daily_ui.filter.kind = kind.clone();
+                        v.filter_working_files(v.daily_ui.filter.path.clone(), cx);
+                    }
+                    v.working_focus.focus(w, cx);
+                },
+            )
         })
         .collect()
     }
@@ -4004,13 +4008,10 @@ impl DesktopView {
         let group_by_dir = self.commit_group_by_dir;
         let staging_view = self.commit_staging_view;
         vec![
-            menu_item(
+            super::overlay::marked_menu_item(
                 "cv-group-dir",
-                if group_by_dir {
-                    tr!(COMMIT_GROUP_DIRECTORY)
-                } else {
-                    tr!(COMMIT_GROUP_DIRECTORY_COMMIT)
-                },
+                tr!(COMMIT_GROUP_DIRECTORY_COMMIT),
+                group_by_dir,
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -4021,13 +4022,10 @@ impl DesktopView {
                 },
             ),
             menu_rule(),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "cv-mode-changes",
-                if !staging_view {
-                    tr!(COMMIT_CHANGES_UNVERSIONED_TREE)
-                } else {
-                    tr!(COMMIT_CHANGES_UNVERSIONED_TREE_COMMIT)
-                },
+                tr!(COMMIT_CHANGES_UNVERSIONED_TREE_COMMIT),
+                !staging_view,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -4037,13 +4035,10 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "cv-mode-staging",
-                if staging_view {
-                    tr!(COMMIT_STAGED_UNSTAGED_VIEW)
-                } else {
-                    tr!(COMMIT_STAGED_UNSTAGED_VIEW_COMMIT)
-                },
+                tr!(COMMIT_STAGED_UNSTAGED_VIEW_COMMIT),
+                staging_view,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -4129,13 +4124,10 @@ impl DesktopView {
                 },
             ),
             menu_rule(),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "co-review",
-                if review {
-                    tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT)
-                } else {
-                    tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT_COMMIT)
-                },
+                tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT_COMMIT),
+                review,
                 Some(tr!(COMMIT_WHEN_OFF_COMMIT_OR_ENTER_COMMITS_IMMEDIATELY).to_owned()),
                 cx,
                 move |view, _, window, cx| {
@@ -4145,13 +4137,10 @@ impl DesktopView {
                 },
             ),
             menu_rule(),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "co-signoff",
-                if sign_off {
-                    tr!(COMMIT_ADD_SIGNED_OFF)
-                } else {
-                    tr!(COMMIT_ADD_SIGNED_OFF_COMMIT)
-                },
+                tr!(COMMIT_ADD_SIGNED_OFF_COMMIT),
+                sign_off,
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -4160,13 +4149,10 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "co-no-verify",
-                if no_verify {
-                    tr!(COMMIT_SKIP_CHECKS_NO_VERIFY)
-                } else {
-                    tr!(COMMIT_SKIP_CHECKS_NO_VERIFY_COMMIT)
-                },
+                tr!(COMMIT_SKIP_CHECKS_NO_VERIFY_COMMIT),
+                no_verify,
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -4176,13 +4162,10 @@ impl DesktopView {
                 },
             ),
             menu_rule(),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "co-conventional",
-                if conv {
-                    tr!(COMMIT_SHOW_CONVENTIONAL_COMMIT_PREFIXES)
-                } else {
-                    tr!(COMMIT_SHOW_CONVENTIONAL_COMMIT_PREFIXES_COMMIT)
-                },
+                tr!(COMMIT_SHOW_CONVENTIONAL_COMMIT_PREFIXES_COMMIT),
+                conv,
                 None,
                 cx,
                 move |view, _, window, cx| {

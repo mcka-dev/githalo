@@ -671,20 +671,17 @@ pub(super) fn application_items(
                     disabled: false,
                     ..
                 } => {
-                    let label = if *checked {
-                        format!("✓ {name}").into()
-                    } else {
-                        name.clone()
-                    };
+                    let label = name.clone();
                     if let Some(cmd) = action.as_any().downcast_ref::<Invoke>() {
                         return Some(view.application_command(label, cmd.0, cx));
                     }
                     let hint = app_menu::shortcut_hint(action.as_ref(), view.workflow_keys);
                     let action = action.boxed_clone();
-                    Some(branches::menu_item_shortcut(
+                    Some(branches::marked_menu_item_shortcut(
                         id,
                         label,
                         hint,
+                        *checked,
                         cx,
                         move |v, _, w, cx| {
                             v.close_overlay(w, cx);
@@ -723,7 +720,7 @@ fn application_submenu_item(
     div()
         .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
         .child(
-            div()
+            overlay::menu_row(false)
                 .id(("app-command", entry))
                 .role(Role::MenuItem)
                 .aria_label(title.clone())
@@ -734,7 +731,6 @@ fn application_submenu_item(
                 .justify_between()
                 .gap(px(14.))
                 .min_h(px(27.))
-                .px(px(8.))
                 .py(px(4.))
                 .rounded(px(4.))
                 .when(expanded, |row| row.bg(rgb(theme().active)))
