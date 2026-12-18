@@ -1271,7 +1271,7 @@ impl DesktopView {
                                     } else {
                                         theme().panel
                                     }))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
+                                    .button_feedback()
                                     .text_color(rgb(if is_hard && selected {
                                         theme().error
                                     } else {
@@ -1697,7 +1697,7 @@ impl DesktopView {
                                     } else {
                                         theme().panel
                                     }))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
+                                    .selectable_button_feedback(selected)
                                     .child(item.label())
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         if let Some(Overlay::Dialog(Dialog::Merge(form))) =
@@ -2037,6 +2037,7 @@ impl DesktopView {
                 div()
                     .id("checkout-branch-at")
                     .role(Role::CheckBox)
+                    .selectable_button_feedback(form.checkout)
                     .aria_label(tr!(REPOSITORY_CHECKOUT_AFTER_CREATION))
                     .aria_toggled(if form.checkout {
                         Toggled::True
@@ -2213,7 +2214,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(4.))
                     .py(px(3.))
-                    .hover(|row| row.bg(rgb(theme().hover)))
+                    .button_feedback()
                     .child(check_indicator(force))
                     .child(
                         div()

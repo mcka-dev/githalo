@@ -1,4 +1,4 @@
-use super::components::theme;
+use super::components::{ButtonFeedback, theme};
 use super::overlay::{menu_panel, menu_rule};
 use githalo::tr;
 use gpui::{
@@ -229,7 +229,7 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
                         row.bg(rgb(theme().active))
                     })
                     .when(enabled, |row| {
-                        row.hover(|row| row.bg(rgb(theme().active)))
+                        row.selectable_button_feedback(menu.selected == Some(command))
                             .on_hover(cx.listener(move |field, hovered: &bool, _, cx| {
                                 if *hovered {
                                     field.highlight_edit_command(command, cx);

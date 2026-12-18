@@ -831,6 +831,7 @@ impl DesktopView {
                 div()
                     .id("wt-switch-after-toggle")
                     .role(Role::CheckBox)
+                    .selectable_button_feedback(form.switch_after)
                     .aria_label(tr!(WORKTREE_SWITCH_NEW_WORKTREE_IMMEDIATELY))
                     .aria_toggled(if form.switch_after {
                         Toggled::True
@@ -856,6 +857,7 @@ impl DesktopView {
                 div()
                     .id("wt-pin-board-toggle")
                     .role(Role::CheckBox)
+                    .selectable_button_feedback(form.register_in_board)
                     .aria_label(tr!(WORKTREE_PIN_REPOSITORY_BOARD_WORKTREE))
                     .aria_toggled(if form.register_in_board {
                         Toggled::True
@@ -1108,6 +1110,7 @@ impl DesktopView {
                     div()
                         .id("wt-remove-delete-branch")
                         .role(Role::CheckBox)
+                        .selectable_button_feedback(form.delete_branch)
                         .aria_label(delete_label.clone())
                         .aria_toggled(if form.delete_branch {
                             Toggled::True
@@ -1137,6 +1140,7 @@ impl DesktopView {
                         div()
                             .id("wt-remove-force-branch")
                             .role(Role::CheckBox)
+                            .button_feedback_for(ButtonTone::Danger)
                             .aria_label(tr!(WORKTREE_FORCE_DELETE_UNMERGED_BRANCH_D))
                             .aria_toggled(if form.force_delete_branch {
                                 Toggled::True
@@ -1168,6 +1172,7 @@ impl DesktopView {
                     div()
                         .id("wt-remove-force-dir")
                         .role(Role::CheckBox)
+                        .button_feedback_for(ButtonTone::Danger)
                         .aria_label(tr!(WORKTREE_FORCE_REMOVE_DISCARD_UNCOMMITTED_CHANGES))
                         .aria_toggled(if form.force_remove {
                             Toggled::True
@@ -1559,7 +1564,7 @@ impl DesktopView {
                                 } else {
                                     theme().panel
                                 }))
-                                .hover(|s| s.bg(rgb(theme().hover)))
+                                .selectable_button_feedback(selected)
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.5))
@@ -1702,7 +1707,7 @@ impl DesktopView {
                                     .bg(rgb(theme().panel))
                                     .border_1()
                                     .border_color(rgb(theme().border))
-                                    .hover(|row| row.bg(rgb(theme().hover)))
+                                    .button_feedback()
                                     .child(check_indicator(autostash))
                                     .child(
                                         div()
@@ -2150,12 +2155,13 @@ fn render_worktree_row(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
                 .tooltip(tooltip(dirty_tip))
-                .hover(|s| s.border_color(rgb(theme().brand)))
                 .when(clickable, |badge| {
-                    badge.on_click(cx.listener(move |view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.select_linked_worktree(Some(dirty_path.clone()), true, window, cx);
-                    }))
+                    badge
+                        .button_feedback()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.select_linked_worktree(Some(dirty_path.clone()), true, window, cx);
+                        }))
                 })
                 .child(
                     div()
@@ -2196,7 +2202,7 @@ fn render_worktree_row(
                     .when(sync_clickable, |badge| {
                         badge
                             .cursor_pointer()
-                            .hover(|s| s.border_color(rgb(theme().brand)))
+                            .button_feedback()
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.open_sync_worktree_for(sync_path.clone(), window, cx);

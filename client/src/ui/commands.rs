@@ -581,7 +581,7 @@ impl DesktopView {
                     button = button
                         .tab_index(0)
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .focus_visible(|s| s.bg(rgb(theme().active)))
                         .on_click(cx.listener(move |v, _, w, cx| v.run_workflow(command, w, cx)));
                 } else {
@@ -600,7 +600,7 @@ impl DesktopView {
                             .h_full()
                             .items_center()
                             .rounded(px(4.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .button_feedback()
                             .focus_visible(|s| s.bg(rgb(theme().active)))
                             .child(icon_sized(Icon::ChevronDown, theme().subtle, 12.))
                             .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {

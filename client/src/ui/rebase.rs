@@ -624,7 +624,7 @@ impl DesktopView {
                             .rounded(px(4.))
                             .px(px(4.))
                             .py(px(3.))
-                            .hover(|row| row.bg(rgb(theme().hover)))
+                            .button_feedback()
                             .child(check_indicator(autostash))
                             .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -898,7 +898,7 @@ impl DesktopView {
                         .rounded(px(4.))
                         .px(px(4.))
                         .py(px(3.))
-                        .hover(|row| row.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .child(check_indicator(autostash))
                         .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
                         .on_click(cx.listener(|view, _, _, cx| {

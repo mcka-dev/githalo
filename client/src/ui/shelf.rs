@@ -431,6 +431,7 @@ impl DesktopView {
                                                 div()
                                                     .id(("restore-shelf-file", idx))
                                                     .role(Role::CheckBox)
+                                                    .selectable_button_feedback(checked)
                                                     .aria_label(format!(
                                                         "{} {}",
                                                         tr!(SHELF_PANEL_RESTORE_FILE),
@@ -985,7 +986,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(4.))
                     .py(px(3.))
-                    .hover(|r| r.bg(rgb(theme().hover)))
+                    .button_feedback()
                     .child(check_indicator(form.keep_local))
                     .child(tr!(SHELF_PANEL_SAVE_PATCH_COPY_ONLY_KEEP_LOCAL_WORKING))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1092,7 +1093,7 @@ impl DesktopView {
                         .rounded(px(4.))
                         .px(px(4.))
                         .py(px(3.))
-                        .hover(|r| r.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .child(check_indicator(keep_entry))
                         .child(tr!(SHELF_PANEL_KEEP_SHELF_ENTRY_AFTER_RESTORING))
                         .on_click(cx.listener(|view, _, _, cx| {

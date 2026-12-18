@@ -558,6 +558,7 @@ impl DesktopView {
                 div()
                     .id("checkout-new-branch")
                     .role(Role::CheckBox)
+                    .selectable_button_feedback(form.checkout)
                     .aria_label(tr!(REVIEW_SWITCH_AFTER_CREATION))
                     .aria_toggled(if form.checkout {
                         Toggled::True
@@ -718,7 +719,7 @@ impl DesktopView {
                             .px(px(8.))
                             .py(px(5.))
                             .rounded(px(4.))
-                            .hover(|s| s.bg(rgb(theme().active)))
+                            .button_feedback()
                             .text_size(px(12.))
                             .child(name.clone())
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1133,7 +1134,7 @@ impl DesktopView {
                                 .rounded(px(4.))
                                 .px(px(6.))
                                 .py(px(4.))
-                                .hover(|s| s.bg(rgb(theme().hover)))
+                                .button_feedback()
                                 .child(check_indicator(push_after))
                                 .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1467,6 +1468,7 @@ impl DesktopView {
                 div()
                     .id("sync-technical")
                     .role(Role::Button)
+                    .selectable_button_feedback(self.remote_details_expanded)
                     .aria_expanded(self.remote_details_expanded)
                     .aria_label(tr!(REVIEW_TECHNICAL_DETAILS))
                     .tab_index(0)
@@ -1579,13 +1581,7 @@ impl DesktopView {
                                         } else {
                                             FontWeight::NORMAL
                                         })
-                                        .hover(|s| {
-                                            s.bg(rgb(if selected {
-                                                theme().accent_bg
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
+                                        .selectable_button_feedback(selected)
                                         .child(item.label())
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(Overlay::Dialog(Dialog::GitReview {
@@ -1672,7 +1668,7 @@ impl DesktopView {
                             .rounded(px(4.))
                             .px(px(6.))
                             .py(px(4.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .button_feedback()
                             .child(check_indicator(force))
                             .child(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -1839,7 +1835,7 @@ impl DesktopView {
                         }))
                         .when(!is_selected, |el| {
                             el.cursor_pointer()
-                                .hover(|s| s.bg(rgb(theme().hover)))
+                                .selectable_button_feedback(is_selected)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.switch_remote_review_branch(next_ref.clone(), window, cx);
                                 }))

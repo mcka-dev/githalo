@@ -782,13 +782,7 @@ fn render_code_block(
                         .gap(px(4.))
                         .text_size(px(11.))
                         .text_color(rgb(if copied { t.brand_text } else { t.muted }))
-                        .hover(|s| {
-                            if copied {
-                                s
-                            } else {
-                                s.bg(rgb(t.hover)).text_color(rgb(t.text))
-                            }
-                        })
+                        .selectable_button_feedback(copied)
                         .child(if copied {
                             tr!(MARKDOWN_PREVIEW_COPIED)
                         } else {
@@ -1115,7 +1109,7 @@ fn render_image_block(
         .border_1()
         .border_color(rgb(t.border))
         .bg(rgb(t.card))
-        .hover(|s| s.bg(rgb(t.hover)).border_color(rgb(t.border_strong)))
+        .button_feedback()
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1245,8 +1239,8 @@ fn render_toc_panel(
                         })
                         .when(!is_active, |row| {
                             row.text_color(rgb(if entry.level <= 2 { t.text } else { t.muted }))
-                                .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
                         })
+                        .selectable_button_feedback(is_active)
                         .when(is_active, |row| row.child(selection_bar()))
                         .child(elide(title).text_size(px(11.8)))
                         .on_click(cx.listener(move |this, _, _, cx| {

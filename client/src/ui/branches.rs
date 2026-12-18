@@ -1252,13 +1252,7 @@ impl DesktopView {
                 .rounded(px(4.))
                 .when(active && enabled, |b| b.bg(rgb(theme().brand_bg)))
                 .when(enabled, |b| {
-                    b.tab_index(0).hover(move |s| {
-                        s.bg(rgb(if active {
-                            theme().brand_bg
-                        } else {
-                            theme().hover
-                        }))
-                    })
+                    b.tab_index(0).selectable_button_feedback(active)
                 })
                 .child(icon(kind, color))
         };
@@ -1470,7 +1464,7 @@ impl DesktopView {
                         .id("clear-only-favs")
                         .px(px(4.))
                         .rounded(px(3.))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .child("×")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.branches_only_favorites = false;
@@ -3061,6 +3055,7 @@ impl DesktopView {
                 div()
                     .id("checkout-rebase-autostash")
                     .role(Role::CheckBox)
+                    .selectable_button_feedback(autostash)
                     .aria_toggled(if autostash {
                         Toggled::True
                     } else {
@@ -3142,7 +3137,7 @@ pub(super) fn menu_item_shortcut(
         .items_center()
         .justify_between()
         .gap(px(14.))
-        .hover(|s| s.bg(rgb(theme().active)))
+        .button_feedback()
         .focus_visible(|s| s.bg(rgb(theme().active)))
         .child(div().text_color(rgb(theme().text)).child(label))
         .child(
@@ -3518,7 +3513,6 @@ fn render_branch_row(
                         format!("↓{behind}"),
                         tip,
                         (theme().accent_bg, theme().accent_border, theme().link),
-                        theme().brand,
                         writable,
                         target_branch_arg.clone(),
                         RemoteOperation::Pull,
@@ -3550,7 +3544,6 @@ fn render_branch_row(
                         format!("↑{ahead}"),
                         tip,
                         (theme().success_bg, theme().success_border, theme().success),
-                        theme().success,
                         writable,
                         target_branch_arg.clone(),
                         RemoteOperation::Push,
@@ -3749,7 +3742,6 @@ fn local_branch_sync_pill(
     label: String,
     tip: String,
     colors: (u32, u32, u32),
-    hover_border: u32,
     writable: bool,
     branch_ref: Option<OsString>,
     op: RemoteOperation,
@@ -3779,7 +3771,7 @@ fn local_branch_sync_pill(
         .text_color(rgb(fg))
         .when(writable, |el| {
             el.cursor_pointer()
-                .hover(move |s| s.border_color(rgb(hover_border)))
+                .button_feedback()
                 .on_click(window.listener_for(entity, move |view, _, window, cx| {
                     cx.stop_propagation();
                     view.prepare_remote_for_branch(op, branch_ref.clone(), window, cx);

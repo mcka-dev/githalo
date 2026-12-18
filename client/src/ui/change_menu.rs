@@ -383,7 +383,7 @@ fn ctx_item(
         let on_click = Rc::new(on_click);
         row = row
             .tab_index(0)
-            .hover(|s| s.bg(rgb(theme().active)))
+            .button_feedback()
             .focus_visible(|s| s.bg(rgb(theme().active)))
             .on_click(cx.listener(move |view, event, window, cx| {
                 cx.stop_propagation();
@@ -2331,13 +2331,7 @@ impl DesktopView {
                     } else {
                         theme().sidebar_bg
                     }))
-                    .hover(move |t| {
-                        t.bg(rgb(if is_active {
-                            theme().panel
-                        } else {
-                            theme().hover
-                        }))
-                    })
+                    .selectable_button_feedback(is_active)
                     .child(leading)
                     .child(
                         elide(tab.title.clone())
@@ -2361,7 +2355,7 @@ impl DesktopView {
                             .justify_center()
                             .text_size(px(11.))
                             .text_color(rgb(theme().subtle))
-                            .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                            .button_feedback()
                             .child("×")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 cx.stop_propagation();

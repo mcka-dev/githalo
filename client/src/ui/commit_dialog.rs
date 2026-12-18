@@ -555,7 +555,7 @@ impl DesktopView {
                                         } else {
                                             Toggled::False
                                         })
-                                        .hover(|row| row.bg(rgb(theme().hover)))
+                                        .button_feedback()
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(form) = view.commit_form_mut() {
                                                 form.selection.insert(path.clone(), !checked);
@@ -860,7 +860,7 @@ impl DesktopView {
                     .when(log.selected == Some(index), |row| {
                         row.bg(rgb(theme().active))
                     })
-                    .hover(|row| row.bg(rgb(theme().hover)))
+                    .selectable_button_feedback(log.selected == Some(index))
                     .when(filter.is_empty(), |row| {
                         row.child(super::graph::cell(log.graph.clone(), index, graph_width))
                     })

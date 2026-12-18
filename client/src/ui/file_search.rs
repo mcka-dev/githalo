@@ -282,7 +282,7 @@ impl DesktopView {
                         el.bg(rgb(theme().active))
                             .text_color(rgb(theme().brand_text))
                     })
-                    .hover(|s| s.border_color(rgb(theme().brand)))
+                    .selectable_button_feedback(include)
                     .focus_visible(|s| s.border_color(rgb(theme().link)))
                     .tooltip(tooltip(tr!(FILE_SEARCH_INCLUDE_HINT).into()))
                     .child(icon_sized(

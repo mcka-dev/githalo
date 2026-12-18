@@ -2472,13 +2472,7 @@ impl DesktopView {
                             } else {
                                 theme().card
                             }))
-                            .hover(|s| {
-                                s.border_color(rgb(if selected {
-                                    theme().brand
-                                } else {
-                                    theme().muted
-                                }))
-                            })
+                            .selectable_button_feedback(selected)
                             .child(
                                 div()
                                     .flex()
@@ -2564,7 +2558,7 @@ impl DesktopView {
                                     .bg(rgb(theme().danger_bg))
                                     .border_color(rgb(theme().danger_border))
                                     .text_color(rgb(theme().error))
-                                    .hover(|s| s.bg(rgb(theme().danger_hover)))
+                                    .button_feedback_for(ButtonTone::Danger)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                         if remove_repos {
@@ -2647,7 +2641,7 @@ impl DesktopView {
                                 .bg(rgb(theme().danger_bg))
                                 .border_color(rgb(theme().danger_border))
                                 .text_color(rgb(theme().error))
-                                .hover(|s| s.bg(rgb(theme().danger_hover)))
+                                .button_feedback_for(ButtonTone::Danger)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
                                     view.dispatch(Action::ClearGroup(group), cx);
@@ -2710,13 +2704,7 @@ impl DesktopView {
                                 } else {
                                     theme().card
                                 }))
-                                .hover(|s| {
-                                    s.border_color(rgb(if remove_nested {
-                                        theme().brand
-                                    } else {
-                                        theme().muted
-                                    }))
-                                })
+                                .selectable_button_feedback(remove_nested)
                                 .child(
                                     div()
                                         .flex()
@@ -3303,7 +3291,7 @@ pub(super) fn menu_item(
         .px(px(8.))
         .py(px(3.))
         .rounded(px(4.))
-        .hover(|s| s.bg(rgb(theme().active)))
+        .button_feedback()
         .focus_visible(|s| s.bg(rgb(theme().active)))
         .child(elide(label))
         .when_some(subtitle, |item, subtitle| {

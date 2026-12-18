@@ -847,9 +847,7 @@ impl DesktopView {
                     .gap(px(5.))
                     .text_color(rgb(color))
                     .when(active, |b| b.bg(bg).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |b| {
-                        b.hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                    })
+                    .selectable_button_feedback(active)
                     .tooltip(tooltip(tip))
                     .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
                     .when(layout.width >= 175., |row| {

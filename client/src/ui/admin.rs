@@ -865,13 +865,17 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dest_input.clone()))
                     .child(
-                        text_button("clone-browse-dest", tr!(SETTINGS_BROWSE_ACTION), false)
-                            .when(!enabled, |btn| btn.opacity(0.5))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if !view.workspace.repo_ops.admin_busy {
-                                    view.browse_clone_destination(cx);
-                                }
-                            })),
+                        command_button(
+                            "clone-browse-dest",
+                            tr!(SETTINGS_BROWSE_ACTION),
+                            false,
+                            enabled,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if !view.workspace.repo_ops.admin_busy {
+                                view.browse_clone_destination(cx);
+                            }
+                        })),
                     ),
             )
             .when(!has_default_dir, |col| {
@@ -1022,6 +1026,7 @@ impl DesktopView {
                         .items_center()
                         .gap(px(7.))
                         .cursor_pointer()
+                        .selectable_button_feedback(checked)
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) =
                                 &mut view.overlay
@@ -1129,13 +1134,17 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dir_input.clone()))
                     .child(
-                        text_button("init-browse-dir", tr!(SETTINGS_BROWSE_ACTION), false)
-                            .when(!enabled, |btn| btn.opacity(0.5))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if !view.workspace.repo_ops.admin_busy {
-                                    view.browse_init_directory(cx);
-                                }
-                            })),
+                        command_button(
+                            "init-browse-dir",
+                            tr!(SETTINGS_BROWSE_ACTION),
+                            false,
+                            enabled,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if !view.workspace.repo_ops.admin_busy {
+                                view.browse_init_directory(cx);
+                            }
+                        })),
                     ),
             )
             .child(
@@ -1956,11 +1965,7 @@ impl DesktopView {
                                                     } else {
                                                         t.link
                                                     }))
-                                                    .hover(move |s| {
-                                                        s.bg(rgb(t.accent_bg))
-                                                            .text_color(rgb(t.link))
-                                                            .underline()
-                                                    })
+                                                    .button_feedback_for(ButtonTone::Link)
                                                     .tooltip(tooltip(hash_tip))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -3133,13 +3138,7 @@ impl DesktopView {
                         }))
                         .text_size(px(11.5))
                         .text_color(rgb(if selected { theme().link } else { theme().text }))
-                        .hover(|s| {
-                            s.bg(rgb(if selected {
-                                theme().accent_bg
-                            } else {
-                                theme().hover
-                            }))
-                        })
+                        .selectable_button_feedback(selected)
                         .child(r.name.clone())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(Overlay::Dialog(Dialog::Tags(d))) = &mut view.overlay {
@@ -4929,14 +4928,7 @@ impl DesktopView {
                                 .when(selected, |item| {
                                     item.font_weight(FontWeight::MEDIUM).child(selection_bar())
                                 })
-                                .hover(move |s| {
-                                    s.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                    .text_color(rgb(theme().text))
-                                })
+                                .selectable_button_feedback(selected)
                                 .child(icon(
                                     ico,
                                     if selected {
@@ -4988,7 +4980,7 @@ impl DesktopView {
                             .rounded(px(4.))
                             .text_size(px(11.))
                             .text_color(rgb(theme().muted))
-                            .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                            .button_feedback()
                             .child(tr!(SETTINGS_ABOUT))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_confirmation(Dialog::About, window, cx);
@@ -5055,7 +5047,7 @@ impl DesktopView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .button_feedback()
                             .child(icon(Icon::Close, theme().muted))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.close_overlay(window, cx);
@@ -5980,13 +5972,7 @@ impl DesktopView {
                                     } else {
                                         theme().card
                                     }))
-                                    .hover(move |s| {
-                                        s.bg(rgb(if selected {
-                                            theme().brand_bg
-                                        } else {
-                                            theme().hover
-                                        }))
-                                    })
+                                    .selectable_button_feedback(selected)
                                     .flex()
                                     .items_start()
                                     .gap(px(10.))
@@ -6132,13 +6118,7 @@ impl DesktopView {
                                         theme().card
                                     }))
                                     .when(auto_fetch_enabled, |row| {
-                                        row.hover(move |s| {
-                                            s.bg(rgb(if selected {
-                                                theme().brand_bg
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
+                                        row.selectable_button_feedback(selected)
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.set_auto_fetch_scope(scope, cx);
                                         }))
@@ -7376,7 +7356,7 @@ fn settings_toggle_row(
         })
         .px(px(14.))
         .py(px(11.))
-        .hover(|s| s.bg(rgb(theme().hover)))
+        .button_feedback()
         .flex()
         .items_center()
         .justify_between()
@@ -7443,7 +7423,7 @@ fn segmented_option_tab(
             FontWeight::MEDIUM
         })
         .text_color(rgb(if active { t.brand_text } else { t.muted }))
-        .when(!active, |tab| tab.hover(move |s| s.bg(rgb(t.hover))))
+        .selectable_button_feedback(active)
         .child(label.into())
 }
 
