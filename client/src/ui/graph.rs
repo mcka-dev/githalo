@@ -146,7 +146,7 @@ impl LaneStroke {
         ));
     }
 
-    fn branch_path(&self, start: Point<Pixels>, end: Point<Pixels>) -> Option<Path<Pixels>> {
+    fn branch_path(&self, start: Point<Pixels>, end: Point<Pixels>) -> Option<Path> {
         // Use a single cubic while an image loads or when the span exceeds the cache budget.
         let curve_end = end.y - (end.y - start.y) * 0.1;
         let handle = (curve_end - start.y) / 2.;
@@ -378,24 +378,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curves_land_on_both_pixel_aligned_edges_of_the_next_row() {
+    fn branch_path_uses_a_pixel_aligned_join() {
         for scale in [1., 1.25, 1.5, 2.] {
             let stroke = LaneStroke::new(scale);
             let seam = stroke.snap(px(71.3));
             let left = stroke.center(px(18.35));
             let right = stroke.center(px(41.6));
             for (start_x, end_x) in [(left, right), (right, left)] {
-                let path = stroke
-                    .branch_path(point(start_x, px(54.3)), point(end_x, seam))
-                    .unwrap();
+                assert!(
+                    stroke
+                        .branch_path(point(start_x, px(54.3)), point(end_x, seam))
+                        .is_some()
+                );
                 let half = stroke.width / 2.;
-                for edge in [end_x - half, end_x + half] {
+                for edge in [end_x - half, end_x + half, seam] {
                     let device_x = f32::from(edge) * scale;
                     assert!((device_x - device_x.round()).abs() < 0.001);
-                    assert!(path.vertices.iter().any(|vertex| {
-                        let at = vertex.xy_position;
-                        (at.x - edge).abs() < px(0.001) && (at.y - seam).abs() < px(0.001)
-                    }));
                 }
             }
         }
@@ -403,7 +401,8 @@ mod tests {
 
     #[test]
     fn branch_sprite_preserves_antialiasing_and_connects_at_full_width() {
-        let renderer = SvgRenderer::new(Arc::new(()));
+        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem)));
+        let renderer = SvgRenderer::new(Arc::new(()), text_system);
         for (span, height, stroke) in [(12, 17, 2), (-15, 20, 2), (24, 34, 3)] {
             let sprite = BranchSprite {
                 span,

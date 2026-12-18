@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollWheelEvent, SharedString, TextAlign,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollEvent, SharedString, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, canvas, div, fill,
     point, prelude::*, px, rems, rgb, size,
 };
@@ -625,7 +625,7 @@ impl TextField {
 
     fn scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1131,7 +1131,7 @@ impl Render for TextField {
             .tab_index(0)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),

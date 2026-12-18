@@ -19,9 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// GitHub 仓库最新发布接口。
 pub const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/chobitsX/githalo/releases/latest";
+    "https://api.github.com/repos/mcka-dev/githalo/releases/latest";
 /// GitHub Releases 页面（用于兜底或查看详情）。
-pub const RELEASES_PAGE_URL: &str = "https://github.com/chobitsX/githalo/releases";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/mcka-dev/githalo/releases";
 /// 自动检查更新的默认冷却间隔（1 小时）。
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 60 * 60;
 /// 本项目 Apple Developer ID 团队标识，用于核验已签名更新包的来源一致性。
@@ -1915,18 +1915,18 @@ mod tests {
             "draft": false,
             "prerelease": false,
             "published_at": "2026-11-28T09:00:00Z",
-            "html_url": "https://github.com/chobitsX/githalo/releases/tag/v0.8.1",
+            "html_url": "https://github.com/mcka-dev/githalo/releases/tag/v0.8.1",
             "body": "## 更新内容\r\n- 新增应用内自动更新 \u6d4b\u8bd5\n- 修复 \"引号\" 转义",
             "assets": [
                 {
                     "name": "GitHalo-0.8.1-macos-arm64.dmg",
                     "size": 18874368,
-                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.8.1/GitHalo-0.8.1-macos-arm64.dmg"
+                    "browser_download_url": "https://github.com/mcka-dev/githalo/releases/download/v0.8.1/GitHalo-0.8.1-macos-arm64.dmg"
                 },
                 {
                     "name": "GitHalo-0.8.1-macos-arm64.dmg.sha256",
                     "size": 98,
-                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.8.1/GitHalo-0.8.1-macos-arm64.dmg.sha256"
+                    "browser_download_url": "https://github.com/mcka-dev/githalo/releases/download/v0.8.1/GitHalo-0.8.1-macos-arm64.dmg.sha256"
                 }
             ]
         }"###;
@@ -1958,6 +1958,15 @@ mod tests {
                 current: "0.8.1".into(),
                 latest: "0.8.1".into()
             }
+        );
+    }
+
+    #[test]
+    fn release_without_html_url_uses_project_releases_page() {
+        let release = parse_github_release_json(r#"{"tag_name":"v0.8.1"}"#).unwrap();
+        assert_eq!(
+            release.html_url,
+            "https://github.com/mcka-dev/githalo/releases"
         );
     }
 
@@ -2098,23 +2107,23 @@ mod tests {
             "name": "GitHalo v0.9.0",
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/chobitsX/githalo/releases/tag/v0.9.0",
+            "html_url": "https://github.com/mcka-dev/githalo/releases/tag/v0.9.0",
             "body": "release",
             "assets": [
                 {
                     "name": "GitHalo-0.9.0-macos-arm64.dmg",
                     "size": 1000,
-                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-arm64.dmg"
+                    "browser_download_url": "https://github.com/mcka-dev/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-arm64.dmg"
                 },
                 {
                     "name": "GitHalo-0.9.0-macos-x86_64.dmg",
                     "size": 1000,
-                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg"
+                    "browser_download_url": "https://github.com/mcka-dev/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg"
                 },
                 {
                     "name": "GitHalo-0.9.0-macos-x86_64.dmg.sha256",
                     "size": 90,
-                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg.sha256"
+                    "browser_download_url": "https://github.com/mcka-dev/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg.sha256"
                 }
             ]
         }"#;
@@ -2369,7 +2378,7 @@ mod tests {
         assert_eq!(
             resolve_updater_proxy_attempts_from(
                 Some(EffectiveProxyPolicy::Direct),
-                "https://api.github.com/repos/chobitsX/githalo/releases/latest",
+                LATEST_RELEASE_API,
                 3
             ),
             vec![
@@ -2385,11 +2394,7 @@ mod tests {
         };
         // 命中 no_proxy 时直接走 Direct，不再走自定义代理
         assert_eq!(
-            resolve_updater_proxy_attempts_from(
-                Some(custom.clone()),
-                "https://api.github.com/repos/chobitsX/githalo/releases/latest",
-                2
-            ),
+            resolve_updater_proxy_attempts_from(Some(custom.clone()), LATEST_RELEASE_API, 2),
             vec![UpdaterProxyAttempt::Direct, UpdaterProxyAttempt::Direct]
         );
         // 未命中 no_proxy 时先尝试自定义代理，末次自动回退系统默认

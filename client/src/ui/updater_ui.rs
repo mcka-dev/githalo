@@ -1150,7 +1150,7 @@ mod tests {
             tag_name: format!("v{version}"),
             name: format!("v{version}"),
             notes: "### Highlights\n- Faster Diff rendering\n- Code font settings\n".to_owned(),
-            html_url: "https://github.com/chobitsX/githalo/releases".to_owned(),
+            html_url: RELEASES_PAGE_URL.to_owned(),
             published_at: None,
             asset_name: Some("GitHalo.dmg".to_owned()),
             asset_url: Some("https://example.com/GitHalo.dmg".to_owned()),

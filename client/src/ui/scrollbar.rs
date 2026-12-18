@@ -265,7 +265,7 @@ impl ListScrollbar {
                 )
                 .size_full(),
             )
-            .on_scroll_wheel(move |event, window, cx| {
+            .on_scroll(move |event, window, cx| {
                 let delta = event.delta.pixel_delta(window.line_height()).y;
                 let offset = scroll.0.borrow().base_handle.offset().y;
                 if Self::apply_scroll_y(&scroll, -f32::from(offset + delta)) {

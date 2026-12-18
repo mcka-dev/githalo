@@ -2,7 +2,7 @@
 //! always goes through Workspace and is validated again on activation.
 use super::*;
 use gpui::{
-    Bounds, ScrollWheelEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
+    Bounds, ScrollEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -759,7 +759,7 @@ impl DesktopView {
             .relative()
             .overflow_hidden()
             .flex_shrink_0()
-            .on_scroll_wheel(cx.listener(move |view, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
                 if layout.overflow {
                     let delta = event.delta.pixel_delta(px(30.));
                     let d = if delta.x.abs() > delta.y.abs() {

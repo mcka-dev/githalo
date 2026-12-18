@@ -19,6 +19,19 @@ macro_rules! primary_key {
     };
 }
 
+macro_rules! primary_keystroke {
+    ($key:literal) => {
+        primary_keystroke!("", $key)
+    };
+    ($prefix:literal, $key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!($prefix, "cmd-", $key)
+        } else {
+            concat!($prefix, "ctrl-", $key)
+        }
+    };
+}
+
 mod admin;
 mod app_menu;
 mod branches;
@@ -263,18 +276,13 @@ pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
     code_editor::bind_keys(cx);
     app_menu::bind_keys(cx);
-    let mod_key = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
         KeyBinding::new("enter", Confirm, Some("CrossHistory")),
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
         KeyBinding::new("down", PaletteDown, Some("CrossHistory")),
         KeyBinding::new("enter", Confirm, Some("GroupNameDialog")),
-        KeyBinding::new(&format!("{mod_key}-enter"), Confirm, Some("RepositoryNote")),
+        KeyBinding::new(primary_keystroke!("enter"), Confirm, Some("RepositoryNote")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
@@ -288,25 +296,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, Some("GitClient")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("GitClient")),
         KeyBinding::new(
-            &format!("{mod_key}-shift-p"),
+            primary_keystroke!("shift-p"),
             OpenCommandPalette,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-k"), OpenCommit, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("k"), OpenCommit, Some("GitClient")),
         KeyBinding::new(
-            &format!("{mod_key}-shift-k"),
+            primary_keystroke!("shift-k"),
             TriggerPush,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-b"), ToggleBranches, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-s"), SaveFile, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("b"), ToggleBranches, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("s"), SaveFile, Some("GitClient")),
         KeyBinding::new(
-            &format!("{mod_key}-enter"),
+            primary_keystroke!("enter"),
             CommitNow,
             Some("CommitMessageInput"),
         ),
         KeyBinding::new(
-            &format!("{mod_key}-shift-enter"),
+            primary_keystroke!("shift-enter"),
             CommitAndPushNow,
             Some("CommitMessageInput"),
         ),
@@ -317,20 +325,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", LogSelectNext, Some("CommitLog")),
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
         KeyBinding::new("shift-down", LogExtendNext, Some("CommitLog")),
-        KeyBinding::new(&format!("{mod_key}-a"), LogSelectAll, Some("CommitLog")),
+        KeyBinding::new(primary_keystroke!("a"), LogSelectAll, Some("CommitLog")),
         KeyBinding::new(
-            &format!("{mod_key}-down"),
+            primary_keystroke!("down"),
             EditSelectedSource,
             Some("GitClient"),
         ),
         KeyBinding::new(
-            &format!("{mod_key}-shift-v"),
+            primary_keystroke!("shift-v"),
             ToggleMarkdownPreview,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-c"), DiffCopy, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-a"), DiffSelectAll, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-q"), Quit, None),
+        KeyBinding::new(primary_keystroke!("c"), DiffCopy, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("a"), DiffSelectAll, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("q"), Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     app_menu::set_menus(cx, app_menu::AppMenuState::default());

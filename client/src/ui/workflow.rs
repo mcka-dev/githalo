@@ -14,29 +14,24 @@ pub(super) fn bind_keys(cx: &mut App) {
 }
 
 fn bindings() -> Vec<KeyBinding> {
-    let mod_key = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     let original = Some("GitClient && !WorkflowKeys");
     let files = Some("WorkingFiles");
     let profile = Some("WorkflowKeys");
     let mut keys = vec![
-        KeyBinding::new(&format!("{mod_key}-t"), TriggerPull, original),
+        KeyBinding::new(primary_keystroke!("t"), TriggerPull, original),
         KeyBinding::new(
-            &format!("{mod_key}-shift-t"),
+            primary_keystroke!("shift-t"),
             app_menu::TriggerFetch,
             original,
         ),
-        KeyBinding::new(&format!("{mod_key}-l"), FocusSearch, original),
+        KeyBinding::new(primary_keystroke!("l"), FocusSearch, original),
         KeyBinding::new(
-            &format!("{mod_key}-d"),
+            primary_keystroke!("d"),
             ShowSelectedDiff,
             Some("(GitClient && !WorkflowKeys) > CommitLog"),
         ),
         KeyBinding::new(
-            &format!("{mod_key}-d"),
+            primary_keystroke!("d"),
             ShowSelectedDiff,
             Some("HistoryFiles"),
         ),
@@ -406,10 +401,10 @@ impl DesktopView {
 #[cfg(windows)]
 pub(super) fn application_items(
     view: &DesktopView,
-    menu: &gpui::OwnedMenu,
+    menu: &gpui::Menu,
     cx: &mut Context<DesktopView>,
 ) -> Vec<AnyElement> {
-    use gpui::OwnedMenuItem::*;
+    use gpui::MenuItem::*;
     menu.items
         .iter()
         .enumerate()
@@ -437,12 +432,12 @@ pub(super) fn application_items(
                     ..
                 } => {
                     let label = if *checked {
-                        format!("✓ {name}")
+                        format!("✓ {name}").into()
                     } else {
                         name.clone()
                     };
                     if let Some(cmd) = action.as_any().downcast_ref::<Invoke>() {
-                        return Some(view.application_command(label.into(), cmd.0, cx));
+                        return Some(view.application_command(label, cmd.0, cx));
                     }
                     let hint = app_menu::shortcut_hint(action.as_ref(), view.workflow_keys);
                     let action = action.boxed_clone();
@@ -550,7 +545,7 @@ mod tests {
     fn file_shortcuts_never_dispatch_remote_operations_in_workflow_mode() {
         use gpui::{KeyContext, Keymap, Keystroke};
         let map = Keymap::new(bindings());
-        let resolve = |key: &str, profile: &str, focus: &str| {
+        let resolve = |key: &'static str, profile: &str, focus: &str| {
             let stack = [
                 KeyContext::parse(profile).unwrap(),
                 KeyContext::parse(focus).unwrap(),
@@ -596,7 +591,7 @@ mod tests {
     fn popup_and_history_navigation_follow_the_focused_pane() {
         use gpui::{KeyContext, Keymap, Keystroke};
         let map = Keymap::new(bindings());
-        let resolve = |key: &str, focus: &str| {
+        let resolve = |key: &'static str, focus: &str| {
             map.bindings_for_input(
                 &[Keystroke::parse(key).unwrap()],
                 &[

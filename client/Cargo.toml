@@ -21,8 +21,8 @@ rusqlite = { version = "0.39", features = ["bundled"] }
 sha2 = "0.10"
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 tempfile = "3"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "28d0a3547f16b9609b301b48ab363bfca649c864", default-features = false, optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "28d0a3547f16b9609b301b48ab363bfca649c864", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"], optional = true }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "8a2c35ca91d77059b4bea7073a2f548771b58958", default-features = false, optional = true }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "8a2c35ca91d77059b4bea7073a2f548771b58958", default-features = false, features = ["font-kit", "image", "runtime_shaders", "wayland", "x11"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

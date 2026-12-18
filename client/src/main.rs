@@ -46,7 +46,7 @@ fn main() {
             cx.set_window_appearance(initial_appearance);
             ui::bind_keys(cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1320.), px(810.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1320.), px(810.)), cx)),
                 window_min_size: Some(size(px(740.), px(460.))),
                 #[cfg(target_os = "linux")]
                 app_id: Some("dev.githalo.app".into()),
@@ -60,16 +60,19 @@ fn main() {
                 ..Default::default()
             };
 
-            if let Err(error) = cx.open_window(options, |window, cx| {
+            let opened = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| DesktopView::new(window, prefs, startup_proxy, cx))
-            }) {
-                let message = format!("{}: {error:#}", tr!(MAIN_FAILED_OPEN_GITHALO_WINDOW));
-                #[cfg(windows)]
-                githalo::platform::show_startup_error(&message);
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-
-            cx.activate(true);
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
+                    let message = format!("{}: {error:#}", tr!(MAIN_FAILED_OPEN_GITHALO_WINDOW));
+                    #[cfg(windows)]
+                    githalo::platform::show_startup_error(&message);
+                    eprintln!("{message}");
+                    std::process::exit(1);
+                }
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
