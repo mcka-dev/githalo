@@ -870,7 +870,7 @@ impl DesktopView {
                             tr!(NAV_CLOSE),
                         )
                         .size(rems(1.25))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .block_mouse_except_scroll()
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
                                 cx.stop_propagation();

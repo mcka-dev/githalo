@@ -2754,6 +2754,7 @@ impl DesktopView {
                 row.child(
                     div()
                         .id(("commit-group-chk", row_idx))
+                        .block_mouse_except_scroll()
                         .selectable_button_feedback(state == CheckState::Checked)
                         .p(px(2.))
                         .child(tri_check_indicator(state))
@@ -2878,6 +2879,7 @@ impl DesktopView {
                 row.child(
                     div()
                         .id(("commit-dir-chk", row_idx))
+                        .block_mouse_except_scroll()
                         .selectable_button_feedback(state == CheckState::Checked)
                         .p(px(2.))
                         .child(tri_check_indicator(state))
@@ -3039,6 +3041,7 @@ impl DesktopView {
                 row.child(
                     div()
                         .id(("commit-file-chk", row_idx))
+                        .when(!is_conflicted, |chk| chk.block_mouse_except_scroll())
                         .role(Role::CheckBox)
                         .tab_index(0)
                         .aria_label(format!(
@@ -4948,6 +4951,7 @@ impl DesktopView {
                 row.child(
                     div()
                         .id(("working-hunk-fullscreen", id))
+                        .block_mouse_except_scroll()
                         .role(Role::Button)
                         .tab_index(0)
                         .cursor_pointer()
@@ -5085,6 +5089,7 @@ fn stage_action_button(
     let kind = if is_stage { Icon::Add } else { Icon::Minus };
     div()
         .id(id)
+        .block_mouse_except_scroll()
         .role(Role::Button)
         .aria_label(tooltip_text.to_owned())
         .tab_index(0)

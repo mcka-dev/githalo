@@ -353,6 +353,7 @@ impl DesktopView {
                                                     .child(
                                                         div()
                                                             .id(("close-project-file-tab", idx))
+                                                            .block_mouse_except_scroll()
                                                             .role(Role::Button)
                                                             .aria_label(tr!(LOG_CLOSE_FILE_TAB))
                                                             .size(px(16.))

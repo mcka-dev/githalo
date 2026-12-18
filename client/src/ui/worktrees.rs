@@ -1941,6 +1941,7 @@ fn render_worktree_row(
 
     let more_btn = icon_button(("wt-more", idx), Icon::More, tr!(WORKTREE_ACTIONS))
         .size(rems(1.25))
+        .block_mouse_except_scroll()
         .opacity(if is_active { 1. } else { 0. })
         .group_hover("wt-row", |s| s.opacity(1.))
         .on_click(
@@ -2157,6 +2158,7 @@ fn render_worktree_row(
                 .tooltip(tooltip(dirty_tip))
                 .when(clickable, |badge| {
                     badge
+                        .block_mouse_except_scroll()
                         .button_feedback()
                         .on_click(cx.listener(move |view, _, window, cx| {
                             cx.stop_propagation();
@@ -2202,6 +2204,7 @@ fn render_worktree_row(
                     .when(sync_clickable, |badge| {
                         badge
                             .cursor_pointer()
+                            .block_mouse_except_scroll()
                             .button_feedback()
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 cx.stop_propagation();
