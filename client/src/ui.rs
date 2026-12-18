@@ -2469,6 +2469,7 @@ impl DesktopView {
                 if !state.changes_loading
                     && state.selection.is_none()
                     && let Some(snapshot) = &state.changes
+                    && !self.selection_cleared(snapshot)
                 {
                     use githalo::staging::{ChangeKind, DiffSide};
                     if let Some((side, file)) = snapshot
@@ -3949,6 +3950,10 @@ impl Render for DesktopView {
                 } else if let Some(active_id) = view.custom_tabs.active_id {
                     view.custom_tabs.close(active_id);
                     cx.notify();
+                } else if view.working_group().is_some()
+                    && view.working_focus.contains_focused(window, cx)
+                {
+                    view.clear_working_group(cx);
                 } else if view.working_patch_open()
                     && view.daily_ui.compact_composer_open
                     && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)
