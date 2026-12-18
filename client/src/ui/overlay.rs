@@ -1261,7 +1261,8 @@ impl DesktopView {
         if matches!(
             previous,
             Some(Overlay::Dialog(
-                Dialog::Reset(_)
+                Dialog::UndoCommit(_)
+                    | Dialog::Reset(_)
                     | Dialog::Revert(_)
                     | Dialog::Merge(_)
                     | Dialog::Rebase(_)
@@ -2846,8 +2847,8 @@ impl DesktopView {
             Dialog::UndoCommit(dialog) => {
                 container = container
                     .aria_label(tr!(DIALOG_UNDO_LAST_COMMIT))
-                    .w(px(460.))
-                    .child(self.undo_commit_dialog(dialog, cx));
+                    .w(px(540.))
+                    .child(self.undo_commit_dialog(dialog, viewport_height, cx));
             }
             Dialog::Reset(form) => {
                 container = container

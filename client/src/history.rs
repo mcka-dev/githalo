@@ -768,7 +768,7 @@ fn comparison_view(root: &Path, oid: &str) -> Result<Comparison, String> {
     Ok(Comparison::Ready(cmd))
 }
 
-fn is_shallow_boundary(root: &Path, oid: &str) -> bool {
+pub(crate) fn is_shallow_boundary(root: &Path, oid: &str) -> bool {
     let data = run(read_command(root).args(["rev-parse", "--git-path", "shallow"]))
         .and_then(|output| crate::git::canonical_path_for(root, &output))
         .ok()

@@ -51,6 +51,8 @@ fn native_workflow_round_trip() {
         "Original body\n\nSecond paragraph",
     ]);
     let original = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    git(&["commit", "--allow-empty", "-qm", "undo from local menu"]);
+    let undo_oid = git(&["rev-parse", "HEAD"]).trim().to_owned();
     git(&["remote", "add", "sample", "../fixture.git"]);
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
     std::fs::write(repo.join("second.txt"), "another\n").unwrap();
@@ -86,6 +88,7 @@ fn native_workflow_round_trip() {
             cx.spawn(async move |cx| {
                 let handle = opened.await.unwrap();
                 let mut phase = 0;
+                let mut undo_step = 0;
                 let mut staged = false;
                 let mut unstaged = false;
                 let mut opened_menu = false;
@@ -160,6 +163,45 @@ fn native_workflow_round_trip() {
                                 {
                                     let menus = cx.get_menus().unwrap();
                                     let local = &menus[4];
+                                    if undo_step < 4 {
+                                        if !v.can_start_repo_op() {
+                                            return false;
+                                        }
+                                        match undo_step {
+                                            0 => {
+                                                key(w, cx, "ctrl-alt-r");
+                                            }
+                                            1 | 3 => {
+                                                assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::UndoCommit(_)))));
+                                                let Some(githalo::workspace::RepoOpPreview::Undo(preview)) =
+                                                    &v.workspace.repo_ops.preview else { return false };
+                                                assert_eq!(preview.commit().oid, undo_oid);
+                                                assert_eq!(preview.parent_oid(), original);
+                                                if undo_step == 1 {
+                                                    key(w, cx, "escape");
+                                                } else {
+                                                    v.confirm_undo_commit(v.workspace.repo_ops.preview_id, w, cx);
+                                                }
+                                            }
+                                            2 => {
+                                                assert!(v.overlay.is_none());
+                                                assert!(v.workspace.repo_ops.preview.is_none());
+                                                let action = local.items.iter().find_map(|item| match item {
+                                                    gpui::MenuItem::Action { action, .. }
+                                                        if action.as_any().downcast_ref::<Invoke>() ==
+                                                            Some(&Invoke(Cmd::UndoLastCommit)) => Some(action.boxed_clone()),
+                                                    _ => None,
+                                                }).unwrap();
+                                                w.dispatch_action(action, cx);
+                                            }
+                                            _ => unreachable!(),
+                                        }
+                                        undo_step += 1;
+                                        return false;
+                                    }
+                                    if v.workspace.daily.changes.as_ref().and_then(|s| s.head.oid.as_ref()) != Some(&original) {
+                                        return false;
+                                    }
                                     if !checked_remote{
                                         if let Some(Overlay::Dialog(Dialog::Remotes(form)))=&v.overlay{
                                             if form.name_input.read(cx).text().is_empty(){return false;}

@@ -42,6 +42,12 @@ In **Working Tree → Changed files**, use **Ctrl+click** to toggle individual f
 
 Right-click a selected file or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
 
+### Undoing the last commit
+
+Choose **Local → Undo Last Commit…** or press **Ctrl+Alt+R**. Review the current branch, the commit to undo and the new HEAD, then choose **Undo Commit**. The command uses the current HEAD even if you selected an older commit in the log. A merge returns to its first parent.
+
+GitHalo preserves the index and working files. The undone changes appear in **Staged** alongside any changes already in the index. Unstaged edits and untracked files stay on disk. If a local remote-tracking branch contains the commit, GitHalo asks for an extra confirmation. Undo never pushes to the remote.
+
 ### Shallow history
 
 When a selected commit's parent is outside the downloaded history, **More history is needed** appears in the changed-files panel. Use **Copy fetch command** or run the following in the affected repository. Then select **Retry** to load the commit's changes.

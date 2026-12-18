@@ -232,7 +232,6 @@ impl DesktopView {
             ));
             if can_undo {
                 let undo_oid = commit.oid.clone();
-                let undo_subject = commit.subject.clone();
                 items.push(menu_item(
                     "context-undo-commit",
                     tr!(CHERRY_PICK_DIALOG_UNDO_COMMIT_ACTION),
@@ -240,12 +239,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        view.open_undo_commit_dialog(
-                            undo_oid.clone(),
-                            undo_subject.clone(),
-                            window,
-                            cx,
-                        );
+                        view.open_undo_commit_dialog(Some(undo_oid.clone()), window, cx);
                     },
                 ));
             }
