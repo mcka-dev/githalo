@@ -9,6 +9,8 @@ actions!(
 #[action(no_json)]
 struct MainMenu(usize);
 
+pub(super) const APPLICATION_BAR_HEIGHT: Pixels = px(28.);
+
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings());
 }
@@ -133,12 +135,40 @@ fn files_height(preferred: Pixels, height: Pixels, scale: f32) -> Pixels {
 
 impl DesktopView {
     #[cfg(windows)]
-    pub(super) fn step_main_menu(&self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Overlay::Menu {
-            kind: MenuKind::Application(menu),
-            ..
-        }) = &self.overlay
+    fn active_application_menu(&self) -> Option<&gpui::Menu> {
+        match &self.overlay {
+            Some(Overlay::Menu {
+                kind: MenuKind::Application(menu),
+                ..
+            }) => Some(menu),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_application_menu(
+        &mut self,
+        index: usize,
+        left: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(menu) = cx
+            .get_menus()
+            .and_then(|menus| menus.into_iter().nth(index))
         {
+            self.open_menu(
+                MenuKind::Application(Rc::new(menu)),
+                gpui::point(left, APPLICATION_BAR_HEIGHT),
+                window,
+                cx,
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn step_main_menu(&self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.active_application_menu() {
             let names = self.menu_titles.borrow();
             if let Some(i) = names.iter().position(|name| name == &menu.name) {
                 let next = (i + if forward { 1 } else { names.len() - 1 }) % names.len();
@@ -154,44 +184,82 @@ impl DesktopView {
     #[cfg(windows)]
     pub(super) fn application_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let names = self.menu_titles.borrow();
+        let active = self.active_application_menu();
+        let titles = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h_full()
+            .when(active.is_some(), |titles| {
+                titles
+                    .on_mouse_down_out(cx.listener(
+                        |view, event: &gpui::MouseDownEvent, window, cx| {
+                            if event.position.y < APPLICATION_BAR_HEIGHT
+                                && matches!(event.button, MouseButton::Left | MouseButton::Right)
+                                && view.active_application_menu().is_some()
+                            {
+                                view.close_overlay(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+            })
+            .children(names.iter().enumerate().map(|(i, name)| {
+                let selected = active.is_some_and(|menu| menu.name == *name);
+                let hover_name = name.clone();
+                div()
+                    .id(("app-menu", i))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .tab_index(0)
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .when(selected, |s| s.bg(rgb(theme().active)))
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .focus_visible(|s| s.bg(rgb(theme().active)))
+                    .child(name.clone())
+                    .on_mouse_move(cx.listener(
+                        move |view, event: &gpui::MouseMoveEvent, window, cx| {
+                            if view
+                                .active_application_menu()
+                                .is_some_and(|menu| menu.name != hover_name)
+                            {
+                                view.open_application_menu(i, event.position.x, window, cx);
+                            }
+                        },
+                    ))
+                    .on_click(
+                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                            let is_active = view.active_application_menu().is_some_and(|menu| {
+                                view.menu_titles.borrow().get(i) == Some(&menu.name)
+                            });
+                            if is_active {
+                                view.close_overlay(window, cx);
+                            } else {
+                                view.open_application_menu(i, event.position().x, window, cx);
+                            }
+                        }),
+                    )
+            }));
         Some(
             div()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .h(px(28.))
+                .h(APPLICATION_BAR_HEIGHT)
                 .px(px(6.))
                 .border_b_1()
                 .border_color(rgb(theme().border))
                 .bg(rgb(theme().panel))
-                .children(names.iter().enumerate().map(|(i, name)| {
-                    div()
-                        .id(("app-menu", i))
-                        .role(Role::Button)
-                        .aria_label(name.clone())
-                        .tab_index(0)
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .when(matches!(&self.overlay,Some(Overlay::Menu{kind:MenuKind::Application(menu),..}) if menu.name==*name),|s|s.bg(rgb(theme().active)))
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(rgb(theme().hover)))
-                        .focus_visible(|s| s.bg(rgb(theme().active)))
-                        .child(name.clone())
-                        .on_click(
-                            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                                if let Some(menu) =
-                                    cx.get_menus().and_then(|menus| menus.into_iter().nth(i))
-                                {
-                                    view.open_menu(
-                                        MenuKind::Application(Rc::new(menu)),
-                                        gpui::point(event.position().x,px(28.)),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
-                        )
-                }))
+                .child(titles)
                 .child(div().flex_1().min_w_0())
                 .when_some(self.workspace.active_branch(),|bar,branch|bar.child(
                     div().id("current-branch").role(Role::Button).aria_label(branch.to_owned()).tab_index(0)
@@ -265,21 +333,14 @@ impl DesktopView {
             if v.overlay.is_some() && !matches!(v.overlay, Some(Overlay::Menu { .. })) {
                 return;
             }
-            if let Some(menu) = cx.get_menus().and_then(|menus| menus.into_iter().nth(a.0)) {
-                let left = v
-                    .menu_titles
-                    .borrow()
-                    .iter()
-                    .take(a.0)
-                    .map(|name| name.len() as f32 * 7. + 16.)
-                    .sum::<f32>();
-                v.open_menu(
-                    MenuKind::Application(Rc::new(menu)),
-                    gpui::point(px(left), px(28.)),
-                    w,
-                    cx,
-                );
-            }
+            let left = v
+                .menu_titles
+                .borrow()
+                .iter()
+                .take(a.0)
+                .map(|name| name.len() as f32 * 7. + 16.)
+                .sum::<f32>();
+            v.open_application_menu(a.0, px(left), w, cx);
         }));
         root
     }

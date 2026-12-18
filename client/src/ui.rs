@@ -4079,7 +4079,8 @@ impl Render for DesktopView {
                                 } else {
                                     0.
                                 };
-                                28. + toolbar_height - 16. * toolbar::TITLEBAR_HEIGHT * scale
+                                f32::from(workflow::APPLICATION_BAR_HEIGHT) + toolbar_height
+                                    - 16. * toolbar::TITLEBAR_HEIGHT * scale
                             } else {
                                 0.
                             }),
