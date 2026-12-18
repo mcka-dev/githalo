@@ -3350,6 +3350,7 @@ clean-preview-changed = The working tree changed. Run Preview Removal again.
 clean-failed = Could not clean the working tree
 clean-complete = Working tree cleaned
 workflow-journal = Journal
+workflow-resize-journal = Drag to resize Journal. Double-click to reset.
 workflow-separate-index = Separate Working Tree and Index
 workflow-show-toolbar = Show Toolbar
 compare-take-left = Take Left Block

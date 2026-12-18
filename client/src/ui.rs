@@ -45,6 +45,7 @@ mod components;
 mod cross_search;
 mod daily;
 mod detached;
+mod edit_menu;
 mod file_icons;
 mod file_search;
 mod file_viewer;
@@ -275,6 +276,7 @@ type PreferencesSaveRequest = (AppPreferences, Option<PreferencesSaveCompletion>
 pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
     code_editor::bind_keys(cx);
+    edit_menu::bind_keys(cx);
     app_menu::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
@@ -401,6 +403,8 @@ pub struct DesktopView {
     show_workflow_toolbar: bool,
     working_files_height: Pixels,
     working_files_drag: Option<(Pixels, Pixels)>,
+    working_journal_height: Option<Pixels>,
+    working_journal_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
     working_focus: FocusHandle,
     history_file_focus: FocusHandle,
     file_positions: std::cell::RefCell<commands::FilePositions>,
@@ -803,6 +807,8 @@ impl DesktopView {
             show_workflow_toolbar: prefs.show_workflow_toolbar,
             working_files_height: px(f32::from(prefs.working_files_height)),
             working_files_drag: None,
+            working_journal_height: None,
+            working_journal_drag: None,
             working_focus: cx.focus_handle(),
             history_file_focus: cx.focus_handle(),
             file_positions: Default::default(),
@@ -3973,6 +3979,15 @@ impl Render for DesktopView {
                         view.working_files_height =
                             (start_h + event.position.y - origin_y).clamp(px(160.), px(900.));
                         cx.notify();
+                    } else if let Some((origin_y, start_h, limits)) = &view.working_journal_drag {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let next = *start_h + *origin_y - event.position.y;
+                            view.working_journal_height =
+                                Some(next.clamp(*limits.start(), *limits.end()));
+                            cx.notify();
+                        } else {
+                            view.working_journal_drag = None;
+                        }
                     } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
                         let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
                         view.daily_ui.draft_height = next;
@@ -4030,6 +4045,7 @@ impl Render for DesktopView {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
+                    view.working_journal_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
                     if view.commit_details_bottom_drag.take().is_some() {
@@ -4052,6 +4068,7 @@ impl Render for DesktopView {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
+                    view.working_journal_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
                     if view.commit_details_bottom_drag.take().is_some() {

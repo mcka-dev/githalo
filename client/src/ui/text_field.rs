@@ -12,9 +12,9 @@ use gpui::{
 };
 
 use super::components::{Icon, icon, icon_button, theme};
+use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
 
 mod edit_menu;
-use edit_menu::{EditCommand, EditMenu};
 
 actions!(
     text_field,
@@ -44,18 +44,12 @@ actions!(
         Paste,
         Undo,
         Redo,
-        OpenEditMenu,
-        CloseEditMenu,
-        PreviousEditCommand,
-        NextEditCommand,
-        InvokeEditCommand,
     ]
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
     const CONTEXT: Option<&str> = Some("TextField");
     const MULTILINE: Option<&str> = Some("TextField && multiline");
-    const MENU: Option<&str> = Some("TextField && TextFieldMenu");
     let (
         select_all,
         cut,
@@ -132,12 +126,6 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(paste, Paste, CONTEXT),
         KeyBinding::new(undo, Undo, CONTEXT),
         KeyBinding::new(redo, Redo, CONTEXT),
-        KeyBinding::new("shift-f10", OpenEditMenu, CONTEXT),
-        KeyBinding::new("menu", OpenEditMenu, CONTEXT),
-        KeyBinding::new("escape", CloseEditMenu, MENU),
-        KeyBinding::new("up", PreviousEditCommand, MENU),
-        KeyBinding::new("down", NextEditCommand, MENU),
-        KeyBinding::new("enter", InvokeEditCommand, MENU),
     ];
     if !cfg!(target_os = "macos") {
         bindings.push(KeyBinding::new("ctrl-y", Redo, CONTEXT));
@@ -1135,11 +1123,11 @@ impl Render for TextField {
             .rounded(px(4.))
             .cursor(CursorStyle::IBeam)
             .key_context(if self.edit_menu.is_some() {
-                "TextField TextFieldMenu"
+                "TextField EditMenuTarget EditMenuOpen"
             } else if self.multiline {
-                "TextField multiline"
+                "TextField multiline EditMenuTarget"
             } else {
-                "TextField"
+                "TextField EditMenuTarget"
             })
             .role(Role::TextInput)
             .aria_label(self.placeholder.get())
@@ -1230,26 +1218,11 @@ impl Render for TextField {
             .on_action(cx.listener(|field, _: &Redo, w, cx| {
                 field.run_edit_command(EditCommand::Redo, w, cx)
             }))
-            .on_action(
-                cx.listener(|field, _: &OpenEditMenu, w, cx| field.open_edit_menu_at_caret(w, cx)),
-            )
-            .on_action(cx.listener(|field, _: &CloseEditMenu, _, cx| field.close_edit_menu(cx)))
-            .on_action(
-                cx.listener(|field, _: &PreviousEditCommand, _, cx| {
-                    field.step_edit_menu(false, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|field, _: &NextEditCommand, _, cx| field.step_edit_menu(true, cx)),
-            )
-            .on_action(cx.listener(|field, _: &InvokeEditCommand, w, cx| {
-                field.invoke_selected_edit_command(w, cx)
-            }))
             .when(self.search, |field| {
                 field.gap(px(5.)).child(icon(Icon::Search, theme().subtle))
             })
-            .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()))
-            .children(self.render_edit_menu(window, cx));
+            .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()));
+        let input = self.attach_edit_menu(input, window, cx);
         if !self.search {
             return input.into_any_element();
         }
