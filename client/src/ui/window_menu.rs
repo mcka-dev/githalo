@@ -1,6 +1,109 @@
 use super::change_menu::{FileAction, FileState};
 use super::*;
 use Item::*;
+use workflow::APPLICATION_BAR_HEIGHT;
+
+pub(super) const MENU_WIDTH: f32 = 310.;
+pub(super) type MenuBounds = Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>;
+
+pub(super) fn menu_bar<T: 'static>(
+    names: impl Iterator<Item = gpui::SharedString>,
+    bounds: &MenuBounds,
+    active: Option<usize>,
+    change: impl Fn(&mut T, Option<usize>, &mut Window, &mut Context<T>) + std::marker::Copy + 'static,
+    cx: &mut Context<T>,
+) -> Div {
+    let bounds = bounds.clone();
+    let titles = div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .h_full()
+        .on_children_prepainted(move |buttons, _, _| *bounds.borrow_mut() = buttons)
+        .when(active.is_some(), |titles| {
+            titles
+                .on_mouse_down_out(
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, w, cx| {
+                        if event.position.y < APPLICATION_BAR_HEIGHT
+                            && matches!(event.button, MouseButton::Left | MouseButton::Right)
+                        {
+                            change(view, None, w, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, _, w, cx| {
+                        change(view, None, w, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+        })
+        .children(names.enumerate().map(|(i, name)| {
+            div()
+                .id(("app-menu", i))
+                .role(Role::Button)
+                .aria_label(name.clone())
+                .tab_index(0)
+                .flex_shrink_0()
+                .px(px(6.))
+                .when(active == Some(i), |s| s.bg(rgb(theme().active)))
+                .rounded(px(4.))
+                .button_feedback()
+                .focus_visible(|s| s.bg(rgb(theme().active)))
+                .child(name)
+                .on_mouse_move(cx.listener(move |view, _, w, cx| {
+                    if active.is_some_and(|section| section != i) {
+                        change(view, Some(i), w, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |view, _, w, cx| {
+                    change(view, (active != Some(i)).then_some(i), w, cx);
+                }))
+        }));
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .h(APPLICATION_BAR_HEIGHT)
+        .px(px(6.))
+        .border_b_1()
+        .border_color(rgb(theme().border))
+        .bg(rgb(theme().panel))
+        .child(titles)
+        .child(div().flex_1().min_w_0())
+}
+
+pub(super) fn shortcut_row(
+    id: impl Into<gpui::ElementId>,
+    label: gpui::SharedString,
+    shortcut: &'static str,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::MenuItem)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .px(px(8.))
+        .py(px(4.))
+        .min_h(px(27.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(14.))
+        .button_feedback()
+        .focus_visible(|s| s.bg(rgb(theme().active)))
+        .child(div().text_color(rgb(theme().text)).child(label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(rgb(theme().subtle))
+                .child(shortcut),
+        )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
@@ -15,6 +118,8 @@ pub(super) enum Item {
     SelectAll,
     Find,
     FindNext,
+    FindCommit,
+    CopyHash,
     Changed(FileAction),
     Previous,
     Next,
@@ -37,6 +142,10 @@ impl Item {
     fn enabled(self, availability: Availability) -> bool {
         match self {
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
+            CopyHash => availability.has_commit,
+            Copy if availability.log => availability.can_copy,
+            SelectAll if availability.log => availability.can_select_all,
+            Previous | Next | Split | FindNext if availability.log => availability.has_diff,
             Save => availability.save,
             Reload => availability.reload,
             TakeLeft | TakeRight => availability.take_block,
@@ -72,6 +181,8 @@ impl Item {
             SelectAll => (tr!(COMMON_SELECT_ALL), "Ctrl+A"),
             Find => (tr!(MENU_FIND_FILE_ACTION), "Ctrl+F"),
             FindNext => (tr!(WORKFLOW_NEXT), "F3"),
+            CopyHash => (tr!(EDITOR_COPY_COMMIT_HASH), ""),
+            FindCommit => (tr!(MENU_SEARCH_COMMIT_LOG_ACTION), ""),
             Changed(FileAction::NewTab) => (tr!(CHANGE_SHOW_DIFF_NEW_TAB), "Ctrl+D"),
             Changed(action) => action.caption(),
             Previous => (tr!(COMMON_PREVIOUS_DIFFERENCE), "Alt+Up"),
@@ -104,19 +215,19 @@ struct Open(usize);
 #[derive(Clone)]
 pub(super) struct Popup {
     scroll: gpui::ScrollHandle,
-    section: Option<usize>,
+    pub(super) section: Option<usize>,
     position: Point<Pixels>,
     items: &'static [Item],
     selected: Option<usize>,
 }
 
 impl Popup {
-    fn for_section(index: bool, section: usize) -> Self {
+    fn for_section(kind: WindowKind, section: usize) -> Self {
         Self {
             scroll: Default::default(),
             section: Some(section),
-            position: gpui::point(px(4. + 76. * section as f32), px(28.)),
-            items: sections(index)[section].1,
+            position: Default::default(),
+            items: sections(kind)[section].1,
             selected: None,
         }
     }
@@ -198,6 +309,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys([
+        KeyBinding::new("ctrl-a", Run(SelectAll), Some("InspectorLog")),
         KeyBinding::new("alt-up", Run(Previous), Some("Inspector")),
         KeyBinding::new("alt-down", Run(Next), Some("Inspector")),
         KeyBinding::new("alt-up", Run(Previous), Some("IndexWindow")),
@@ -252,7 +364,67 @@ pub(super) trait MenuHost: Sized + 'static {
     }
 }
 
-fn sections(index: bool) -> [(&'static str, &'static [Item]); 5] {
+fn sections(kind: WindowKind) -> [(&'static str, &'static [Item]); 5] {
+    const WINDOW: &[Item] = &[Minimize, Maximize, Fullscreen];
+    if kind == WindowKind::LogGraph {
+        use FileAction as File;
+        const RULE: Item = Changed(File::Rule);
+        return [
+            (
+                tr!(MENU_FILE),
+                &[
+                    Changed(File::OpenVersion),
+                    Changed(File::OpenLocal),
+                    Changed(File::Reveal),
+                    Changed(File::Edit),
+                    RULE,
+                    Changed(File::Patch),
+                    RULE,
+                    Close,
+                ],
+            ),
+            (
+                tr!(COMMON_EDIT),
+                &[
+                    Copy,
+                    SelectAll,
+                    RULE,
+                    CopyHash,
+                    Changed(File::CopyName),
+                    Changed(File::CopyPath),
+                    Changed(File::CopyRelative),
+                    RULE,
+                    Find,
+                    FindNext,
+                ],
+            ),
+            (
+                tr!(MENU_VIEW),
+                &[
+                    Split,
+                    RULE,
+                    Changed(File::Show),
+                    Changed(File::NewTab),
+                    Changed(File::CompareLocal),
+                    Changed(File::CompareBefore),
+                ],
+            ),
+            (
+                tr!(WORKFLOW_GO_TO),
+                &[
+                    FindCommit,
+                    Changed(File::Log),
+                    Changed(File::Blame),
+                    Changed(File::History),
+                    RULE,
+                    Previous,
+                    Next,
+                ],
+            ),
+            (tr!(MENU_WINDOW), WINDOW),
+        ];
+    }
+    let index = kind == WindowKind::Index;
     [
         (tr!(MENU_FILE), &[Save, Reload, Close]),
         (
@@ -285,13 +457,18 @@ fn sections(index: bool) -> [(&'static str, &'static [Item]); 5] {
                 &[Previous, Next]
             },
         ),
-        (tr!(MENU_WINDOW), &[Minimize, Maximize, Fullscreen]),
+        (tr!(MENU_WINDOW), WINDOW),
     ]
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Availability {
     pub(super) file: Option<FileState>,
+    pub(super) log: bool,
+    pub(super) has_commit: bool,
+    pub(super) has_diff: bool,
+    pub(super) can_copy: bool,
+    pub(super) can_select_all: bool,
     pub(super) save: bool,
     pub(super) reload: bool,
     pub(super) take_block: bool,
@@ -301,45 +478,28 @@ pub(super) struct Availability {
 pub(super) fn with_menu<T: MenuHost>(
     root: Div,
     active: Option<Popup>,
-    height: Pixels,
-    index: bool,
+    viewport: gpui::Size<Pixels>,
+    kind: WindowKind,
+    bounds: &MenuBounds,
     availability: Availability,
     cx: &mut Context<T>,
 ) -> Div {
-    let sections = sections(index);
+    let sections = sections(kind);
     let active_section = active.as_ref().and_then(|m| m.section);
-    let mut bar = div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .h(px(28.))
-        .px(px(4.))
-        .border_b_1()
-        .border_color(rgb(theme().border));
-    for (i, (title, _)) in sections.iter().enumerate() {
-        bar = bar.child(
-            div()
-                .id(("window-menu", i))
-                .role(Role::Button)
-                .aria_label(*title)
-                .tab_index(0)
-                .w(px(76.))
-                .px(px(8.))
-                .rounded(px(4.))
-                .button_feedback()
-                .when(active_section == Some(i), |s| s.bg(rgb(theme().active)))
-                .child(*title)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    *v.active_menu() =
-                        (active_section != Some(i)).then(|| Popup::for_section(index, i));
-                    cx.notify();
-                })),
-        );
-    }
+    let bar = menu_bar(
+        sections.iter().map(|(name, _)| (*name).into()),
+        bounds,
+        active_section,
+        move |view, section, _, cx| {
+            *view.active_menu() = section.map(|i| Popup::for_section(kind, i));
+            cx.notify();
+        },
+        cx,
+    );
     let root = root
         .relative()
         .on_action(cx.listener(move |v, action: &Open, _, cx| {
-            *v.active_menu() = Some(Popup::for_section(index, action.0));
+            *v.active_menu() = Some(Popup::for_section(kind, action.0));
             cx.notify();
         }))
         .on_action(cx.listener(move |v, run: &Run, w, cx| {
@@ -360,10 +520,13 @@ pub(super) fn with_menu<T: MenuHost>(
             "up" | "down" => menu.step(event.keystroke.key == "down", availability),
             "right" | "left" => {
                 if let Some(current) = menu.section {
-                    *menu = Popup::for_section(
-                        index,
-                        (current + if event.keystroke.key == "right" { 1 } else { 4 }) % 5,
-                    );
+                    let count = sections.len();
+                    let delta = if event.keystroke.key == "right" {
+                        1
+                    } else {
+                        count - 1
+                    };
+                    *menu = Popup::for_section(kind, (current + delta) % count);
                 }
             }
             "escape" => *v.active_menu() = None,
@@ -380,83 +543,77 @@ pub(super) fn with_menu<T: MenuHost>(
         cx.stop_propagation();
         cx.notify();
     }));
-    let placement = if popup.section.is_some() {
-        gpui::anchored()
-            .position(popup.position)
-            .snap_to_window_with_margin(px(4.))
+    let (placement, width, top) = if let Some(section) = popup.section {
+        let Some(button) = bounds.borrow().get(section).copied() else {
+            return root;
+        };
+        (
+            gpui::anchored()
+                .position(button.bottom_left())
+                .snap_to_window_with_margin(px(8.)),
+            MENU_WIDTH,
+            APPLICATION_BAR_HEIGHT,
+        )
     } else {
-        super::overlay::cursor_menu(popup.position)
+        let files = matches!(popup.items.first(), Some(Changed(_)));
+        (
+            overlay::cursor_menu(popup.position),
+            if files { 368. } else { 288. },
+            px(0.),
+        )
     };
-    let files = matches!(popup.items.first(), Some(Changed(_)));
-    let mut menu = div()
-        .id("window-popup")
-        .role(Role::Menu)
-        .occlude()
-        .bg(rgb(theme().popup))
-        .border_1()
-        .border_color(rgb(theme().border))
-        .rounded(px(4.))
-        .p(px(4.))
-        .w(px(if files { 368. } else { 288. }))
-        .track_scroll(&popup.scroll)
-        .max_h((height - px(12.)).min(px(if files { 660. } else { 320. })))
-        .overflow_y_scroll();
+    let mut menu = overlay::menu_panel(
+        "window-popup",
+        px(width).min((viewport.width - px(16.)).max(px(1.))),
+        (viewport.height - top - px(16.)).max(px(1.)),
+    )
+    .track_scroll(&popup.scroll);
     for (offset, &item) in popup.items.iter().enumerate() {
         if item == Changed(FileAction::Rule) {
-            menu = menu.child(div().my(px(4.)).h(px(1.)).bg(rgb(theme().border)));
+            menu = menu.child(overlay::menu_rule());
             continue;
         }
         let (name, hint) = item.caption();
-        let enabled = item.enabled(availability);
+        let id = ("window-command", offset);
+        if !item.enabled(availability) {
+            menu = menu.child(commands::disabled_item(id, name.into(), hint, false));
+            continue;
+        }
         menu = menu.child(
-            div()
-                .id(("window-command", offset))
-                .role(Role::MenuItem)
-                .aria_label(name)
-                .aria_disabled(!enabled)
+            shortcut_row(id, name.into(), hint)
                 .when(popup.selected == Some(offset), |s| {
                     s.bg(rgb(theme().active))
                 })
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(8.))
-                .h(px(28.))
-                .rounded(px(4.))
-                .child(name)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().subtle))
-                        .child(hint),
-                )
-                .when(!enabled, |s| s.opacity(0.5))
-                .when(enabled, |s| {
-                    s.tab_index(0)
-                        .button_feedback()
-                        .focus_visible(|s| s.bg(rgb(theme().active)))
-                        .on_click(cx.listener(move |v, _, w, cx| v.execute(item, w, cx)))
-                }),
+                .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                    if let Some(menu) = view.active_menu()
+                        && menu.selected != Some(offset)
+                    {
+                        menu.selected = Some(offset);
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    v.execute(item, w, cx);
+                })),
+        );
+    }
+    let mut backdrop = div().absolute().inset_0().top(top).occlude();
+    for button in [MouseButton::Left, MouseButton::Right] {
+        backdrop = backdrop.on_mouse_down(
+            button,
+            cx.listener(|v, _, _, cx| {
+                *v.active_menu() = None;
+                cx.stop_propagation();
+                cx.notify();
+            }),
         );
     }
     root.child(gpui::deferred(
         div()
             .absolute()
             .inset_0()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .top(px(28.))
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, _, _, cx| {
-                            *v.active_menu() = None;
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .child(backdrop)
             .child(placement.child(menu)),
     ))
 }
@@ -567,28 +724,24 @@ mod tests {
 
     #[test]
     fn keyboard_skips_disabled_save_and_outer_panes_never_offer_writes() {
-        let mut file = Popup::for_section(false, 0);
+        let mut file = Popup::for_section(WindowKind::Compare, 0);
         file.step(true, Availability::default());
         assert_eq!(file.selected, Some(2));
         file.step(
             false,
             Availability {
-                file: None,
                 reload: true,
                 save: false,
-                take_block: false,
-                edit_text: false,
+                ..Default::default()
             },
         );
         assert_eq!(file.selected, Some(1));
         file.step(
             false,
             Availability {
-                file: None,
                 reload: true,
                 save: true,
-                take_block: false,
-                edit_text: false,
+                ..Default::default()
             },
         );
         assert_eq!(file.selected, Some(0));
@@ -604,9 +757,75 @@ mod tests {
         }
     }
     #[test]
+    fn log_menu_uses_the_selected_commit_and_file_without_editor_commands() {
+        let sections = sections(WindowKind::LogGraph);
+        let all: Vec<_> = sections
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
+            .collect();
+        for command in [Save, Reload, Undo, Redo, Cut, Paste, TakeLeft, TakeRight] {
+            assert!(!all.contains(&command));
+        }
+        let empty = Availability {
+            log: true,
+            ..Default::default()
+        };
+        for command in [
+            CopyHash,
+            Copy,
+            SelectAll,
+            Split,
+            Previous,
+            Next,
+            Changed(FileAction::Log),
+        ] {
+            assert!(all.contains(&command));
+            assert!(!command.enabled(empty));
+        }
+        assert!(FindCommit.enabled(empty));
+        let mut file = Popup::for_section(WindowKind::LogGraph, 0);
+        file.step(true, empty);
+        assert_eq!(file.items[file.selected.unwrap()], Close);
+        let loaded = Availability {
+            has_commit: true,
+            has_diff: true,
+            file: Some(FileState {
+                active: true,
+                single: true,
+                ..Default::default()
+            }),
+            ..empty
+        };
+        file.step(true, loaded);
+        assert_eq!(
+            file.items[file.selected.unwrap()],
+            Changed(FileAction::OpenVersion)
+        );
+        file.step(true, loaded);
+        assert_eq!(
+            file.items[file.selected.unwrap()],
+            Changed(FileAction::Patch)
+        );
+        assert!(CopyHash.enabled(loaded) && Split.enabled(loaded));
+        for action in [
+            FileAction::Show,
+            FileAction::NewTab,
+            FileAction::Log,
+            FileAction::Blame,
+            FileAction::CompareLocal,
+            FileAction::CopyName,
+            FileAction::CopyPath,
+            FileAction::CopyRelative,
+        ] {
+            assert!(all.contains(&Changed(action)) && Changed(action).enabled(loaded));
+        }
+    }
+
+    #[test]
     fn editor_commands_are_scoped_to_their_window() {
-        for index in [true, false] {
-            let menus = sections(index);
+        for kind in [WindowKind::Index, WindowKind::Compare] {
+            let index = kind == WindowKind::Index;
+            let menus = sections(kind);
             assert_eq!(
                 menus.map(|s| s.0),
                 ["File", "Edit", "View", "Go To", "Window"]

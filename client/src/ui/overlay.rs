@@ -273,7 +273,7 @@ impl MenuKind {
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         #[cfg(windows)]
-        MenuKind::Application { .. } => 310.,
+        MenuKind::Application { .. } => super::window_menu::MENU_WIDTH,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(_) => 320.,
         MenuKind::BranchTreeSettings => 272.,

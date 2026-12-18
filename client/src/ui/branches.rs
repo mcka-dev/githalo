@@ -3222,31 +3222,8 @@ pub(super) fn menu_item_shortcut(
     on_click: impl Fn(&mut DesktopView, &gpui::ClickEvent, &mut Window, &mut Context<DesktopView>)
     + 'static,
 ) -> AnyElement {
-    let label = label.into();
     let on_click = std::rc::Rc::new(on_click);
-    div()
-        .id(id)
-        .role(Role::MenuItem)
-        .aria_label(label.clone())
-        .tab_index(0)
-        .px(px(8.))
-        .py(px(4.))
-        .min_h(px(27.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(14.))
-        .button_feedback()
-        .focus_visible(|s| s.bg(rgb(theme().active)))
-        .child(div().text_color(rgb(theme().text)).child(label))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.))
-                .text_color(rgb(theme().subtle))
-                .child(shortcut),
-        )
+    super::window_menu::shortcut_row(id, label.into(), shortcut)
         .on_click(cx.listener(move |view, event, window, cx| {
             cx.stop_propagation();
             view.run_menu_action(event, window, cx, std::rc::Rc::clone(&on_click));

@@ -649,7 +649,7 @@ fn native_workflow_round_trip() {
                                     "confirm clean"
                                 }
                                 20 if !root.join("clean-me.txt").exists() => "cleaned",
-                                21..=26 | 28 => {
+                                21..=26 | 28 | 30..=36 => {
                                     if completed.get() != phase {
                                         let completed = completed.clone();
                                         let step = phase;
@@ -666,7 +666,7 @@ fn native_workflow_round_trip() {
                                         });
                                         return false;
                                     }
-                                    "log file keyboard"
+                                    if phase >= 30 { "log menu" } else { "log file keyboard" }
                                 }
                                 27 if v.custom_tabs.active().is_some() => {
                                     use super::super::change_menu::CustomMainTabKind;
@@ -687,7 +687,7 @@ fn native_workflow_round_trip() {
                             };
                             recorded.lock().unwrap().push(step.to_owned());
                             phase += 1;
-                            phase == 30
+                            phase == 37
                         })
                         .unwrap();
                     if done {
@@ -707,7 +707,7 @@ fn native_workflow_round_trip() {
         }
     }
     let report = report.lock().unwrap();
-    assert_eq!(report.len(), 31, "{report:?}");
+    assert_eq!(report.len(), 38, "{report:?}");
     assert_eq!(git(&["branch", "--show-current"]).trim(), "test");
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(

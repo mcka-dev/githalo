@@ -312,115 +312,56 @@ impl DesktopView {
     pub(super) fn application_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let names = self.menu_titles.borrow();
         let active = self.active_application_section();
-        let button_bounds = self.menu_button_bounds.clone();
-        let titles = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .h_full()
-            .on_children_prepainted(move |bounds, _, _| {
-                *button_bounds.borrow_mut() = bounds;
-            })
-            .when(active.is_some(), |titles| {
-                titles
-                    .on_mouse_down_out(cx.listener(
-                        |view, event: &gpui::MouseDownEvent, window, cx| {
-                            if event.position.y < APPLICATION_BAR_HEIGHT
-                                && matches!(event.button, MouseButton::Left | MouseButton::Right)
-                                && view.active_application_section().is_some()
-                            {
-                                view.close_overlay(window, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-            })
-            .children(names.iter().enumerate().map(|(i, name)| {
-                div()
-                    .id(("app-menu", i))
-                    .role(Role::Button)
-                    .aria_label(name.clone())
-                    .tab_index(0)
-                    .flex_shrink_0()
-                    .px(px(6.))
-                    .when(active == Some(i), |s| s.bg(rgb(theme().active)))
-                    .rounded(px(4.))
-                    .button_feedback()
-                    .focus_visible(|s| s.bg(rgb(theme().active)))
-                    .child(name.clone())
-                    .on_mouse_move(cx.listener(move |view, _, window, cx| {
-                        if view
-                            .active_application_section()
-                            .is_some_and(|section| section != i)
-                        {
-                            view.open_application_menu(i, window, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.active_application_section() == Some(i) {
-                            view.close_overlay(window, cx);
-                        } else {
-                            view.open_application_menu(i, window, cx);
-                        }
-                    }))
-            }));
         Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .h(APPLICATION_BAR_HEIGHT)
-                .px(px(6.))
-                .border_b_1()
-                .border_color(rgb(theme().border))
-                .bg(rgb(theme().panel))
-                .child(titles)
-                .child(div().flex_1().min_w_0())
-                .when_some(self.workspace.active_branch(), |bar, branch| {
-                    bar.child(
-                        div()
-                            .id("current-branch")
-                            .role(Role::Button)
-                            .aria_label(branch.to_owned())
-                            .tab_index(0)
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .button_feedback()
-                            .child(icon(Icon::Branch, theme().brand))
-                            .child(elide(branch.to_owned()))
-                            .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
-                                v.open_branches(e.position(), w, cx)
-                            })),
-                    )
-                })
-                .child(
-                    icon_button(
-                        "workflow-repos",
-                        Icon::Repositories,
-                        tr!(ACTION_SWITCH_REPOSITORY),
-                    )
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.toggle_toolbar_picker(PickerKind::Repositories, w, cx)
-                    })),
+            window_menu::menu_bar(
+                names.iter().cloned(),
+                &self.menu_button_bounds,
+                active,
+                |view, section, window, cx| {
+                    if let Some(i) = section {
+                        view.open_application_menu(i, window, cx);
+                    } else {
+                        view.close_overlay(window, cx);
+                    }
+                },
+                cx,
+            )
+            .when_some(self.workspace.active_branch(), |bar, branch| {
+                bar.child(
+                    div()
+                        .id("current-branch")
+                        .role(Role::Button)
+                        .aria_label(branch.to_owned())
+                        .tab_index(0)
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .button_feedback()
+                        .child(icon(Icon::Branch, theme().brand))
+                        .child(elide(branch.to_owned()))
+                        .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                            v.open_branches(e.position(), w, cx)
+                        })),
                 )
-                .child(
-                    icon_button("workflow-more", Icon::More, tr!(WORKFLOW_MORE)).on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.toggle_toolbar_picker(PickerKind::Actions, w, cx)
-                        }),
-                    ),
+            })
+            .child(
+                icon_button(
+                    "workflow-repos",
+                    Icon::Repositories,
+                    tr!(ACTION_SWITCH_REPOSITORY),
+                )
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.toggle_toolbar_picker(PickerKind::Repositories, w, cx)
+                })),
+            )
+            .child(
+                icon_button("workflow-more", Icon::More, tr!(WORKFLOW_MORE)).on_click(
+                    cx.listener(|v, _, w, cx| v.toggle_toolbar_picker(PickerKind::Actions, w, cx)),
                 ),
+            ),
         )
     }
 

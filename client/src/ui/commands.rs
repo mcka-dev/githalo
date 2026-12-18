@@ -941,6 +941,7 @@ pub(super) fn disabled_item(
         .id(id)
         .role(Role::MenuItem)
         .aria_label(label.clone())
+        .aria_disabled(true)
         .min_h(px(27.))
         .px(px(8.))
         .flex()

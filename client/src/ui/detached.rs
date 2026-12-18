@@ -1,4 +1,5 @@
 use super::change_menu::{CommitChangeFileTarget, FileAction, FileState};
+use super::edit_menu::{EditCommand, EditMenuHost};
 use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit};
@@ -357,6 +358,7 @@ impl Log {
 pub(super) struct Inspector {
     owner: gpui::WeakEntity<DesktopView>,
     menu: Option<window_menu::Popup>,
+    menu_bounds: window_menu::MenuBounds,
     find: Entity<TextField>,
     no_match: bool,
     popup: Option<(Point<Pixels>, String)>,
@@ -404,6 +406,7 @@ impl Inspector {
         Self {
             owner,
             menu: None,
+            menu_bounds: Default::default(),
             find: cx.new(|cx| TextField::search(msg::WORKFLOW_FIND, cx)),
             no_match: false,
             popup: None,
@@ -691,6 +694,46 @@ impl Inspector {
                 self.log_file_focus.focus(w, cx);
                 "ctrl-d"
             }
+            30 => {
+                w.activate_window();
+                self.log_file_focus.focus(w, cx);
+                "f10"
+            }
+            31 => {
+                assert_eq!(self.menu.as_ref().and_then(|m| m.section), Some(0));
+                let buttons = self.menu_bounds.borrow();
+                assert_eq!(buttons.len(), 5);
+                assert!(buttons[0].size.width < buttons[4].size.width);
+                let position = buttons[1].center();
+                w.defer(cx, move |w, cx| {
+                    w.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+                return true;
+            }
+            32 => {
+                assert_eq!(self.menu.as_ref().and_then(|m| m.section), Some(1));
+                "right"
+            }
+            33 => {
+                assert_eq!(self.menu.as_ref().and_then(|m| m.section), Some(2));
+                "alt-g"
+            }
+            34 => {
+                assert_eq!(self.menu.as_ref().and_then(|m| m.section), Some(3));
+                "down"
+            }
+            35 => "enter",
+            36 => {
+                assert!(self.menu.is_none());
+                assert!(self.query.focus_handle(cx).is_focused(w));
+                return true;
+            }
             _ => unreachable!(),
         };
         w.defer(cx, move |w, cx| {
@@ -700,6 +743,17 @@ impl Inspector {
             );
         });
         true
+    }
+
+    fn selected_commit(&self) -> Option<&Commit> {
+        let log = self.log.as_ref()?;
+        log.commits.get(log.selected?)
+    }
+
+    fn focused_search(&self, window: &Window, cx: &App) -> Option<&Entity<TextField>> {
+        [&self.query, &self.find]
+            .into_iter()
+            .find(|field| field.focus_handle(cx).is_focused(window))
     }
 
     fn file_state(&self, cx: &App) -> Option<FileState> {
@@ -1052,10 +1106,32 @@ impl MenuHost for Inspector {
                     w.remove_window();
                 }
             }
+            Item::CopyHash => {
+                if let Some(commit) = self.selected_commit() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(commit.oid.clone()));
+                }
+            }
+            Item::FindCommit => self.query.focus_handle(cx).focus(w, cx),
             Item::Find => self.find.focus_handle(cx).focus(w, cx),
             Item::FindNext => self.find_next(w, cx),
             Item::TakeLeft => self.take_draft_block(0, w, cx),
             Item::TakeRight => self.take_draft_block(1, w, cx),
+            Item::Copy | Item::SelectAll if self.log.is_some() => {
+                if let Some(field) = self.focused_search(w, cx) {
+                    let command = if item == Item::Copy {
+                        EditCommand::Copy
+                    } else {
+                        EditCommand::SelectAll
+                    };
+                    field.update(cx, |field, cx| field.run_edit_command(command, w, cx));
+                } else if let Some(patch) = &self.patch {
+                    if item == Item::SelectAll {
+                        patch.select_all_diff(self.split);
+                    } else if let Some(text) = patch.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
             Item::Undo | Item::Redo | Item::Cut | Item::Paste | Item::SelectAll => {
                 if let Some(editor) = self.edit.as_ref().and_then(|edit| edit.pane(edit.active)) {
                     editor.focus_handle(cx).focus(w, cx);
@@ -1116,8 +1192,14 @@ impl Render for Inspector {
                 });
             }),
         };
+        let log = self.log.is_some();
+        let search = self.focused_search(window, cx);
         let root = div()
-            .key_context("Inspector")
+            .key_context(if log {
+                "Inspector InspectorLog"
+            } else {
+                "Inspector"
+            })
             .track_focus(&self.focus)
             .flex()
             .flex_col()
@@ -1152,9 +1234,29 @@ impl Render for Inspector {
         window_menu::with_menu(
             root,
             self.menu.clone(),
-            window.viewport_size().height,
-            false,
+            window.viewport_size(),
+            if log {
+                WindowKind::LogGraph
+            } else {
+                WindowKind::Compare
+            },
+            &self.menu_bounds,
             window_menu::Availability {
+                log,
+                has_commit: self.selected_commit().is_some(),
+                has_diff: self.patch.is_some(),
+                can_copy: search.map_or_else(
+                    || {
+                        self.patch
+                            .as_ref()
+                            .is_some_and(|patch| patch.selection.has_selection())
+                    },
+                    |field| field.read(cx).edit_command_enabled(EditCommand::Copy),
+                ),
+                can_select_all: search.map_or_else(
+                    || self.patch.is_some(),
+                    |field| field.read(cx).edit_command_enabled(EditCommand::SelectAll),
+                ),
                 file: self.menu.as_ref().and_then(|_| self.file_state(cx)),
                 save: self.edit.as_ref().is_some_and(|edit| edit.can_save(cx)),
                 reload: self.can_reload_working(cx),
