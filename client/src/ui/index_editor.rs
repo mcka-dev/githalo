@@ -74,34 +74,62 @@ impl DesktopView {
             .spawn(async move { load_index(&snapshot, &path) });
         cx.spawn(async move |owner, cx| {
             let result = task.await;
-            let _ = owner.update(cx, |view, cx| {
+            let opened = owner.update(cx, |view, cx| {
                 if view.active_worktree() != Some(&target) {
-                    return;
+                    return None;
                 }
-                let result = result.and_then(|(doc, navigation)| {
-                    let title = format!(
-                        "{} · {} · GitHalo",
-                        doc.revision.path().display(),
-                        tr!(WORKFLOW_INDEX)
-                    );
-                    let options = super::detached::options(title, cx);
-                    let parent = cx.weak_entity();
-                    cx.open_window(options, |window, cx| {
-                        cx.new(|cx| IndexWindow::new(parent, doc, navigation, window, cx))
-                    })
-                    .map_err(|e| e.to_string())
-                });
                 match result {
-                    Ok(handle) => {
-                        if let Ok(entity) = handle.entity(cx) {
-                            view.index_windows.retain(|w| w.upgrade().is_some());
-                            view.index_windows.push(entity.downgrade());
-                        }
+                    Ok((doc, navigation)) => {
+                        let title = format!(
+                            "{} · {} · GitHalo",
+                            doc.revision.path().display(),
+                            tr!(WORKFLOW_INDEX)
+                        );
+                        let options = super::detached::options(title, cx);
+                        let parent = cx.weak_entity();
+                        Some(cx.open_window(options, move |window, cx| {
+                            cx.new(|cx| IndexWindow::new(parent, doc, navigation, window, cx))
+                        }))
                     }
-                    Err(error) => view.notice = Some(error),
+                    Err(error) => {
+                        view.notice = Some(error);
+                        cx.notify();
+                        None
+                    }
                 }
-                cx.notify();
             });
+            let Some(opened) = opened.ok().flatten() else {
+                return;
+            };
+            match opened.await {
+                Ok(handle) => {
+                    let registered = owner.update(cx, |view, cx| {
+                        if view.active_worktree() != Some(&target) {
+                            return false;
+                        }
+                        let Ok(entity) = handle.entity(cx) else {
+                            return false;
+                        };
+                        view.index_windows.retain(|w| w.upgrade().is_some());
+                        view.index_windows.push(entity.downgrade());
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(registered, Ok(true)) {
+                        cx.update(|cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                }
+                Err(error) => {
+                    let _ = owner.update(cx, |view, cx| {
+                        if view.active_worktree() == Some(&target) {
+                            view.notice = Some(error.to_string());
+                            cx.notify();
+                        }
+                    });
+                }
+            }
         })
         .detach();
     }

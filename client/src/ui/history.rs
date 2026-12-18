@@ -27,7 +27,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div,
     Font, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful,
+    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollEvent, SharedString, Stateful,
     StyledText, TextAlign, TextLayout, TextRun, TextSystem, Window, WindowTextSystem, canvas, div,
     fill, point, prelude::*, px, relative, rems, rgb, rgba, size, uniform_list,
 };
@@ -1189,7 +1189,7 @@ impl DesktopView {
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
                                         let mods = event.modifiers();
-                                        let toggle = mods.secondary();
+                                        let toggle = mods.secondary(cx);
                                         view.handle_commit_click(
                                             &oid, mods.shift, toggle, window, cx,
                                         );
@@ -7200,7 +7200,7 @@ pub(super) fn attach_split_hscroll_handlers(container: Div, h_scroll: SplitHScro
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let wheel_hs = wheel_hs.clone();
-                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
                             return;
                         }

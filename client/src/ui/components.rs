@@ -1245,7 +1245,7 @@ pub(super) fn app_mark(size: f32) -> impl IntoElement {
     static MARK: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
     let image = MARK.get_or_init(|| {
         std::sync::Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             include_bytes!("../../../docs/design/githalo-logo.png").to_vec(),
         ))
     });

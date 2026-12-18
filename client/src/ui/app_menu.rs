@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use githalo::code_style::DEFAULT_CODE_FONT_SIZE;
 use githalo::i18n::{CommitDetailsPosition, LanguagePreference};
 use githalo::theme::ThemePreference;
+use githalo::updater::RELEASES_PAGE_URL;
 use githalo::workspace::{Action, DailyAction, Panel};
 use gpui::{
     App, ClipboardItem, Context, Div, Focusable, FontWeight, KeyBinding, Menu, MenuItem, OsAction,
@@ -21,7 +22,6 @@ use super::{
 };
 
 const GITHUB_URL: &str = "https://github.com/chobitsX/githalo";
-const RELEASES_URL: &str = "https://github.com/chobitsX/githalo/releases";
 const ISSUES_URL: &str = "https://github.com/chobitsX/githalo/issues";
 
 actions!(
@@ -155,65 +155,60 @@ impl Default for AppMenuState {
 }
 
 pub(super) fn bindings() -> Vec<KeyBinding> {
-    let mod_key = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     let mut bindings = vec![
-        KeyBinding::new(&format!("{mod_key}-,"), OpenSettings, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-o"), AddLocalRepo, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!(","), OpenSettings, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("o"), AddLocalRepo, Some("GitClient")),
         KeyBinding::new(
-            &format!("alt-{mod_key}-y"),
+            primary_keystroke!("alt-", "y"),
             ReloadFromDisk,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-w"), CloseActiveTab, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-\\"), ToggleSidebar, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-1"), ShowPanelRepos, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-2"), ShowPanelFiles, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-3"), ShowPanelCommit, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("w"), CloseActiveTab, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("\\"), ToggleSidebar, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("1"), ShowPanelRepos, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("2"), ShowPanelFiles, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("3"), ShowPanelCommit, Some("GitClient")),
         KeyBinding::new(
-            &format!("{mod_key}-4"),
+            primary_keystroke!("4"),
             ShowPanelWorktrees,
             Some("GitClient"),
         ),
-        KeyBinding::new(&format!("{mod_key}-5"), ShowPanelStash, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-f"), MenuFind, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("5"), ShowPanelStash, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("f"), MenuFind, Some("GitClient")),
         KeyBinding::new("shift-f6", PreviousChange, Some("GitClient")),
         KeyBinding::new("f6", NextChange, Some("GitClient")),
-        KeyBinding::new(&format!("alt-{mod_key}-f"), MenuReplace, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("alt-", "f"), MenuReplace, Some("GitClient")),
         KeyBinding::new(
-            &format!("{mod_key}-g"),
+            primary_keystroke!("g"),
             MenuGotoLine,
             Some("GitClient && !WorkflowKeys"),
         ),
-        KeyBinding::new(&format!("{mod_key}-="), ZoomIn, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-+"), ZoomIn, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}--"), ZoomOut, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-0"), ZoomReset, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("="), ZoomIn, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("+"), ZoomIn, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("-"), ZoomOut, Some("GitClient")),
+        KeyBinding::new(primary_keystroke!("0"), ZoomReset, Some("GitClient")),
         KeyBinding::new(
-            &format!("alt-{mod_key}-="),
+            primary_keystroke!("alt-", "="),
             CodeFontIncrease,
             Some("GitClient"),
         ),
         KeyBinding::new(
-            &format!("alt-{mod_key}-+"),
+            primary_keystroke!("alt-", "+"),
             CodeFontIncrease,
             Some("GitClient"),
         ),
         KeyBinding::new(
-            &format!("alt-{mod_key}--"),
+            primary_keystroke!("alt-", "-"),
             CodeFontDecrease,
             Some("GitClient"),
         ),
         KeyBinding::new(
-            &format!("alt-{mod_key}-0"),
+            primary_keystroke!("alt-", "0"),
             CodeFontReset,
             Some("GitClient"),
         ),
         KeyBinding::new(
-            &format!("{mod_key}-m"),
+            primary_keystroke!("m"),
             MinimizeWindow,
             Some("GitClient && !WorkflowKeys"),
         ),
@@ -245,7 +240,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &OpenGitHub, cx| cx.open_url(GITHUB_URL));
-    cx.on_action(|_: &OpenReleases, cx| cx.open_url(RELEASES_URL));
+    cx.on_action(|_: &OpenReleases, cx| cx.open_url(RELEASES_PAGE_URL));
     cx.on_action(|_: &ReportIssue, cx| cx.open_url(ISSUES_URL));
 }
 

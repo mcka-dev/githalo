@@ -13,7 +13,7 @@ pub(super) fn options(title: String, cx: &App) -> WindowOptions {
             title: Some(title.into()),
             ..Default::default()
         }),
-        window_bounds: Some(WindowBounds::centered(size(px(1160.), px(760.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1160.), px(760.)), cx)),
         window_min_size: Some(size(px(680.), px(420.))),
         ..Default::default()
     }
@@ -120,7 +120,11 @@ impl DesktopView {
         source: Source,
         cx: &mut Context<Self>,
     ) {
-        let title = format!("{} · {} · GitHalo", path.display(), tr!(WORKFLOW_COMPARE));
+        let title = format!(
+            "{} · {} · GitHalo",
+            path.display(),
+            tr!(WORKFLOW_COMPARE)
+        );
         let labels = (
             format!("{} ({})", path.display(), labels.0),
             format!("{} ({})", path.display(), labels.1),
@@ -136,7 +140,7 @@ impl DesktopView {
             }
             _ => None,
         };
-        let result = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut view = Inspector::new(None, split, window, cx);
                 view.edit = editing;
@@ -144,16 +148,22 @@ impl DesktopView {
                 view
             })
         });
-        if let Ok(handle) = &result
-            && let Ok(entity) = handle.entity(cx)
-        {
-            self.compare_windows.retain(|w| w.upgrade().is_some());
-            self.compare_windows.push(entity.downgrade());
-        }
-        if let Err(e) = result {
-            self.notice = Some(e.to_string());
-            cx.notify();
-        }
+        cx.spawn(async move |owner, cx| {
+            let result = opened.await;
+            let _ = owner.update(cx, |view, cx| match result {
+                Ok(handle) => {
+                    if let Ok(entity) = handle.entity(cx) {
+                        view.compare_windows.retain(|w| w.upgrade().is_some());
+                        view.compare_windows.push(entity.downgrade());
+                    }
+                }
+                Err(error) => {
+                    view.notice = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_log(&mut self, cx: &mut Context<Self>) {
@@ -261,7 +271,7 @@ impl DesktopView {
             .unwrap_or(0);
         let split = self.diff_side_by_side;
         let options = options(title, cx);
-        let result = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut view = Inspector::new(Some(log), split, window, cx);
                 if path.is_some() || branch.is_some() {
@@ -272,10 +282,15 @@ impl DesktopView {
                 view
             })
         });
-        if let Err(e) = result {
-            self.notice = Some(e.to_string());
-            cx.notify();
-        }
+        cx.spawn(async move |owner, cx| {
+            if let Err(error) = opened.await {
+                let _ = owner.update(cx, |view, cx| {
+                    view.notice = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 

@@ -63,7 +63,7 @@ pub(super) enum MenuKind {
     RepositorySettings(WorktreeId),
     Workflow(&'static [super::commands::Command]),
     #[cfg(windows)]
-    Application(Rc<gpui::OwnedMenu>),
+    Application(Rc<gpui::Menu>),
     #[cfg(windows)]
     Spelling(Rc<super::spelling::Report>),
     RepoTab(githalo::worktree::WorktreeId),
@@ -989,9 +989,7 @@ impl DesktopView {
         let parent_weak = parent_entity.downgrade();
         let ui_scale = self.ui_scale;
 
-        // Defer window mutation outside `DesktopView`'s active `&mut self` update borrow because
-        // GPUI synchronously calls `window.draw(cx)` inside `open_window`, which renders
-        // `PopupMenuWindow` and calls `parent.update(...)`.
+        // Move or close any existing popup after the parent view's update completes.
         cx.defer(move |cx| {
             let (still_current, existing_handle) = {
                 let view = parent_entity.read(cx);
@@ -1074,49 +1072,53 @@ impl DesktopView {
                 },
             );
 
-            match opened {
-                Ok(handle) => {
-                    #[cfg(target_os = "macos")]
-                    let captured_ns = mac_popup::capture_active_popup_window();
-                    parent_entity.update(cx, |view, cx| {
-                        if view.popup_menu_seq == seq {
-                            view.popup_menu = Some(handle);
-                            view.popup_menu_visible = true;
-                            #[cfg(target_os = "macos")]
-                            {
-                                view.popup_ns_window = captured_ns;
-                            }
-                            cx.notify();
-                        } else {
-                            #[cfg(target_os = "macos")]
-                            if let Some(raw) = captured_ns {
-                                mac_popup::hide_window(raw);
-                            }
-                            cx.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, _| {
-                                    window.remove_window();
-                                });
-                            });
-                        }
-                    });
-                }
-                Err(_) => {
-                    // Graceful fallback to in-window popover on platforms without PopUp window support.
-                    let _ = main_handle.update(cx, |_, main_window, cx| {
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                cx.update(|cx| match opened {
+                    Ok(handle) => {
+                        #[cfg(target_os = "macos")]
+                        let captured_ns = mac_popup::capture_active_popup_window();
                         parent_entity.update(cx, |view, cx| {
                             if view.popup_menu_seq == seq {
-                                view.popup_menu_visible = false;
-                                view.overlay = Some(Overlay::Menu {
-                                    kind,
-                                    anchor: anchor + point(px(1.), px(9.)),
-                                });
-                                view.overlay_focus.focus(main_window, cx);
+                                view.popup_menu = Some(handle);
+                                view.popup_menu_visible = true;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    view.popup_ns_window = captured_ns;
+                                }
                                 cx.notify();
+                            } else {
+                                #[cfg(target_os = "macos")]
+                                if let Some(raw) = captured_ns {
+                                    mac_popup::hide_window(raw);
+                                }
+                                cx.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, _| {
+                                        window.remove_window();
+                                    });
+                                });
                             }
                         });
-                    });
-                }
-            }
+                    }
+                    Err(_) => {
+                        // Graceful fallback to in-window popover on platforms without PopUp window support.
+                        let _ = main_handle.update(cx, |_, main_window, cx| {
+                            parent_entity.update(cx, |view, cx| {
+                                if view.popup_menu_seq == seq {
+                                    view.popup_menu_visible = false;
+                                    view.overlay = Some(Overlay::Menu {
+                                        kind,
+                                        anchor: anchor + point(px(1.), px(9.)),
+                                    });
+                                    view.overlay_focus.focus(main_window, cx);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                });
+            })
+            .detach();
         });
     }
 
@@ -3388,6 +3390,7 @@ mod tests {
                                     })
                                 })
                             })
+                            .await
                             .unwrap();
                         handle
                             .update(cx, |_, window, _| window.activate_window())

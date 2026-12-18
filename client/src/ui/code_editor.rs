@@ -14,7 +14,7 @@ use githalo::workspace::BlameLine;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollWheelEvent,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollEvent,
     SharedString, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
     actions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
@@ -65,7 +65,6 @@ actions!(
 pub(super) fn bind_keys(cx: &mut App) {
     const CTX: Option<&str> = Some("CodeEditor");
     let (
-        mod_key,
         word_left,
         word_right,
         sel_word_left,
@@ -79,7 +78,6 @@ pub(super) fn bind_keys(cx: &mut App) {
         open_replace,
     ) = if cfg!(target_os = "macos") {
         (
-            "cmd",
             "alt-left",
             "alt-right",
             "alt-shift-left",
@@ -94,7 +92,6 @@ pub(super) fn bind_keys(cx: &mut App) {
         )
     } else {
         (
-            "ctrl",
             "ctrl-left",
             "ctrl-right",
             "ctrl-shift-left",
@@ -138,17 +135,17 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Newline, CTX),
         KeyBinding::new("tab", Indent, CTX),
         KeyBinding::new("shift-tab", Outdent, CTX),
-        KeyBinding::new(&format!("{mod_key}-a"), SelectAll, CTX),
-        KeyBinding::new(&format!("{mod_key}-x"), Cut, CTX),
-        KeyBinding::new(&format!("{mod_key}-c"), Copy, CTX),
-        KeyBinding::new(&format!("{mod_key}-v"), Paste, CTX),
-        KeyBinding::new(&format!("{mod_key}-z"), Undo, CTX),
-        KeyBinding::new(&format!("{mod_key}-shift-z"), Redo, CTX),
-        KeyBinding::new(&format!("{mod_key}-y"), Redo, CTX),
+        KeyBinding::new(primary_keystroke!("a"), SelectAll, CTX),
+        KeyBinding::new(primary_keystroke!("x"), Cut, CTX),
+        KeyBinding::new(primary_keystroke!("c"), Copy, CTX),
+        KeyBinding::new(primary_keystroke!("v"), Paste, CTX),
+        KeyBinding::new(primary_keystroke!("z"), Undo, CTX),
+        KeyBinding::new(primary_keystroke!("shift-z"), Redo, CTX),
+        KeyBinding::new(primary_keystroke!("y"), Redo, CTX),
         KeyBinding::new("f3", ToggleBookmark, CTX),
-        KeyBinding::new(&format!("{mod_key}-f"), OpenFind, CTX),
+        KeyBinding::new(primary_keystroke!("f"), OpenFind, CTX),
         KeyBinding::new(open_replace, OpenReplace, CTX),
-        KeyBinding::new(&format!("{mod_key}-g"), OpenGotoLine, CTX),
+        KeyBinding::new(primary_keystroke!("g"), OpenGotoLine, CTX),
     ]);
 }
 
@@ -2204,7 +2201,7 @@ impl CodeEditor {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2853,7 +2850,7 @@ impl Render for CodeEditor {
             .role(Role::TextInput)
             .track_focus(&self.focus)
             .tab_index(0)
-            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_left_mouse_down))
             .on_mouse_down(
                 MouseButton::Right,

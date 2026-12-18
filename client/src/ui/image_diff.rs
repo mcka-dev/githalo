@@ -737,7 +737,7 @@ fn picture_area(pair: Rc<Pair>, controls: Rc<Controls>, old: bool, wipe: bool) -
             .absolute()
             .inset_0(),
         )
-        .on_scroll_wheel(move |event, window, cx| {
+        .on_scroll(move |event, window, cx| {
             let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
             if dy == 0. {
                 return;

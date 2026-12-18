@@ -65,24 +65,23 @@ fn native_workflow_round_trip() {
         .run(move |cx| {
             super::super::bind_keys(cx);
             let options = super::super::detached::options("Workflow test".into(), cx);
-            let handle = cx
-                .open_window(options, |w, cx| {
-                    cx.new(|cx| {
-                        DesktopView::new(
-                            w,
-                            AppPreferences {
-                                start_working_tree: true,
-                                workflow_keys: true,
-                                ..Default::default()
-                            },
-                            None,
-                            cx,
-                        )
-                    })
+            let opened = cx.open_window(options, |w, cx| {
+                cx.new(|cx| {
+                    DesktopView::new(
+                        w,
+                        AppPreferences {
+                            start_working_tree: true,
+                            workflow_keys: true,
+                            ..Default::default()
+                        },
+                        None,
+                        cx,
+                    )
                 })
-                .unwrap();
+            });
             let background = cx.background_executor().clone();
             cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
                 let mut phase = 0;
                 let mut staged = false;
                 let mut unstaged = false;
@@ -198,7 +197,7 @@ fn native_workflow_round_trip() {
                                             .items
                                             .iter()
                                             .find_map(|item| match item {
-                                                gpui::OwnedMenuItem::Action { action, .. }
+                                                gpui::MenuItem::Action { action, .. }
                                                     if action.as_any().downcast_ref::<Invoke>()
                                                         == Some(&Invoke(Cmd::Stage)) =>
                                                 {
