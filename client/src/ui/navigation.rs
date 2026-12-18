@@ -124,7 +124,7 @@ impl DesktopView {
             .justify_center()
             .size(rems(1.75))
             .rounded(px(5.))
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .button_feedback()
             .focus_visible(|s| s.bg(rgb(theme().hover)))
             .child(placement_icon(state))
             .on_key_down(cx.listener(|v, key: &gpui::KeyDownEvent, w, cx| {

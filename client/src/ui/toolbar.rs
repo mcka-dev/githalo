@@ -479,13 +479,7 @@ impl DesktopView {
             .when(selected, |r| {
                 r.bg(rgb(theme().active)).aria_active_descendant()
             })
-            .hover(move |r| {
-                r.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
+            .selectable_button_feedback(selected)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if scope == view.workspace.selected {
                     view.run_toolbar_action(command, window, cx);

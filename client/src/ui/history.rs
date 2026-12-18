@@ -334,13 +334,7 @@ impl DesktopView {
                                                     } else {
                                                         theme().sidebar_bg
                                                     }))
-                                                    .hover(move |tab| {
-                                                        tab.bg(rgb(if is_active {
-                                                            theme().panel
-                                                        } else {
-                                                            theme().hover
-                                                        }))
-                                                    })
+                                                    .selectable_button_feedback(is_active)
                                                     .child(file_type_icon(&open.path))
                                                     .child(
                                                         elide(label)
@@ -368,10 +362,7 @@ impl DesktopView {
                                                             .justify_center()
                                                             .text_size(px(11.))
                                                             .text_color(rgb(theme().subtle))
-                                                            .hover(|s| {
-                                                                s.bg(rgb(theme().hover))
-                                                                    .text_color(rgb(theme().text))
-                                                            })
+                                                            .button_feedback()
                                                             .child("×")
                                                             .on_click(cx.listener(
                                                                 move |view, _, window, cx| {
@@ -575,13 +566,7 @@ impl DesktopView {
                                                         .items_center()
                                                         .justify_center()
                                                         .when(active, |b| b.bg(rgb(t.brand_bg)))
-                                                        .hover(move |s| {
-                                                            s.bg(rgb(if active {
-                                                                t.brand_bg
-                                                            } else {
-                                                                t.hover
-                                                            }))
-                                                        })
+                                                        .selectable_button_feedback(active)
                                                         .focus_visible(move |s| {
                                                             s.border_color(rgb(t.brand))
                                                         })
@@ -1299,7 +1284,7 @@ impl DesktopView {
                             .px(px(10.))
                             .gap(px(8.))
                             .when(self.graph_worktree, |row| row.bg(rgb(theme().active)))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .selectable_button_feedback(self.graph_worktree)
                             .child(tr!(COMMIT_WORKING_TREE))
                             .child(format!("({count})"))
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -1755,7 +1740,7 @@ impl DesktopView {
             .when(expanded, |h| {
                 h.border_b_1().border_color(rgb(theme().border))
             })
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .button_feedback()
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -1935,7 +1920,7 @@ impl DesktopView {
                                             .font_family(mono_font())
                                             .text_size(px(10.5))
                                             .text_color(rgb(theme().link))
-                                            .hover(|s| s.bg(rgb(theme().hover)))
+                                            .button_feedback()
                                             .child(short)
                                             .on_click(window.listener_for(
                                                 &entity,
@@ -1963,10 +1948,7 @@ impl DesktopView {
                                             .rounded(px(4.))
                                             .text_size(px(10.5))
                                             .text_color(rgb(theme().subtle))
-                                            .hover(|s| {
-                                                s.bg(rgb(theme().hover))
-                                                    .text_color(rgb(theme().text))
-                                            })
+                                            .button_feedback()
                                             .child(tr!(LOG_ONLY))
                                             .on_click(window.listener_for(
                                                 &entity,
@@ -2561,7 +2543,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .text_color(rgb(theme().link))
                     .tooltip(tooltip(oid.clone()))
-                    .hover(|s| s.bg(rgb(theme().accent_bg)))
+                    .button_feedback()
                     .child(div().font_family(mono_font()).child(short_oid))
                     .child(icon_sized(Icon::Copy, theme().subtle, 12.))
                     .when(!self.history_details.holding, |b| {
@@ -2731,7 +2713,7 @@ impl DesktopView {
                         .rounded(px(4.))
                         .text_size(rems(0.73))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .child(icon(
                             if expanded {
                                 Icon::ChevronDown
@@ -2900,7 +2882,7 @@ impl DesktopView {
             .max_w_full()
             .rounded(px(4.))
             .when(active, |d| d.border_1().border_color(rgb(theme().brand)))
-            .hover(|s| s.opacity(0.86))
+            .selectable_button_feedback(active)
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
             }))
@@ -4960,34 +4942,24 @@ fn diff_block_action_button(
     callback: DiffBlockCallback,
 ) -> AnyElement {
     let t = theme();
-    let (base_bg, base_border, icon_color, hover_bg, hover_border) = match tone {
+    let (base_bg, base_border, icon_color, button_tone) = match tone {
         DiffActionTone::Stage => (
             t.success_bg,
             t.success_border,
             t.success,
-            t.brand_bg,
-            t.brand,
+            ButtonTone::Selected,
         ),
-        DiffActionTone::Revert => (
+        DiffActionTone::Revert => (t.card, t.border_strong, t.text, ButtonTone::Danger),
+        DiffActionTone::ApplyToLocal => (
             t.card,
             t.border_strong,
             t.text,
-            t.danger_bg,
-            t.danger_border,
-        ),
-        DiffActionTone::ApplyToLocal => {
             if block_kind == DiffBlockKind::Added {
-                (
-                    t.card,
-                    t.border_strong,
-                    t.text,
-                    t.danger_bg,
-                    t.danger_border,
-                )
+                ButtonTone::Danger
             } else {
-                (t.card, t.border_strong, t.text, t.brand_bg, t.brand)
-            }
-        }
+                ButtonTone::Selected
+            },
+        ),
     };
 
     let mut btn = div()
@@ -5009,7 +4981,7 @@ fn diff_block_action_button(
         btn = btn.opacity(0.42);
     } else {
         btn = btn
-            .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
+            .button_feedback_for(button_tone)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -6731,11 +6703,7 @@ impl SplitDiffRow {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .hover(move |s| {
-                                s.bg(rgb(t.brand_bg))
-                                    .border_color(rgb(t.brand_border))
-                                    .text_color(rgb(t.brand_text))
-                            })
+                            .button_feedback_for(ButtonTone::Selected)
                             .child(icon_sized(Icon::Maximize, t.brand_text, 10.5))
                             .child(elide(display))
                             .on_click(move |_, window, cx| cb(line, window, cx))
@@ -7900,7 +7868,7 @@ impl DiffLine {
                         .tooltip(tooltip(
                             tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
                         ))
-                        .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
+                        .button_feedback_for(ButtonTone::Selected)
                         .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
                         .child(tr!(COMMON_FULL_FILE))
                         .on_click(move |_, window, cx| cb(target_line, window, cx)),

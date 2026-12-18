@@ -245,7 +245,7 @@ impl DesktopView {
                 } else {
                     theme().card
                 }))
-                .hover(|s| s.border_color(rgb(if active { theme().brand } else { theme().muted })))
+                .selectable_button_feedback(active)
                 .child(
                     div()
                         .flex()
@@ -427,7 +427,7 @@ impl DesktopView {
                                         .gap(px(8.))
                                         .px(px(8.))
                                         .rounded(px(4.))
-                                        .hover(|s| s.bg(rgb(theme().hover)))
+                                        .button_feedback()
                                         .child(
                                             div()
                                                 .w(px(14.))

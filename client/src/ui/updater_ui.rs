@@ -585,7 +585,7 @@ impl DesktopView {
                                     .rounded(px(5.))
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().link))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
+                                    .button_feedback()
                                     .child(tr!(UPDATE_RELEASE_NOTES))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&release_url);
@@ -905,9 +905,9 @@ impl DesktopView {
     ) -> Option<AnyElement> {
         let info = status_bar_pill_summary(&self.app_update)?;
         let t = theme();
-        let (bg, border, fg, icon_color, dot_color, hover_bg, hover_border) = match info.tone {
+        let (bg, border, fg, icon_color, dot_color, button_tone) = match info.tone {
             UpdateTone::Checking => (
-                t.card, t.border, t.muted, t.muted, t.brand, t.hover, t.brand,
+                t.card, t.border, t.muted, t.muted, t.brand, ButtonTone::Neutral,
             ),
             UpdateTone::Available => (
                 t.card,
@@ -915,8 +915,7 @@ impl DesktopView {
                 t.muted,
                 t.muted,
                 t.warning,
-                t.hover,
-                t.border_strong,
+                ButtonTone::Neutral,
             ),
             UpdateTone::Downloading => (
                 t.brand_bg,
@@ -924,8 +923,7 @@ impl DesktopView {
                 t.brand_text,
                 t.brand_text,
                 t.brand,
-                t.brand_bg,
-                t.brand,
+                ButtonTone::Selected,
             ),
             UpdateTone::Ready => (
                 t.success_bg,
@@ -933,8 +931,7 @@ impl DesktopView {
                 t.success,
                 t.success,
                 t.success,
-                t.success_bg,
-                t.success,
+                ButtonTone::Selected,
             ),
             UpdateTone::Error => (
                 t.danger_bg,
@@ -942,8 +939,7 @@ impl DesktopView {
                 t.error,
                 t.error,
                 t.error,
-                t.danger_bg,
-                t.error,
+                ButtonTone::Danger,
             ),
         };
         let tip = info.tooltip.clone();
@@ -990,7 +986,7 @@ impl DesktopView {
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
-                .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
+                .button_feedback_for(button_tone)
                 .tooltip(tooltip(tip))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {

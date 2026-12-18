@@ -210,7 +210,7 @@ impl DesktopView {
                 .tab_index(0)
                 .cursor_pointer()
                 .text_size(rems(0.64))
-                .hover(move |s| s.border_color(rgb(fg)))
+                .button_feedback()
                 .focus_visible(move |s| s.border_color(rgb(t.link)))
                 .tooltip(tooltip(tip))
                 .on_click(window.listener_for(
@@ -271,7 +271,7 @@ impl DesktopView {
                     .cursor_pointer()
                     .text_color(rgb(fg))
                     .font_weight(FontWeight::MEDIUM)
-                    .hover(|s| s.underline())
+                    .button_feedback_for(ButtonTone::Link)
                     .focus_visible(|s| s.underline())
                     .child(label)
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {
@@ -297,7 +297,7 @@ impl DesktopView {
                     .cursor_pointer()
                     .text_color(rgb(fg))
                     .font_weight(FontWeight::MEDIUM)
-                    .hover(|s| s.underline())
+                    .button_feedback_for(ButtonTone::Link)
                     .focus_visible(|s| s.underline())
                     .child(label)
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {

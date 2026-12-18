@@ -1627,7 +1627,7 @@ impl DesktopView {
                     }))
                     .text_color(rgb(if split { theme().text } else { theme().subtle }))
                     .when(split, |s| s.font_weight(FontWeight::MEDIUM))
-                    .hover(|s| s.text_color(rgb(theme().text)))
+                    .selectable_button_feedback(split)
                     .child(tr!(WINDOW_SPLIT))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(true, cx);
@@ -1653,7 +1653,7 @@ impl DesktopView {
                     }))
                     .text_color(rgb(if !split { theme().text } else { theme().subtle }))
                     .when(!split, |s| s.font_weight(FontWeight::MEDIUM))
-                    .hover(|s| s.text_color(rgb(theme().text)))
+                    .selectable_button_feedback(!split)
                     .child(tr!(COMMON_UNIFIED))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(false, cx);
@@ -1713,7 +1713,7 @@ impl DesktopView {
                 btn.tooltip(tooltip(
                     tr!(WINDOW_SHOW_FULL_FILE_CONTENTS_COMPLETE_CONTEXT).to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
+                .selectable_button_feedback(full_context)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     on_full(view, true, cx);
                 }))
@@ -1751,7 +1751,7 @@ impl DesktopView {
                 btn.tooltip(tooltip(
                     tr!(WINDOW_SHOW_ONLY_CHANGED_HUNKS_COMPACT_3_LINE_CONTEXT).to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
+                .selectable_button_feedback(!full_context)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     on_changes(view, false, cx);
                 }))
@@ -1802,7 +1802,7 @@ impl DesktopView {
                         tr!(WINDOW_IGNORE_ALL_WHITESPACE_INDENTATION_CHANGES_IGNORE_ALL_SPACE)
                             .to_owned(),
                     ))
-                    .hover(move |s| s.text_color(rgb(t.text)))
+                    .selectable_button_feedback(ignore_on)
                     .child(tr!(WINDOW_IGNORE_WS))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
@@ -1829,7 +1829,7 @@ impl DesktopView {
                 .tooltip(tooltip(
                     tr!(WINDOW_VISUALIZE_SPACES_TABS_TRAILING_WHITESPACE).to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
+                .selectable_button_feedback(show_on)
                 .child(tr!(WINDOW_WS))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
@@ -1994,7 +1994,7 @@ impl DesktopView {
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.text))
-            .hover(move |s| s.bg(rgb(t.hover)))
+            .button_feedback()
             .focus_visible(move |s| s.border_color(rgb(t.brand)))
             .child(icon_sized(Icon::ChevronLeft, t.muted, 13.))
             .child(tr!(WINDOW_BACK))
@@ -3061,7 +3061,7 @@ impl DesktopView {
                 .when(writable, |button| {
                     button
                         .tab_index(0)
-                        .hover(|button| button.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .focus_visible(|button| button.bg(rgb(theme().hover)))
                         .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
                             view.open_branches(event.position(), window, cx);
@@ -3224,7 +3224,7 @@ impl DesktopView {
                             .child(text)
                     }))
                     .when(enabled, |b| {
-                        b.tab_index(0).hover(|s| s.bg(rgb(theme().hover)))
+                        b.tab_index(0).selectable_button_feedback(active_bg.is_some())
                     })
             };
             div()
@@ -3344,7 +3344,7 @@ impl DesktopView {
                             .min_w(px(96.))
                             .max_w(px(260.))
                             .rounded(px(6.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .selectable_button_feedback(repo_picker_open)
                             .focus_visible(|s| s.bg(rgb(theme().hover)))
                             .child(icon(
                                 if has_nested {
@@ -3515,7 +3515,7 @@ impl DesktopView {
                     .py(px(4.))
                     .text_color(rgb(theme().brand_text))
                     .rounded(px(4.))
-                    .hover(|b| b.bg(rgb(theme().brand_bg)))
+                    .selectable_button_feedback(true)
                     .focus_visible(|b| b.bg(rgb(theme().brand_bg)))
                     .child(tr!(WINDOW_INITIALIZE_NEW_REPOSITORY_ACTION))
                     .on_click(cx.listener(|v, _, w, cx| v.open_init_dialog(None, w, cx))),
@@ -3794,7 +3794,7 @@ impl DesktopView {
                             .min_w_0()
                             .flex_1()
                             .cursor_pointer()
-                            .hover(|s| s.underline())
+                            .button_feedback_for(ButtonTone::Link)
                             .tooltip(tooltip(tr_format!(WindowFirstLine, first_line)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_confirmation(

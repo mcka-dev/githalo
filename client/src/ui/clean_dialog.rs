@@ -118,6 +118,7 @@ impl DesktopView {
             div()
                 .id(id)
                 .role(Role::CheckBox)
+                .selectable_button_feedback(checked)
                 .tab_index(0)
                 .aria_toggled(if checked {
                     Toggled::True

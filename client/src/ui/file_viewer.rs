@@ -1273,13 +1273,7 @@ impl DesktopView {
                                             theme().subtle
                                         }))
                                         .when(active, |s| s.font_weight(FontWeight::MEDIUM))
-                                        .hover(|s| {
-                                            if active {
-                                                s
-                                            } else {
-                                                s.text_color(rgb(theme().text))
-                                            }
-                                        })
+                                        .selectable_button_feedback(active)
                                         .child(label)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.set_markdown_view_mode(mode, window, cx);
@@ -1938,7 +1932,7 @@ impl DesktopView {
                             .px(px(5.))
                             .rounded(px(3.))
                             .text_color(rgb(theme().editor_bookmark_color))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .button_feedback()
                             .child(format!("★ {bm_count}"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(ed) = view.active_editor() {
@@ -1962,7 +1956,7 @@ impl DesktopView {
                         .px(px(5.))
                         .rounded(px(3.))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .button_feedback()
                         .child(format!("Ln {ln}, Col {col}"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_editor_goto_bar(window, cx);
@@ -1982,7 +1976,7 @@ impl DesktopView {
                         } else {
                             theme().subtle
                         }))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .selectable_button_feedback(wrap_on)
                         .child(if wrap_on {
                             tr!(EDITOR_WRAP)
                         } else {

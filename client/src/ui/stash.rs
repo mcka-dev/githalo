@@ -299,14 +299,7 @@ impl DesktopView {
                 }))
                 .text_color(rgb(if active { theme().text } else { theme().muted }))
                 .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
-                .hover(move |s| {
-                    s.bg(rgb(if active {
-                        theme().select_soft
-                    } else {
-                        theme().hover
-                    }))
-                    .text_color(rgb(theme().text))
-                })
+                .selectable_button_feedback(active)
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                     view.set_hovered_hint(hovered.then(|| tip.to_owned()), cx);
                 }))
@@ -1445,7 +1438,7 @@ fn stash_option(id: &'static str, label: &'static str, checked: bool) -> Statefu
         .rounded(px(3.))
         .px(px(4.))
         .py(px(3.))
-        .hover(|row| row.bg(rgb(theme().hover)))
+        .button_feedback()
         .focus_visible(|row| row.bg(rgb(theme().hover)))
         .child(check_indicator(checked))
         .child(label)

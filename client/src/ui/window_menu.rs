@@ -270,7 +270,7 @@ pub(super) fn with_menu<T: MenuHost>(
                 .w(px(76.))
                 .px(px(8.))
                 .rounded(px(4.))
-                .hover(|s| s.bg(rgb(theme().hover)))
+                .button_feedback()
                 .when(active_section == Some(i), |s| s.bg(rgb(theme().active)))
                 .child(*title)
                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -362,7 +362,7 @@ pub(super) fn with_menu<T: MenuHost>(
                 .when(!enabled, |s| s.opacity(0.5))
                 .when(enabled, |s| {
                     s.tab_index(0)
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .focus_visible(|s| s.bg(rgb(theme().active)))
                         .on_click(cx.listener(move |v, _, w, cx| v.execute(item, w, cx)))
                 }),

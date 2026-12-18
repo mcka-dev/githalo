@@ -97,7 +97,7 @@ impl DesktopView {
                 .gap(px(3.))
                 .text_size(px(12.))
                 .text_color(rgb(theme().link))
-                .hover(|s| s.underline())
+                .button_feedback_for(ButtonTone::Link)
                 .child(icon(Icon::Add, theme().link))
                 .child(tr!(REPOSITORY_NOTE_ADD))
                 .on_click(cx.listener(|view, _, window, cx| {

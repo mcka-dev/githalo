@@ -1137,14 +1137,7 @@ impl DesktopView {
                     theme().panel
                 }))
                 .text_color(rgb(if active { t.brand_text } else { t.muted }))
-                .hover(move |s| {
-                    s.bg(rgb(if active {
-                        theme().select_soft
-                    } else {
-                        theme().hover
-                    }))
-                    .text_color(rgb(theme().text))
-                })
+                .selectable_button_feedback(active)
                 .focus_visible(|s| s.border_color(rgb(theme().brand)))
                 .when_some(tip, |tab, text| {
                     let tip_text = text.clone();
@@ -1524,10 +1517,7 @@ impl DesktopView {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(text_fg))
-                    .hover(move |s| {
-                        s.bg(rgb(if active { active_bg } else { theme().hover }))
-                            .text_color(rgb(if active { active_fg } else { theme().text }))
-                    })
+                    .selectable_button_feedback(active)
                     .focus_visible(|s| s.border_color(rgb(theme().brand)))
                     .tooltip(tooltip(tip.clone()))
                     .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
@@ -1865,11 +1855,7 @@ impl DesktopView {
                                     theme().text
                                 }))
                                 .when(!cancel_disabled, |btn| {
-                                    btn.hover(|s| {
-                                        s.bg(rgb(theme().danger_bg))
-                                            .border_color(rgb(theme().error))
-                                            .text_color(rgb(theme().error))
-                                    })
+                                    btn.button_feedback_for(ButtonTone::Danger)
                                     .on_click(cx.listener(
                                         |view, _, _, cx| {
                                             view.dispatch(Action::CancelBatchFetch, cx);
@@ -2183,7 +2169,7 @@ impl DesktopView {
             .pr(rems(if !has_members { 1.7 } else { 4.85 }))
             .gap(px(5.))
             .rounded(px(5.))
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .button_feedback()
             .focus_visible(|s| s.bg(rgb(theme().hover)))
             .child(icon(disclosure, theme().subtle))
             .child(
@@ -2425,7 +2411,7 @@ impl DesktopView {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().primary_text))
-                    .hover(|s| s.bg(rgb(theme().primary_hover)))
+                    .button_feedback_for(ButtonTone::Primary)
                     .child(tr!(SIDEBAR_ADOPT_ACTION))
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {
                         cx.stop_propagation();
@@ -2444,7 +2430,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .button_feedback()
                     .tooltip(tooltip(tr!(SIDEBAR_IGNORE_THESE).to_owned()))
                     .child(icon(Icon::Close, theme().subtle))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
@@ -2541,7 +2527,7 @@ impl DesktopView {
                         .text_size(rems(0.71))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme().brand_text))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .button_feedback()
                         .on_hover(window.listener_for(
                             entity,
                             move |view, hovered: &bool, _, cx| {
@@ -2580,7 +2566,7 @@ impl DesktopView {
                         .items_center()
                         .text_size(rems(0.66))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .button_feedback()
                         .on_click(window.listener_for(entity, move |view, _, _, cx| {
                             view.nested_visible_limits.insert(parent_id, total_children);
                             view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -2603,7 +2589,7 @@ impl DesktopView {
                         .items_center()
                         .text_size(rems(0.66))
                         .text_color(rgb(theme().subtle))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .button_feedback()
                         .on_click(window.listener_for(entity, move |view, _, _, cx| {
                             view.nested_visible_limits.remove(&parent_id);
                             view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -2629,7 +2615,7 @@ impl DesktopView {
                 .gap(px(SIDEBAR_ICON_GAP))
                 .text_size(rems(0.71))
                 .text_color(rgb(theme().subtle))
-                .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                .button_feedback()
                 .on_click(window.listener_for(entity, move |view, _, _, cx| {
                     view.nested_visible_limits.remove(&parent_id);
                     view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -2862,7 +2848,7 @@ impl DesktopView {
                 .line_height(rems(0.9))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
-                .hover(|s| s.border_color(rgb(theme().brand)))
+                .button_feedback()
                 .on_hover(
                     window.listener_for(entity, move |view, hovered: &bool, _, cx| {
                         view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
@@ -2922,7 +2908,7 @@ impl DesktopView {
                 .line_height(rems(0.9))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
-                .hover(|s| s.border_color(rgb(theme().brand)))
+                .button_feedback()
                 .on_hover(
                     window.listener_for(entity, move |view, hovered: &bool, _, cx| {
                         view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
@@ -3363,7 +3349,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .button_feedback()
                     .child(icon(arrow, theme().brand))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
                         cx.stop_propagation();
@@ -3456,7 +3442,7 @@ impl DesktopView {
                                     view.set_hovered_hint(tip, cx);
                                 },
                             ))
-                            .hover(|s| s.border_color(rgb(theme().brand)))
+                            .button_feedback()
                             .child(badge_text.clone())
                             .on_click(window.listener_for(entity, move |view, _, _, cx| {
                                 cx.stop_propagation();
@@ -3559,7 +3545,7 @@ impl DesktopView {
                             .text_size(rems(0.68))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(fg))
-                            .hover(|s| s.underline())
+                            .button_feedback_for(ButtonTone::Link)
                             .on_click(window.listener_for(entity, move |view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.open_repo_panel(id, group, Panel::Commit, window, cx);
@@ -3668,7 +3654,7 @@ impl DesktopView {
                 .role(Role::Button)
                 .tab_index(0)
                 .text_color(rgb(theme().warning))
-                .hover(|s| s.underline())
+                .button_feedback_for(ButtonTone::Link)
                 .child(tr!(SIDEBAR_UNSET_BIND))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if let Some(snap) = view.active_branch_snapshot() {

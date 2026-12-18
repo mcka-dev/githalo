@@ -31,6 +31,14 @@ pub(super) struct ThemePalette {
     pub active: u32,
     pub active_border: u32,
 
+    pub button_hover: u32,
+    pub button_pressed: u32,
+    pub button_hover_border: u32,
+    pub button_pressed_border: u32,
+    pub selected_button_hover: u32,
+    pub selected_button_pressed: u32,
+    pub selected_button_text: u32,
+
     // 品牌青绿强调色
     pub brand: u32,
     pub brand_text: u32,
@@ -40,6 +48,7 @@ pub(super) struct ThemePalette {
     // 主操作按钮
     pub primary_bg: u32,
     pub primary_hover: u32,
+    pub primary_pressed: u32,
     pub primary_border: u32,
     pub primary_text: u32,
 
@@ -64,6 +73,8 @@ pub(super) struct ThemePalette {
     pub danger_bg: u32,
     pub danger_border: u32,
     pub danger_hover: u32,
+    pub danger_pressed: u32,
+    pub danger_button_text: u32,
 
     // 浮层遮罩与阴影 (RGBA)
     pub backdrop_rgba: u32,
@@ -164,13 +175,22 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     active: 0x1c2f2e,
     active_border: 0x34665d,
 
+    button_hover: 0x343b47,
+    button_pressed: 0x243040,
+    button_hover_border: 0x67788c,
+    button_pressed_border: 0x91a6be,
+    selected_button_hover: 0x2d4d47,
+    selected_button_pressed: 0x203b36,
+    selected_button_text: 0x82ead5,
+
     brand: 0x5ed6be,
     brand_text: 0x82ead5,
     brand_bg: 0x172e2b,
     brand_border: 0x2d5e56,
 
     primary_bg: 0x1e6b5e,
-    primary_hover: 0x258070,
+    primary_hover: 0x267d6d,
+    primary_pressed: 0x174d45,
     primary_border: 0x3ba18f,
     primary_text: 0xeefffc,
 
@@ -193,7 +213,9 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     error: 0xf08f94,
     danger_bg: 0x341d22,
     danger_border: 0x6e363f,
-    danger_hover: 0x4a272e,
+    danger_hover: 0x5b2b35,
+    danger_pressed: 0x3e1821,
+    danger_button_text: 0xf08f94,
 
     backdrop_rgba: 0x00000066,
     shadow_rgba: 0x00000080,
@@ -299,13 +321,22 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     active: 0xe0f5f0,
     active_border: 0x86d3c2,
 
+    button_hover: 0xe2eaf5,
+    button_pressed: 0xcbd8e9,
+    button_hover_border: 0x8192aa,
+    button_pressed_border: 0x506681,
+    selected_button_hover: 0xc6eae1,
+    selected_button_pressed: 0xa9dacf,
+    selected_button_text: 0x07594c,
+
     brand: 0x0d9480,
     brand_text: 0x0a7262,
     brand_bg: 0xe0f5f0,
     brand_border: 0x90d9cb,
 
-    primary_bg: 0x0e8674,
-    primary_hover: 0x0b7061,
+    primary_bg: 0x0e8472,
+    primary_hover: 0x0b6d5f,
+    primary_pressed: 0x074c42,
     primary_border: 0x096254,
     primary_text: 0xffffff,
 
@@ -328,7 +359,9 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     error: 0xc92a38,
     danger_bg: 0xfdebec,
     danger_border: 0xf1adb3,
-    danger_hover: 0xfad4d8,
+    danger_hover: 0xf9d3d8,
+    danger_pressed: 0xf2b5bc,
+    danger_button_text: 0x8c1f2c,
 
     backdrop_rgba: 0x0f172a33,
     shadow_rgba: 0x0f172a26,
@@ -980,14 +1013,90 @@ pub(super) fn elide(text: impl Into<SharedString>) -> Div {
     div().min_w_0().truncate().child(text.into())
 }
 
+pub(super) enum ButtonTone {
+    Neutral,
+    Link,
+    Selected,
+    Primary,
+    Danger,
+}
+
+pub(super) trait ButtonFeedback: StatefulInteractiveElement + Sized {
+    fn button_feedback(self) -> Self {
+        self.button_feedback_for(ButtonTone::Neutral)
+    }
+
+    fn selectable_button_feedback(self, selected: bool) -> Self {
+        self.button_feedback_for(if selected {
+            ButtonTone::Selected
+        } else {
+            ButtonTone::Neutral
+        })
+    }
+
+    fn button_feedback_for(self, tone: ButtonTone) -> Self {
+        let t = theme();
+        let underline = matches!(tone, ButtonTone::Link);
+        let text = match tone {
+            ButtonTone::Neutral | ButtonTone::Link => t.text,
+            ButtonTone::Selected => t.selected_button_text,
+            ButtonTone::Primary => t.primary_text,
+            ButtonTone::Danger => t.danger_button_text,
+        };
+        let (hover_bg, hover_border, pressed_bg, pressed_border) = match tone {
+            ButtonTone::Neutral | ButtonTone::Link => (
+                t.button_hover,
+                t.button_hover_border,
+                t.button_pressed,
+                t.button_pressed_border,
+            ),
+            ButtonTone::Selected => (
+                t.selected_button_hover,
+                t.brand,
+                t.selected_button_pressed,
+                t.active_border,
+            ),
+            ButtonTone::Primary => (
+                t.primary_hover,
+                t.brand,
+                t.primary_pressed,
+                t.primary_border,
+            ),
+            ButtonTone::Danger => (t.danger_hover, t.error, t.danger_pressed, t.danger_border),
+        };
+        self.hover(move |s| {
+            let s = s
+                .bg(rgb(hover_bg))
+                .border_color(rgb(hover_border))
+                .text_color(rgb(text));
+            if underline { s.underline() } else { s }
+        })
+        .active(move |s| {
+            s.bg(rgb(pressed_bg))
+                .border_color(rgb(pressed_border))
+                .text_color(rgb(text))
+        })
+    }
+}
+
+impl<T: StatefulInteractiveElement> ButtonFeedback for T {}
+
 pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Stateful<Div> {
+    command_icon_button(id, kind, label, true)
+}
+
+pub(super) fn command_icon_button(
+    id: impl Into<ElementId>,
+    kind: Icon,
+    label: &str,
+    enabled: bool,
+) -> Stateful<Div> {
     let t = theme();
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label.to_owned())
-        .tab_index(0)
-        .focus_visible(move |s| s.bg(rgb(t.hover)).border_color(rgb(t.active_border)))
+        .aria_disabled(!enabled)
         .tooltip(tooltip(label.to_owned()))
         .size(rems(1.6875))
         .flex()
@@ -995,7 +1104,13 @@ pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> 
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .hover(move |s| s.bg(rgb(t.hover)))
+        .when(enabled, |button| {
+            button
+                .tab_index(0)
+                .button_feedback()
+                .focus_visible(move |s| s.bg(rgb(t.hover)).border_color(rgb(t.active_border)))
+        })
+        .when(!enabled, |button| button.opacity(0.35))
         .child(icon(kind, t.muted))
 }
 
@@ -1095,6 +1210,7 @@ fn action_button(
         .id(id)
         .role(Role::Button)
         .aria_label(text.clone())
+        .aria_disabled(!availability.enabled())
         .h(rems(if has_icon { 1.625 } else { 1.6875 }))
         .px(px(if has_icon { 9. } else { 10. }))
         .gap(px(5.))
@@ -1125,7 +1241,11 @@ fn action_button(
         .when(availability.enabled(), |button| {
             button
                 .tab_index(0)
-                .hover(move |s| s.bg(rgb(if primary { t.primary_hover } else { t.hover })))
+                .button_feedback_for(if primary {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Neutral
+                })
                 .focus_visible(move |s| s.border_color(rgb(t.brand)))
         })
         .map(|button| availability.describe(button))
@@ -1146,6 +1266,7 @@ pub(super) fn danger_button(
         .id(id)
         .role(Role::Button)
         .aria_label(text.clone())
+        .aria_disabled(!enabled)
         .h(rems(1.6875))
         .px(px(10.))
         .gap(px(5.))
@@ -1161,7 +1282,7 @@ pub(super) fn danger_button(
         .when(enabled, |button| {
             button
                 .tab_index(0)
-                .hover(move |s| s.bg(rgb(t.danger_hover)))
+                .button_feedback_for(ButtonTone::Danger)
                 .focus_visible(move |s| s.border_color(rgb(t.error)))
         })
         .child(text)
@@ -1234,10 +1355,7 @@ pub(super) fn workspace_tab(
         .bg(rgb(if active { t.panel } else { t.sidebar_bg }))
         .text_color(rgb(if active { t.text } else { t.muted }))
         .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
-        .hover(move |tab| {
-            tab.bg(rgb(if active { t.panel } else { t.hover }))
-                .text_color(rgb(t.text))
-        })
+        .selectable_button_feedback(active)
         .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
 }
 

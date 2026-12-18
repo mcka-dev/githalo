@@ -311,7 +311,7 @@ impl DesktopView {
                     .px(px(6.))
                     .when(active == Some(i), |s| s.bg(rgb(theme().active)))
                     .rounded(px(4.))
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .button_feedback()
                     .focus_visible(|s| s.bg(rgb(theme().active)))
                     .child(name.clone())
                     .on_mouse_move(cx.listener(move |view, _, window, cx| {
@@ -344,7 +344,7 @@ impl DesktopView {
                 .child(div().flex_1().min_w_0())
                 .when_some(self.workspace.active_branch(),|bar,branch|bar.child(
                     div().id("current-branch").role(Role::Button).aria_label(branch.to_owned()).tab_index(0)
-                    .min_w_0().flex().items_center().gap(px(4.)).px(px(6.)).rounded(px(4.)).hover(|s|s.bg(rgb(theme().hover)))
+                    .min_w_0().flex().items_center().gap(px(4.)).px(px(6.)).rounded(px(4.)).button_feedback()
                     .child(icon(Icon::Branch,theme().brand)).child(elide(branch.to_owned()))
                     .on_click(cx.listener(|v,e:&gpui::ClickEvent,w,cx|v.open_branches(e.position(),w,cx)))
                 ))
@@ -669,7 +669,7 @@ fn application_submenu_item(
                 .py(px(4.))
                 .rounded(px(4.))
                 .when(expanded, |row| row.bg(rgb(theme().active)))
-                .hover(|row| row.bg(rgb(theme().active)))
+                .button_feedback()
                 .focus_visible(|row| row.bg(rgb(theme().active)))
                 .child(elide(title).flex_1())
                 .child(icon(Icon::ChevronRight, theme().subtle))
