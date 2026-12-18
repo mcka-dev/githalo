@@ -59,7 +59,8 @@ fn native_workflow_round_trip() {
     let topic = git(&["commit-tree", "HEAD^{tree}", "-m", "remote topic"]);
     git(&["update-ref", "refs/remotes/sample/topic", topic.trim()]);
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
-    std::fs::write(repo.join("second.txt"), "another\n").unwrap();
+    std::fs::create_dir(repo.join("nested")).unwrap();
+    std::fs::write(repo.join("nested/second.txt"), "another\n").unwrap();
     let root = repo.clone();
     let previous = std::env::var_os("GITHALO_DB");
     // Run in a separate test process. No other thread reads this environment.
@@ -358,7 +359,7 @@ fn native_workflow_round_trip() {
                                     if !selected_all {
                                         assert!(matches!(v.visible_menu(cx), Some(MenuKind::Application { menu, .. }) if menu.name=="Local"));
                                         v.close_overlay(w, cx);
-                                        v.working_focus.focus(w, cx);
+                                        v.test_collapsed_selection(w, cx);
                                         key(w, cx, "ctrl-a");
                                         selected_all = true;
                                         return false;
@@ -410,6 +411,7 @@ fn native_workflow_round_trip() {
                                         }
                                         v.working_focus.focus(w,cx);
                                         if !selected_staged {
+                                            v.test_collapsed_selection(w, cx);
                                             key(w, cx, "ctrl-a");
                                             selected_staged = true;
                                             return false;
@@ -424,7 +426,7 @@ fn native_workflow_round_trip() {
                                     }
                                     if discard_step == 0 {
                                         v.working_focus.focus(w, cx);
-                                        key(w, cx, "shift-down");
+                                        key(w, cx, "shift-up");
                                         discard_step = 1;
                                         return false;
                                     }
@@ -443,7 +445,7 @@ fn native_workflow_round_trip() {
                                     }
                                     if discard_step == 3 {
                                         v.working_focus.focus(w, cx);
-                                        key(w, cx, "up");
+                                        key(w, cx, "down");
                                         discard_step = 4;
                                         return false;
                                     }
@@ -578,11 +580,14 @@ fn native_workflow_round_trip() {
                                     v.open_commit_message_log(w, cx);
                                     "open message log"
                                 }
-                                12 if v.test_commit_log_status().0 => {
-                                    v.select_commit_message(0, cx);
+                                12 => {
+                                    let Some(index) = v.test_commit_log_status(&original).0 else {
+                                        return false;
+                                    };
+                                    v.select_commit_message(index, cx);
                                     "select message"
                                 }
-                                13 if v.test_commit_log_status().1 => {
+                                13 if v.test_commit_log_status(&original).1 => {
                                     v.use_commit_message(w, cx);
                                     let draft = v.draft().unwrap().clone();
                                     assert_eq!(draft.read(cx).text(), "test\n\nOriginal body\n\nSecond paragraph");

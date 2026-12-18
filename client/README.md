@@ -38,9 +38,11 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 ### Selecting multiple changed files
 
-In **Working Tree → Changed files**, use **Ctrl+click** to toggle individual files, **Shift+click** or **Shift+Up/Down** to select a range, and **Ctrl+Shift+click** to add a range. **Ctrl+A** selects visible files in the active list. **Esc** returns to the file shown in the diff.
+In **Working Tree → Changed files**, click a folder name to select every changed file inside it, including files in collapsed subfolders. Click the arrow to expand or collapse a folder without changing the selection. Folder counts show how many files are selected out of the total. For a flat list, open **Commit view options** (the eye icon) and turn off **Group by Directory**.
 
-Right-click a selected file or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
+Use **Ctrl+click** to combine files and folders. Ctrl+click a partially selected folder to select the rest, or a fully selected folder to remove it from the selection. **Shift+click** and **Shift+Up/Down** select a range. **Ctrl+Shift+click** adds a range. **Ctrl+A** selects every file in the active list, including collapsed folders. In **By stage** mode, **Unstaged** and **Staged** have separate lists. **Esc** returns to the file shown in the diff.
+
+Right-click a selected file or folder or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
 
 ### Working with a local branch
 

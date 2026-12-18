@@ -268,17 +268,16 @@ enum CommitTreeRow {
     Group {
         kind: CommitGroupKind,
         collapse_key: String,
-        expanded: bool,
+        end: usize,
         file_count: usize,
         state: CheckState,
     },
     Directory {
         group: CommitGroupKind,
         collapse_key: String,
-        dir_prefix: String,
         display_name: String,
         depth: usize,
-        expanded: bool,
+        end: usize,
         file_count: usize,
         state: CheckState,
     },
@@ -289,6 +288,25 @@ enum CommitTreeRow {
     },
 }
 
+// Selection uses the complete tree. Folding only changes the indices sent to the list.
+fn visible_rows(rows: &[CommitTreeRow], collapsed: &HashSet<String>) -> Vec<usize> {
+    let mut visible = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        visible.push(i);
+        i = match &rows[i] {
+            CommitTreeRow::Group {
+                collapse_key, end, ..
+            }
+            | CommitTreeRow::Directory {
+                collapse_key, end, ..
+            } if collapsed.contains(collapse_key) => *end,
+            _ => i + 1,
+        };
+    }
+    visible
+}
+
 fn split_file_lists(rows: &[CommitTreeRow]) -> [Range<usize>; 2] {
     let start_staged = rows.partition_point(|row| match row {
         CommitTreeRow::Group { kind, .. } => *kind == CommitGroupKind::Unstaged,
@@ -296,6 +314,12 @@ fn split_file_lists(rows: &[CommitTreeRow]) -> [Range<usize>; 2] {
         CommitTreeRow::File { entry, .. } => entry.preferred_side == DiffSide::Unstaged,
     });
     [0..start_staged, start_staged..rows.len()]
+}
+
+fn visible_file_lists(rows: &[CommitTreeRow], visible: &[usize]) -> [Range<usize>; 2] {
+    let split = split_file_lists(rows)[1].start;
+    let staged = visible.partition_point(|&i| i < split);
+    [0..staged, staged..visible.len()]
 }
 
 #[derive(Default)]
@@ -328,21 +352,20 @@ impl DirNode {
     }
 
     fn flatten(
-        &self,
+        self,
         group: CommitGroupKind,
         prefix: &str,
         depth: usize,
-        collapsed: &HashSet<String>,
         rows: &mut Vec<CommitTreeRow>,
     ) {
-        for (name, child) in &self.dirs {
+        for (name, child) in self.dirs {
             // Compact middle single-child directories (e.g. `部署运维/测试环境/releases`)
-            let mut label = name.clone();
+            let mut label = name;
             let mut current = child;
             while current.files.is_empty() && current.dirs.len() == 1 {
-                let (sub_name, sub_node) = current.dirs.iter().next().unwrap();
+                let (sub_name, sub_node) = current.dirs.pop_first().unwrap();
                 label.push('/');
-                label.push_str(sub_name);
+                label.push_str(&sub_name);
                 current = sub_node;
             }
             let full_path = if prefix.is_empty() {
@@ -351,97 +374,41 @@ impl DirNode {
                 format!("{prefix}/{label}")
             };
             let collapse_key = format!("d:{}:{full_path}", group.key());
-            let expanded = !collapsed.contains(&collapse_key);
+            let start = rows.len();
             let (total, checked, partial) = current.stats;
             let state = combine_check_state(total, checked, partial);
             rows.push(CommitTreeRow::Directory {
                 group,
                 collapse_key,
-                dir_prefix: full_path.clone(),
                 display_name: label,
                 depth,
-                expanded,
+                end: 0,
                 file_count: total,
                 state,
             });
-            if expanded {
-                current.flatten(group, &full_path, depth + 1, collapsed, rows);
+            current.flatten(group, &full_path, depth + 1, rows);
+            let next = rows.len();
+            if let CommitTreeRow::Directory { end, .. } = &mut rows[start] {
+                *end = next;
             }
         }
-        for file in &self.files {
+        for file in self.files {
             rows.push(CommitTreeRow::File {
                 depth,
-                entry: file.clone(),
+                entry: file,
                 show_parent_hint: false,
             });
         }
     }
 }
 
-/// 按需从当前快照收集指定分组（或目录前缀）下的文件路径，避免在树构建与每帧渲染中复制全量路径。
-fn collect_group_paths(
-    snapshot: &ChangesSnapshot,
-    staging_view: bool,
-    group: CommitGroupKind,
-    dir_prefix: Option<&str>,
-) -> Vec<PathBuf> {
-    let matches_dir = |path: &Path| -> bool {
-        let Some(prefix) = dir_prefix else {
-            return true;
-        };
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let parent_str = parent.to_string_lossy();
-        let norm = parent_str.replace('\\', "/");
-        norm == prefix || norm.starts_with(&format!("{prefix}/"))
-    };
-    if staging_view {
-        let list = match group {
-            CommitGroupKind::Staged => &snapshot.staged,
-            CommitGroupKind::Unstaged => &snapshot.unstaged,
-            _ => return Vec::new(),
-        };
-        return list
-            .iter()
-            .filter(|f| matches_dir(&f.path))
-            .map(|f| f.path.clone())
-            .collect();
+fn selection_count_label(selected: usize, total: usize) -> String {
+    let count = commit_file_count_suffix(total);
+    if selected == 0 {
+        count
+    } else {
+        format!("{selected} / {count}")
     }
-    let mut staged_paths: HashSet<&Path> = HashSet::with_capacity(snapshot.staged.len());
-    let mut out = Vec::new();
-    match group {
-        CommitGroupKind::Changes => {
-            for f in &snapshot.staged {
-                if matches_dir(&f.path) && staged_paths.insert(f.path.as_path()) {
-                    out.push(f.path.clone());
-                }
-            }
-            for f in &snapshot.unstaged {
-                if !matches!(f.kind, ChangeKind::Untracked)
-                    && matches_dir(&f.path)
-                    && staged_paths.insert(f.path.as_path())
-                {
-                    out.push(f.path.clone());
-                }
-            }
-        }
-        CommitGroupKind::Unversioned => {
-            for f in &snapshot.staged {
-                staged_paths.insert(f.path.as_path());
-            }
-            for f in &snapshot.unstaged {
-                if matches!(f.kind, ChangeKind::Untracked)
-                    && !staged_paths.contains(f.path.as_path())
-                    && matches_dir(&f.path)
-                {
-                    out.push(f.path.clone());
-                }
-            }
-        }
-        _ => {}
-    }
-    out
 }
 
 fn combine_check_state(total: usize, checked: usize, partial: usize) -> CheckState {
@@ -458,7 +425,6 @@ fn build_commit_tree_rows(
     snapshot: &ChangesSnapshot,
     staging_view: bool,
     group_by_dir: bool,
-    collapsed: &HashSet<String>,
     overrides: Option<&BTreeMap<PathBuf, PathInclusion>>,
 ) -> (Vec<CommitTreeRow>, CommitTreeStats) {
     let mut rows = Vec::new();
@@ -538,16 +504,16 @@ fn build_commit_tree_rows(
             .count();
         let state = combine_check_state(total, checked, partial);
         let group_key = kind.key().to_owned();
-        let group_expanded = !collapsed.contains(&group_key);
+        let start = rows.len();
 
         rows.push(CommitTreeRow::Group {
             kind,
-            collapse_key: group_key.clone(),
-            expanded: group_expanded,
+            collapse_key: group_key,
+            end: start + 1,
             file_count: total,
             state,
         });
-        if !group_expanded || entries.is_empty() {
+        if entries.is_empty() {
             continue;
         }
 
@@ -568,7 +534,7 @@ fn build_commit_tree_rows(
                     .unwrap_or_default();
                 root.insert(&parts, entry);
             }
-            root.flatten(kind, "", base_depth, collapsed, &mut rows);
+            root.flatten(kind, "", base_depth, &mut rows);
         } else {
             for entry in entries {
                 rows.push(CommitTreeRow::File {
@@ -578,24 +544,13 @@ fn build_commit_tree_rows(
                 });
             }
         }
+        let next = rows.len();
+        if let CommitTreeRow::Group { end, .. } = &mut rows[start] {
+            *end = next;
+        }
     }
 
     (rows, stats)
-}
-
-fn collect_all_collapsible_keys(
-    snapshot: &ChangesSnapshot,
-    staging_view: bool,
-    group_by_dir: bool,
-) -> HashSet<String> {
-    let empty = HashSet::new();
-    let (rows, _) = build_commit_tree_rows(snapshot, staging_view, group_by_dir, &empty, None);
-    rows.into_iter()
-        .filter_map(|row| match row {
-            CommitTreeRow::Directory { collapse_key, .. } => Some(collapse_key),
-            _ => None,
-        })
-        .collect()
 }
 
 #[derive(Clone)]
@@ -621,7 +576,7 @@ struct CommitTreeCache {
     snapshot: Option<Weak<ChangesSnapshot>>,
     staging_view: bool,
     group_by_dir: bool,
-    collapsed_version: u64,
+    visible: Option<Rc<Vec<usize>>>,
     inclusion_version: u64,
     rows: Option<Rc<Vec<CommitTreeRow>>>,
     stats: CommitTreeStats,
@@ -637,7 +592,6 @@ pub(super) struct DailyUi {
     amend: bool,
     selected_hunks: BTreeSet<usize>,
     collapsed: HashSet<String>,
-    collapsed_version: u64,
     inclusion_overrides: BTreeMap<(WorktreeId, u64), BTreeMap<PathBuf, PathInclusion>>,
     inclusion_version: u64,
     last_pruned_snapshot: Option<Weak<ChangesSnapshot>>,
@@ -698,7 +652,6 @@ impl Default for DailyUi {
             amend: false,
             selected_hunks: BTreeSet::new(),
             collapsed: HashSet::new(),
-            collapsed_version: 0,
             inclusion_overrides: BTreeMap::new(),
             inclusion_version: 0,
             last_pruned_snapshot: None,
@@ -877,6 +830,7 @@ impl DesktopView {
             self.daily_ui.amend = false;
             self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
+            self.daily_ui.tree_cache.get_mut().visible = None;
             self.daily_ui.files_scroll = UniformListScrollHandle::new();
             self.daily_ui.split_files_scroll = Default::default();
             self.daily_ui.local_undo_target = None;
@@ -1750,10 +1704,12 @@ impl DesktopView {
                 )
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    view.open_menu(MenuKind::CommitViewOptions, event.position(), window, cx);
-                })),
+                .on_click(cx.listener(
+                    |view, event: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.open_menu(MenuKind::CommitViewOptions, event.position(), window, cx);
+                    },
+                )),
             )
             .child(
                 div()
@@ -1771,10 +1727,10 @@ impl DesktopView {
                 )
                 .size(px(24.))
                 .when(has_changes, |b| {
-                    b.on_click(cx.listener(|view, _, _, cx| {
+                    b.on_click(cx.listener(|view, _, window, cx| {
                         view.daily_ui.collapsed.clear();
-                        view.daily_ui.collapsed_version =
-                            view.daily_ui.collapsed_version.wrapping_add(1);
+                        view.daily_ui.tree_cache.get_mut().visible = None;
+                        view.working_focus.focus(window, cx);
                         cx.notify();
                     }))
                 }),
@@ -1788,15 +1744,20 @@ impl DesktopView {
                 )
                 .size(px(24.))
                 .when(has_changes, |b| {
-                    b.on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(snap) = view.workspace.daily.changes.as_ref() {
-                            view.daily_ui.collapsed = collect_all_collapsible_keys(
-                                snap,
-                                view.commit_staging_view,
-                                view.commit_group_by_dir,
-                            );
-                            view.daily_ui.collapsed_version =
-                                view.daily_ui.collapsed_version.wrapping_add(1);
+                    b.on_click(cx.listener(|view, _, window, cx| {
+                        if let Some(snap) = view.workspace.daily.changes.clone() {
+                            let (rows, _) = view.cached_commit_tree(&snap, cx);
+                            view.daily_ui.collapsed = rows
+                                .iter()
+                                .filter_map(|row| match row {
+                                    CommitTreeRow::Directory { collapse_key, .. } => {
+                                        Some(collapse_key.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            view.daily_ui.tree_cache.get_mut().visible = None;
+                            view.working_focus.focus(window, cx);
                             cx.notify();
                         }
                     }))
@@ -2250,10 +2211,17 @@ impl DesktopView {
                         )
                         .size(px(22.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            view.open_menu(MenuKind::CommitHistory, event.position(), window, cx);
-                        })),
+                        .on_click(cx.listener(
+                            |view, event: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                view.open_menu(
+                                    MenuKind::CommitHistory,
+                                    event.position(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
                     ),
             )
             .when(self.commit_show_conventional, |box_div| {
@@ -2338,10 +2306,17 @@ impl DesktopView {
                             |btn| btn.bg(rgb(theme().accent_bg)),
                         )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            view.open_menu(MenuKind::CommitOptions, event.position(), window, cx);
-                        })),
+                        .on_click(cx.listener(
+                            |view, event: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                view.open_menu(
+                                    MenuKind::CommitOptions,
+                                    event.position(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
                     ),
             );
 
@@ -2478,13 +2453,11 @@ impl DesktopView {
         let mut cache = self.daily_ui.tree_cache.borrow_mut();
         let staging_view = self.commit_staging_view;
         let group_by_dir = self.commit_group_by_dir;
-        let collapsed_version = self.daily_ui.collapsed_version;
         let inclusion_version = self.daily_ui.inclusion_version;
         let same = cache.snapshot.as_ref().is_some_and(|p| p.ptr_eq(&weak));
         if same
             && cache.staging_view == staging_view
             && cache.group_by_dir == group_by_dir
-            && cache.collapsed_version == collapsed_version
             && cache.inclusion_version == inclusion_version
         {
             return (cache.rows.clone().unwrap_or_default(), cache.stats);
@@ -2493,35 +2466,28 @@ impl DesktopView {
             .daily_ui
             .inclusion_overrides
             .get(&draft_key(&snapshot.worktree));
+        if !same || cache.staging_view != staging_view || cache.group_by_dir != group_by_dir {
+            cache.rows = None;
+            cache.visible = None;
+            cache.stats = CommitTreeStats::default();
+        }
         cache.build = None;
         cache.snapshot = Some(weak);
         cache.staging_view = staging_view;
         cache.group_by_dir = group_by_dir;
-        cache.collapsed_version = collapsed_version;
         cache.inclusion_version = inclusion_version;
         if snapshot.staged.len() + snapshot.unstaged.len() > 512 {
-            if !same {
-                cache.rows = None;
-                cache.stats = CommitTreeStats::default();
-            }
             let input = snapshot.clone();
-            let collapsed = self.daily_ui.collapsed.clone();
             let overrides = overrides.cloned();
             let job = cx.background_executor().spawn(async move {
-                let rows = build_commit_tree_rows(
-                    &input,
-                    staging_view,
-                    group_by_dir,
-                    &collapsed,
-                    overrides.as_ref(),
-                );
+                let rows =
+                    build_commit_tree_rows(&input, staging_view, group_by_dir, overrides.as_ref());
                 (input, rows)
             });
             cache.build = Some(cx.spawn(async move |view, cx| {
                 let (input, (rows, stats)) = job.await;
                 let _ = view.update(cx, |view, cx| {
                     if !same_arc(view.workspace.daily.display_changes(), Some(&input))
-                        || view.daily_ui.collapsed_version != collapsed_version
                         || view.daily_ui.inclusion_version != inclusion_version
                         || view.commit_staging_view != staging_view
                         || view.commit_group_by_dir != group_by_dir
@@ -2529,6 +2495,7 @@ impl DesktopView {
                         return;
                     }
                     let cache = view.daily_ui.tree_cache.get_mut();
+                    cache.visible = None;
                     cache.rows = Some(Rc::new(rows));
                     cache.stats = stats;
                     cache.build = None;
@@ -2536,17 +2503,83 @@ impl DesktopView {
                 });
             }));
         } else {
-            let (rows, stats) = build_commit_tree_rows(
-                snapshot,
-                staging_view,
-                group_by_dir,
-                &self.daily_ui.collapsed,
-                overrides,
-            );
+            let (rows, stats) =
+                build_commit_tree_rows(snapshot, staging_view, group_by_dir, overrides);
+            cache.visible = None;
             cache.rows = Some(Rc::new(rows));
             cache.stats = stats;
         }
         (cache.rows.clone().unwrap_or_default(), cache.stats)
+    }
+
+    fn subtree_paths(&self, snapshot: &Arc<ChangesSnapshot>, range: Range<usize>) -> Vec<PathBuf> {
+        let cache = self.daily_ui.tree_cache.borrow();
+        if !cache
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.as_ptr() == Arc::as_ptr(snapshot))
+        {
+            return Vec::new();
+        }
+        let Some(rows) = cache.rows.as_ref().and_then(|rows| rows.get(range)) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(|row| match row {
+                CommitTreeRow::File { entry, .. } => Some(entry.path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn visible_working_rows(&self, rows: &[CommitTreeRow]) -> Rc<Vec<usize>> {
+        let mut cache = self.daily_ui.tree_cache.borrow_mut();
+        cache
+            .visible
+            .get_or_insert_with(|| Rc::new(visible_rows(rows, &self.daily_ui.collapsed)))
+            .clone()
+    }
+
+    fn toggle_working_folder(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_ui.collapsed.remove(key) {
+            self.daily_ui.collapsed.insert(key.to_owned());
+        }
+        self.daily_ui.tree_cache.get_mut().visible = None;
+        self.working_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn test_collapsed_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snap = self.workspace.daily.changes.clone().unwrap();
+        let (rows, _) = self.cached_commit_tree(&snap, cx);
+        let (dir, key) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| match row {
+                CommitTreeRow::Directory { collapse_key, .. } => Some((i, collapse_key)),
+                _ => None,
+            })
+            .unwrap();
+        let root = rows
+            .iter()
+            .position(|row| {
+                matches!(row, CommitTreeRow::File { entry, .. }
+            if entry.path == Path::new("file.txt"))
+            })
+            .unwrap();
+        self.select_working_row(&snap, dir, Gesture::Single, cx);
+        assert_eq!(
+            self.working_group().unwrap().paths(),
+            [PathBuf::from("nested/second.txt")]
+        );
+        self.select_working_row(&snap, root, Gesture::Toggle, cx);
+        self.toggle_working_folder(key, window, cx);
+        assert_eq!(self.working_group().unwrap().len(), 2);
+        assert_eq!(self.visible_working_rows(&rows).len(), 4);
+        self.select_working_row(&snap, dir, Gesture::Toggle, cx);
+        assert!(self.working_group().is_none());
+        assert_eq!(self.working_lead(&rows), Some(root));
     }
 
     pub(super) fn move_working_selection(
@@ -2563,39 +2596,43 @@ impl DesktopView {
             return;
         };
         let (rows, _) = self.cached_commit_tree(&snapshot, cx);
-        let current = self.working_lead(&rows);
-        let mut files = rows.iter().enumerate().filter_map(|(i, row)| {
-            if let CommitTreeRow::File { entry, .. } = row {
-                if extend
-                    && self.commit_staging_view
-                    && state
-                        .selection
-                        .as_ref()
-                        .is_some_and(|(side, _)| *side != entry.preferred_side)
-                {
-                    return None;
+        let visible = self.visible_working_rows(&rows);
+        let current = self
+            .working_lead(&rows)
+            .map(|lead| visible.partition_point(|&i| i <= lead).saturating_sub(1));
+        let lists = visible_file_lists(&rows, &visible);
+        let mut files = visible.iter().copied().enumerate().filter(|(pos, i)| {
+            if extend
+                && self.commit_staging_view
+                && state
+                    .selection
+                    .as_ref()
+                    .is_some_and(|(side, _)| (*side == DiffSide::Staged) != lists[1].contains(pos))
+            {
+                return false;
+            }
+            match &rows[*i] {
+                CommitTreeRow::File { .. } => true,
+                CommitTreeRow::Directory { collapse_key, .. } => {
+                    self.daily_ui.collapsed.contains(collapse_key)
                 }
-                Some((i, entry))
-            } else {
-                None
+                CommitTreeRow::Group { .. } => false,
             }
         });
         let next = if forward {
-            files.find(|(i, _)| current.is_none_or(|cur| *i > cur))
+            files.find(|(pos, _)| current.is_none_or(|cur| *pos > cur))
         } else {
-            files.rfind(|(i, _)| current.is_none_or(|cur| *i < cur))
+            files.rfind(|(pos, _)| current.is_none_or(|cur| *pos < cur))
         };
-        if let Some((index, entry)) = next {
+        if let Some((pos, index)) = next {
             if self.commit_staging_view {
-                let lists = split_file_lists(&rows);
-                let pane = usize::from(entry.preferred_side == DiffSide::Staged);
-                let first_file_row = lists[pane].start + 1;
+                let pane = usize::from(lists[1].contains(&pos));
                 self.daily_ui.split_files_scroll[pane]
-                    .scroll_to_item(index - first_file_row, ScrollStrategy::Center);
+                    .scroll_to_item(pos - lists[pane].start - 1, ScrollStrategy::Center);
             } else {
                 self.daily_ui
                     .files_scroll
-                    .scroll_to_item(index, ScrollStrategy::Center);
+                    .scroll_to_item(pos, ScrollStrategy::Center);
             }
             self.select_working_row(
                 &snapshot,
@@ -2618,6 +2655,7 @@ impl DesktopView {
         if rows.is_empty() {
             return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
         }
+        let visible = self.visible_working_rows(&rows);
         let panel = div()
             .id("commit-changes")
             .track_focus(&self.working_focus)
@@ -2634,7 +2672,7 @@ impl DesktopView {
                     "working-files",
                     snapshot,
                     &rows,
-                    0..rows.len(),
+                    0..visible.len(),
                     &self.daily_ui.files_scroll,
                     cx,
                 ))
@@ -2642,13 +2680,14 @@ impl DesktopView {
         }
         panel
             .children(
-                split_file_lists(&rows)
+                visible_file_lists(&rows, &visible)
                     .into_iter()
                     .enumerate()
                     .filter_map(|(i, range)| {
-                        let header_index = range.start;
-                        let header = rows.get(header_index).filter(|_| !range.is_empty())?;
-                        let files = (header_index + 1)..range.end;
+                        let header_index =
+                            *visible.get(range.start).filter(|_| !range.is_empty())?;
+                        let header = &rows[header_index];
+                        let files = (range.start + 1)..range.end;
                         let id = if i == 0 {
                             "unstaged-files"
                         } else {
@@ -2695,6 +2734,7 @@ impl DesktopView {
     ) -> impl IntoElement {
         let snapshot = snapshot.clone();
         let rows = rows.clone();
+        let visible_rows = self.visible_working_rows(&rows);
         let offset = range.start;
         uniform_list(
             id,
@@ -2702,7 +2742,7 @@ impl DesktopView {
             cx.processor(move |view, visible: Range<usize>, _, cx| {
                 visible
                     .map(|index| {
-                        let index = offset + index;
+                        let index = visible_rows[offset + index];
                         view.render_commit_tree_row(&snapshot, index, &rows[index], cx)
                     })
                     .collect()
@@ -2726,7 +2766,7 @@ impl DesktopView {
             CommitTreeRow::Group {
                 kind,
                 collapse_key,
-                expanded,
+                end,
                 file_count,
                 state,
             } => self.render_commit_group_row(
@@ -2734,7 +2774,8 @@ impl DesktopView {
                 row_idx,
                 *kind,
                 collapse_key,
-                *expanded,
+                !self.daily_ui.collapsed.contains(collapse_key),
+                *end,
                 *file_count,
                 *state,
                 cx,
@@ -2742,10 +2783,9 @@ impl DesktopView {
             CommitTreeRow::Directory {
                 group,
                 collapse_key,
-                dir_prefix,
                 display_name,
                 depth,
-                expanded,
+                end,
                 file_count,
                 state,
             } => self.render_commit_dir_row(
@@ -2753,10 +2793,10 @@ impl DesktopView {
                 row_idx,
                 *group,
                 collapse_key,
-                dir_prefix,
                 display_name,
                 *depth,
-                *expanded,
+                !self.daily_ui.collapsed.contains(collapse_key),
+                *end,
                 *file_count,
                 *state,
                 cx,
@@ -2779,6 +2819,7 @@ impl DesktopView {
         kind: CommitGroupKind,
         collapse_key: &str,
         expanded: bool,
+        end: usize,
         file_count: usize,
         state: CheckState,
         cx: &mut Context<Self>,
@@ -2789,6 +2830,9 @@ impl DesktopView {
         let snap_ctx = snapshot.clone();
         let all_untracked = kind == CommitGroupKind::Unversioned;
         let title = kind.title();
+        let selected = self
+            .current_file_selection()
+            .map_or(0, |g| g.count_in(row_idx + 1..end));
         let show_stage_btn = staging_view
             && file_count > 0
             && matches!(kind, CommitGroupKind::Staged | CommitGroupKind::Unstaged);
@@ -2824,7 +2868,7 @@ impl DesktopView {
                         .child(tri_check_indicator(state))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
-                            let paths = collect_group_paths(&snap_chk, false, kind, None);
+                            let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
                             view.toggle_merged_inclusion(&snap_chk, &paths, state, cx);
                         })),
                 )
@@ -2840,7 +2884,7 @@ impl DesktopView {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(theme().subtle))
-                    .child(commit_file_count_suffix(file_count)),
+                    .child(selection_count_label(selected, file_count)),
             )
             .child(div().flex_1())
             .when(show_stage_btn, |row| {
@@ -2853,23 +2897,18 @@ impl DesktopView {
                     stage_action_button(("commit-group-stage-btn", row_idx), is_stage, tip)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
-                            let paths = collect_group_paths(&snap_chk, true, kind, None);
+                            let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
                             view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
                         })),
                 )
             })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if !view.daily_ui.collapsed.remove(&key) {
-                    view.daily_ui.collapsed.insert(key.clone());
-                }
-                view.daily_ui.collapsed_version = view.daily_ui.collapsed_version.wrapping_add(1);
-                cx.notify();
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_working_folder(&key, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    let paths =
-                        collect_group_paths(&snap_ctx, view.commit_staging_view, kind, None);
+                    let paths = view.subtree_paths(&snap_ctx, row_idx + 1..end);
                     if !paths.is_empty() {
                         view.open_menu(
                             MenuKind::WorkingChange(WorkingChangeMenuTarget::Group {
@@ -2896,10 +2935,10 @@ impl DesktopView {
         row_idx: usize,
         group: CommitGroupKind,
         collapse_key: &str,
-        dir_prefix: &str,
         display_name: &str,
         depth: usize,
         expanded: bool,
+        end: usize,
         file_count: usize,
         state: CheckState,
         cx: &mut Context<Self>,
@@ -2908,10 +2947,13 @@ impl DesktopView {
         let key = collapse_key.to_owned();
         let snap_chk = snapshot.clone();
         let snap_ctx = snapshot.clone();
-        let prefix_chk = dir_prefix.to_owned();
-        let prefix_ctx = dir_prefix.to_owned();
-        let dir_title = display_name.to_owned();
-        let all_untracked = group == CommitGroupKind::Unversioned;
+        let snap_click = snapshot.clone();
+        let key_click = key.clone();
+        let selected = self
+            .current_file_selection()
+            .map_or(0, |g| g.count_in(row_idx + 1..end));
+        let full = selected == file_count;
+        let in_group = full && self.working_group().is_some();
         let indent = if staging_view { 4. } else { 6. } + (depth as f32 * 14.);
         let show_stage_btn =
             staging_view && matches!(group, CommitGroupKind::Staged | CommitGroupKind::Unstaged);
@@ -2919,6 +2961,11 @@ impl DesktopView {
 
         div()
             .id(("commit-dir", row_idx))
+            .role(Role::TreeItem)
+            .aria_label(display_name.to_owned())
+            .aria_selected(full)
+            .aria_expanded(expanded)
+            .tab_index(0)
             .h(rems(1.625))
             .w_full()
             .min_w_0()
@@ -2928,18 +2975,28 @@ impl DesktopView {
             .rounded(px(5.))
             .flex()
             .items_center()
-            .hover(|s| s.bg(rgb(theme().hover)))
-            .child(icon(
-                if expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
-                theme().subtle,
-            ))
+            .when(full, |row| row.bg(rgb(theme().active)))
+            .when(!full, |row| row.hover(|s| s.bg(rgb(theme().hover))))
+            .child(
+                div()
+                    .id(("commit-dir-toggle", row_idx))
+                    .block_mouse_except_scroll()
+                    .button_feedback()
+                    .child(icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        theme().subtle,
+                    ))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.toggle_working_folder(&key, window, cx);
+                    })),
+            )
             .when(!staging_view, |row| {
                 let snap_chk = snap_chk.clone();
-                let prefix_chk = prefix_chk.clone();
                 row.child(
                     div()
                         .id(("commit-dir-chk", row_idx))
@@ -2949,9 +3006,17 @@ impl DesktopView {
                         .child(tri_check_indicator(state))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
-                            let paths =
-                                collect_group_paths(&snap_chk, false, group, Some(&prefix_chk));
-                            view.toggle_merged_inclusion(&snap_chk, &paths, state, cx);
+                            if in_group {
+                                if let Some(g) = view
+                                    .working_group()
+                                    .filter(|g| g.clean && g.matches_snapshot(&snap_chk))
+                                {
+                                    view.toggle_merged_inclusion(&snap_chk, &g.paths(), state, cx);
+                                }
+                            } else {
+                                let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
+                                view.toggle_merged_inclusion(&snap_chk, &paths, state, cx);
+                            }
                         })),
                 )
             })
@@ -2968,53 +3033,88 @@ impl DesktopView {
                     .flex_shrink_0()
                     .text_size(rems(0.7))
                     .text_color(rgb(theme().subtle))
-                    .child(commit_file_count_suffix(file_count)),
+                    .child(selection_count_label(selected, file_count)),
             )
             .when(show_stage_btn, |row| {
-                let tip = if is_stage {
+                let tip = if in_group {
+                    if is_stage {
+                        tr!(COMMIT_STAGE_SELECTION)
+                    } else {
+                        tr!(COMMIT_UNSTAGE_SELECTION)
+                    }
+                } else if is_stage {
                     tr!(COMMIT_STAGE_DIRECTORY)
                 } else {
                     tr!(COMMIT_UNSTAGE_DIRECTORY)
                 };
                 row.child(
                     stage_action_button(("commit-dir-stage-btn", row_idx), is_stage, tip).on_click(
-                        cx.listener(move |view, _, _, cx| {
+                        cx.listener(move |view, _, window, cx| {
                             cx.stop_propagation();
-                            let paths =
-                                collect_group_paths(&snap_chk, true, group, Some(&prefix_chk));
-                            view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                            if in_group {
+                                if view.working_group().is_some_and(|g| {
+                                    g.matches_snapshot(&snap_chk)
+                                        && g.count_in(row_idx + 1..end) == file_count
+                                }) {
+                                    view.run_workflow(
+                                        if is_stage {
+                                            super::commands::Command::Stage
+                                        } else {
+                                            super::commands::Command::Unstage
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
+                                view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                            }
                         }),
                     ),
                 )
             })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if !view.daily_ui.collapsed.remove(&key) {
-                    view.daily_ui.collapsed.insert(key.clone());
-                }
-                view.daily_ui.collapsed_version = view.daily_ui.collapsed_version.wrapping_add(1);
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                    let mods = event.modifiers();
+                    let gesture = Gesture::click(mods.shift, mods.secondary(cx));
+                    if event.click_count() == 2 && gesture == Gesture::Single {
+                        view.toggle_working_folder(&key_click, window, cx);
+                        return;
+                    }
+                    view.select_working_row(&snap_click, row_idx, gesture, cx);
+                    view.working_focus.focus(window, cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    let paths = collect_group_paths(
-                        &snap_ctx,
-                        view.commit_staging_view,
-                        group,
-                        Some(&prefix_ctx),
-                    );
-                    view.open_menu(
-                        MenuKind::WorkingChange(WorkingChangeMenuTarget::Group {
-                            title: dir_title.clone(),
-                            paths,
-                            state,
-                            all_untracked,
-                        }),
-                        event.position,
-                        window,
-                        cx,
-                    );
                     cx.stop_propagation();
+                    if !view.files_ready()
+                        || !view
+                            .workspace
+                            .daily
+                            .changes
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(s, &snap_ctx))
+                    {
+                        return;
+                    }
+                    if !view
+                        .working_group()
+                        .is_some_and(|g| g.count_in(row_idx + 1..end) == file_count)
+                    {
+                        view.select_working_row(&snap_ctx, row_idx, Gesture::Single, cx);
+                    }
+                    if let Some(group) = view.working_group().cloned() {
+                        view.working_focus.focus(window, cx);
+                        view.open_menu(
+                            MenuKind::WorkingChange(WorkingChangeMenuTarget::Selection(group)),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }
                 }),
             )
             .into_any_element()
@@ -5320,7 +5420,7 @@ mod tests {
         let header = |kind| CommitTreeRow::Group {
             kind,
             collapse_key: kind.key().into(),
-            expanded: true,
+            end: 1,
             file_count: 0,
             state: CheckState::Unchecked,
         };
@@ -5417,7 +5517,7 @@ mod tests {
         root.insert(&["部署运维".into(), "测试环境".into()], f2);
 
         let mut rows = Vec::new();
-        root.flatten(CommitGroupKind::Changes, "", 2, &HashSet::new(), &mut rows);
+        root.flatten(CommitGroupKind::Changes, "", 2, &mut rows);
         assert_eq!(rows.len(), 3);
         match &rows[0] {
             CommitTreeRow::Directory {
@@ -5513,8 +5613,7 @@ mod tests {
             PathInclusion::IncludeAll,
         );
 
-        let (rows, stats) =
-            build_commit_tree_rows(&snap, false, true, &HashSet::new(), Some(&overrides));
+        let (rows, stats) = build_commit_tree_rows(&snap, false, true, Some(&overrides));
         assert_eq!(stats.checked_count, 1);
         assert_eq!(stats.partial_count, 0);
         assert_eq!(stats.checked_non_conflicted_count, 1);
@@ -5571,7 +5670,7 @@ mod tests {
         let snap = staging::changes(&target).unwrap();
 
         // 默认无覆盖：staged_only 为 Checked，partial 为 Partial，new_note 为 Unchecked
-        let (_, default_stats) = build_commit_tree_rows(&snap, false, false, &HashSet::new(), None);
+        let (_, default_stats) = build_commit_tree_rows(&snap, false, false, None);
         assert_eq!(
             default_stats,
             CommitTreeStats {
@@ -5586,8 +5685,7 @@ mod tests {
         overrides.insert(PathBuf::from("staged_only.txt"), PathInclusion::Exclude);
         overrides.insert(PathBuf::from("partial.txt"), PathInclusion::IncludeAll);
         overrides.insert(PathBuf::from("new_note.md"), PathInclusion::IncludeAll);
-        let (rows, ov_stats) =
-            build_commit_tree_rows(&snap, false, false, &HashSet::new(), Some(&overrides));
+        let (rows, ov_stats) = build_commit_tree_rows(&snap, false, false, Some(&overrides));
         assert_eq!(
             ov_stats,
             CommitTreeStats {
@@ -5607,8 +5705,7 @@ mod tests {
         assert_eq!(changes_state, Some(CheckState::Partial));
 
         // 切换到按暂存状态视图时，忽略合并列表覆盖，忠实统计真实 Index 的 2 个已暂存文件
-        let (_, staging_stats) =
-            build_commit_tree_rows(&snap, true, false, &HashSet::new(), Some(&overrides));
+        let (_, staging_stats) = build_commit_tree_rows(&snap, true, false, Some(&overrides));
         assert_eq!(
             staging_stats,
             CommitTreeStats {
