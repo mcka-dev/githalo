@@ -241,43 +241,38 @@ impl DesktopView {
         let Some(repo) = self.active_worktree().cloned() else {
             return;
         };
-        let title = format!(
-            "{} · {} · GitHalo",
-            branch
-                .clone()
-                .filter(|_| path.is_none())
-                .unwrap_or_else(|| path
-                    .as_ref()
-                    .map_or_else(|| repo.root.clone(), |p| repo.root.join(p))
-                    .display()
-                    .to_string()),
-            tr!(WORKFLOW_GRAPH)
-        );
-        let log = Log {
+        let mut log = Log {
             root: repo.root,
-            commits: if path.is_some() || branch.is_some() {
-                Arc::default()
-            } else {
-                self.workspace.commits.clone()
-            },
-            graph: if path.is_some() || branch.is_some() {
-                None
-            } else {
-                self.cached_commit_graph()
-            },
-            path: path.clone(),
-            visible: None,
-            selected: None,
-            files: Vec::new(),
-            missing_parent: None,
-            file: None,
+            path,
+            ..Log::default()
         };
+        if log.path.is_none() && branch.is_none() {
+            log.commits = self.workspace.commits.clone();
+            log.graph = self.cached_commit_graph();
+        }
         let initial = self
             .workspace
             .selected_commit
             .as_deref()
             .and_then(|oid| log.commits.iter().position(|c| c.oid == oid))
             .unwrap_or(0);
+        self.open_log_window(log, branch, initial, cx);
+    }
+
+    fn open_log_window(
+        &self,
+        log: Log,
+        revision: Option<String>,
+        initial: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match (&log.path, &revision) {
+            (Some(path), _) => log.root.join(path).display().to_string(),
+            (None, Some(revision)) => revision.clone(),
+            (None, None) => log.root.display().to_string(),
+        };
+        let title = format!("{target} · {} · GitHalo", tr!(WORKFLOW_GRAPH));
+        let path = log.path.clone();
         let split = self
             .log_window_diff_side_by_side
             .unwrap_or(self.diff_side_by_side);
@@ -286,8 +281,8 @@ impl DesktopView {
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut view = Inspector::new(owner, Some(log), split, window, cx);
-                if path.is_some() || branch.is_some() {
-                    view.load_history(path, branch, cx);
+                if path.is_some() || revision.is_some() {
+                    view.load_history(path, revision, cx);
                 } else {
                     view.select_commit(initial, cx);
                 }
@@ -312,8 +307,15 @@ enum Source {
     Log(String),
 }
 
+enum LoadedHistory {
+    File(Vec<git_history::FileLogEntry>),
+    Repository(Vec<Commit>),
+}
+
+#[derive(Default)]
 struct Log {
     path: Option<PathBuf>,
+    file_paths: Option<Vec<PathBuf>>,
     visible: Option<Vec<usize>>,
     root: PathBuf,
     commits: Arc<Vec<Commit>>,
@@ -333,6 +335,7 @@ pub(super) struct Inspector {
     edit: Option<edit::Working>,
     query: Entity<TextField>,
     focus: FocusHandle,
+    log_file_focus: FocusHandle,
     log: Option<Log>,
     labels: (String, String),
     patch: Option<Rc<history::ParsedPatch>>,
@@ -340,6 +343,7 @@ pub(super) struct Inspector {
     block: Option<usize>,
     scroll: UniformListScrollHandle,
     log_scroll: UniformListScrollHandle,
+    log_file_scroll: UniformListScrollHandle,
     message: String,
     pending: Option<gpui::Task<()>>,
 }
@@ -378,6 +382,7 @@ impl Inspector {
             edit: None,
             query,
             focus,
+            log_file_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             log,
             labels: Default::default(),
             patch: None,
@@ -385,6 +390,7 @@ impl Inspector {
             block: None,
             scroll: UniformListScrollHandle::new(),
             log_scroll: UniformListScrollHandle::new(),
+            log_file_scroll: UniformListScrollHandle::new(),
             message: tr!(LOG_NO_COMMITS_YET_REPOSITORY).into(),
             pending: None,
         }
@@ -400,17 +406,32 @@ impl Inspector {
         self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
         let task = cx.background_spawn(async move {
             match path {
-                Some(path) => {
-                    git_history::file_history_at(&root, branch.as_deref().unwrap_or("HEAD"), &path)
-                }
-                None => git_history::recent_for_branch(&root, 1000, branch.as_deref()),
+                Some(path) => git_history::file_log_at(
+                    &root,
+                    branch.as_deref().unwrap_or("HEAD"),
+                    &path,
+                )
+                .map(LoadedHistory::File),
+                None => git_history::recent_for_branch(&root, 1000, branch.as_deref())
+                    .map(LoadedHistory::Repository),
             }
         });
         self.pending = Some(cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |v, cx| {
                 match result {
-                    Ok(commits) => {
+                    Ok(LoadedHistory::File(entries)) => {
+                        let log = v.log.as_mut().unwrap();
+                        log.graph = Some(Rc::new(graph::Graph::from_file_log(&entries)));
+                        let (commits, paths) = entries
+                            .into_iter()
+                            .map(|entry| (entry.commit, entry.change.path))
+                            .unzip();
+                        log.commits = Arc::new(commits);
+                        log.file_paths = Some(paths);
+                        v.filter_log(cx);
+                    }
+                    Ok(LoadedHistory::Repository(commits)) => {
                         let log = v.log.as_mut().unwrap();
                         log.graph = Some(Rc::new(graph::Graph::from_commits(&commits)));
                         log.commits = Arc::new(commits);
@@ -425,6 +446,7 @@ impl Inspector {
 
     fn filter_log(&mut self, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_mut() else { return };
+        self.menu = None;
         let query = self.query.read(cx).text().trim().to_lowercase();
         log.visible = (!query.is_empty()).then(|| {
             log.commits
@@ -445,7 +467,11 @@ impl Inspector {
         log.file = None;
         log.files.clear();
         self.patch = None;
-        self.message = tr!(LOG_NO_COMMITS_YET_REPOSITORY).into();
+        self.message = if log.path.is_some() && log.commits.is_empty() {
+            tr!(LOG_NO_FILE_COMMITS).into()
+        } else {
+            tr!(LOG_NO_COMMITS_YET_REPOSITORY).into()
+        };
         if let Some(index) = log.visible.as_ref().map_or(Some(0), |v| v.first().copied()) {
             self.select_commit(index, cx);
         }
@@ -457,6 +483,7 @@ impl Inspector {
         let Some(commit) = log.commits.get(index) else {
             return;
         };
+        self.menu = None;
         log.selected = Some(index);
         log.files.clear();
         log.missing_parent = None;
@@ -470,6 +497,11 @@ impl Inspector {
             .scroll_to_item(visible_index, ScrollStrategy::Center);
         self.patch = None;
         self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
+        let preferred_path = log
+            .file_paths
+            .as_ref()
+            .and_then(|paths| paths.get(index))
+            .cloned();
         let root = log.root.clone();
         let oid = commit.oid.clone();
         let task =
@@ -482,16 +514,15 @@ impl Inspector {
                 match result {
                     Ok(details) => {
                         let log = view.log.as_mut().unwrap();
-                        let files = details.bundle.files;
                         log.missing_parent = details.missing_parent;
-                        let initial = log
-                            .path
-                            .as_ref()
-                            .and_then(|path| files.iter().position(|f| f.path == *path))
-                            .unwrap_or(0);
-                        log.files = files;
+                        log.files = details.bundle.files;
                         view.message = tr!(WORKFLOW_LOG_EMPTY).into();
-                        view.select_file(initial, cx);
+                        let initial_file = preferred_path.as_ref().map_or(Some(0), |path| {
+                            log.files.iter().position(|file| file.path == *path)
+                        });
+                        if let Some(index) = initial_file {
+                            view.select_file(index, cx);
+                        }
                     }
                     Err(e) => view.message = e,
                 }
@@ -510,6 +541,8 @@ impl Inspector {
             return;
         };
         log.file = Some(index);
+        self.log_file_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
         let root = log.root.clone();
         let oid = commit.oid.clone();
         let parent = commit
@@ -523,6 +556,25 @@ impl Inspector {
             move || git_history::file_diff(&root, &oid, &file).map(Source::Log),
             cx,
         );
+    }
+
+    fn open_selected_file_log(&self, cx: &mut Context<Self>) {
+        let Some(log) = &self.log else { return };
+        let Some(file) = log.file.and_then(|i| log.files.get(i)) else {
+            return;
+        };
+        let Some(commit) = log.selected.and_then(|i| log.commits.get(i)) else {
+            return;
+        };
+        let file_log = Log {
+            root: log.root.clone(),
+            path: Some(file.path.clone()),
+            ..Log::default()
+        };
+        let revision = commit.oid.clone();
+        let _ = self.owner.update(cx, |owner, cx| {
+            owner.open_log_window(file_log, Some(revision), 0, cx);
+        });
     }
 
     fn load_patch(
@@ -650,15 +702,37 @@ impl Inspector {
                         let f = &log.files[i];
                         div()
                             .id(("inspect-file", i))
+                            .role(Role::ListItem)
+                            .aria_selected(log.file == Some(i))
                             .h(px(26.))
                             .px(px(8.))
                             .when(log.file == Some(i), |r| r.bg(rgb(theme().active)))
                             .child(elide(format!("{}  {}", f.status, f.path.display())))
-                            .on_click(cx.listener(move |v, _, _, cx| v.select_file(i, cx)))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.log_file_focus.focus(w, cx);
+                                v.select_file(i, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
+                                    if !v.log.as_ref().is_some_and(|log| i < log.files.len()) {
+                                        return;
+                                    }
+                                    v.log_file_focus.focus(w, cx);
+                                    if v.log.as_ref().and_then(|log| log.file) != Some(i) {
+                                        v.select_file(i, cx);
+                                    }
+                                    v.popup = None;
+                                    v.menu = Some(window_menu::Popup::for_log_file(event.position));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.log_file_scroll)
         .flex_1()
         .min_h_0();
         div()
@@ -712,7 +786,19 @@ impl Inspector {
                             .text_color(rgb(theme().muted))
                             .child(tr!(LOG_CHANGED_FILES)),
                     )
-                    .child(files),
+                    .child(
+                        div()
+                            .id("inspector-changed-files")
+                            .role(Role::List)
+                            .aria_label(tr!(LOG_CHANGED_FILES))
+                            .key_context("InspectorFiles")
+                            .track_focus(&self.log_file_focus)
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(files),
+                    ),
             )
     }
 }
@@ -723,6 +809,7 @@ impl MenuHost for Inspector {
     }
     fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
         match item {
+            Item::LogFile => self.open_selected_file_log(cx),
             Item::Save => self.save_compare(w, cx),
             Item::Reload => self.reload_working(cx),
             Item::Close => {

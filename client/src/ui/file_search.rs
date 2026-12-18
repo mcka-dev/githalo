@@ -145,13 +145,21 @@ impl DesktopView {
         cx.notify();
     }
 
-    pub(super) fn open_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn selected_search_hit(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(&Arc<SearchResults>, FileHit)> {
         if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
-            return;
+            return None;
         }
-        if let Some(rows) = self.workspace.file_search.results().cloned()
-            && let Some(hit) = rows.get(self.workspace.file_search.cursor())
-        {
+        let rows = self.workspace.file_search.results()?;
+        let hit = rows.get(self.workspace.file_search.cursor())?;
+        Some((rows, hit))
+    }
+
+    pub(super) fn open_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((rows, hit)) = self.selected_search_hit(cx) {
+            let rows = Arc::clone(rows);
             self.with_search_path(&rows, &hit.path, window, cx, |view, path, window, cx| {
                 view.open_project_file_tab(path, true, window, cx);
             });

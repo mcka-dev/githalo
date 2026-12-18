@@ -8,7 +8,10 @@ use std::{
     },
 };
 
-use githalo::workspace::{Commit, CommitRefKind};
+use githalo::{
+    history::FileLogEntry,
+    workspace::{Commit, CommitRefKind},
+};
 use gpui::{
     App, Asset, Bounds, DevicePixels, Global, IntoElement, Path, PathBuilder, Pixels, Point,
     RenderImage, Size, Styled, SvgRenderer, SvgSize, Window, canvas, fill, point, px, rgb, size,
@@ -52,12 +55,27 @@ impl LaneColor {
 
 impl Graph {
     pub(super) fn from_commits(commits: &[Commit]) -> Self {
+        Self::from_rows(
+            commits
+                .iter()
+                .map(|commit| (commit, commit.parents.as_slice())),
+        )
+    }
+
+    pub(super) fn from_file_log(entries: &[FileLogEntry]) -> Self {
+        Self::from_rows(
+            entries
+                .iter()
+                .map(|entry| (&entry.commit, entry.graph_parents.as_slice())),
+        )
+    }
+
+    fn from_rows<'a>(rows: impl Iterator<Item = (&'a Commit, &'a [String])>) -> Self {
         let mut lanes: Vec<Option<(&str, LaneColor)>> = Vec::new();
         let mut sequence = (0..COLOR_COUNT).cycle();
         let mut width = 1;
-        let rows = commits
-            .iter()
-            .map(|commit| {
+        let rows = rows
+            .map(|(commit, parents)| {
                 let is_head = commit.refs.iter().any(|r| r.kind == CommitRefKind::Head);
                 let existing = lanes
                     .iter()
@@ -73,8 +91,7 @@ impl Graph {
                     .enumerate()
                     .filter_map(|(index, lane)| lane.map(|(_, idx)| (index, idx)))
                     .collect();
-                let parents = commit
-                    .parents
+                let parents = parents
                     .iter()
                     .enumerate()
                     .map(|(index, parent)| {

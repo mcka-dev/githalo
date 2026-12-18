@@ -27,6 +27,7 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::{ProjectEntryFormKind, ProjectEntryMenuTarget};
 use super::overlay::{MenuKind, PathOperation};
+use super::workflow::OpenProjectFileLog;
 use super::{Confirm, DesktopView, PaletteDown, PaletteUp};
 
 // Fits four single-digit badges with either set of tab labels at the default scale.
@@ -3786,6 +3787,7 @@ impl DesktopView {
         let weak_view = cx.weak_entity();
         let tree = div()
             .id("project-tree")
+            .key_context("ProjectFileTree")
             .role(Role::Tree)
             .aria_label(tr!(SIDEBAR_PROJECT_FILES_CURRENT_REPOSITORY))
             .flex()
@@ -3986,6 +3988,9 @@ impl DesktopView {
             .flex_1()
             .flex_col()
             .min_h_0()
+            .on_action(cx.listener(|view, _: &OpenProjectFileLog, _, cx| {
+                view.open_selected_project_file_log(cx);
+            }))
             .child(
                 div()
                     .id("project-root")
