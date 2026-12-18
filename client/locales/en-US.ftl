@@ -623,7 +623,10 @@ commit-rollback-staged-files =
         [1] Rollback 1 staged file…
        *[other] Rollback { $checked-n } staged files…
     }
-commit-selected-files = { $count } files selected
+commit-selected-files = { $count ->
+    [1] 1 file selected
+   *[other] { $count } files selected
+    }
 commit-selected-hunks-action = Commit { $hunks } selected hunks…
 commit-selected-hunks-are-unstaged-excluded = Selected hunks are unstaged and excluded
 commit-session = This session

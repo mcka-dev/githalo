@@ -131,15 +131,17 @@ impl CommitDialog {
 
 impl DesktopView {
     #[cfg(all(test, windows))]
-    pub(in crate::ui) fn test_commit_log_status(&self) -> (bool, bool) {
+    pub(in crate::ui) fn test_commit_log_status(&self, oid: &str) -> (Option<usize>, bool) {
         let Some(Overlay::Dialog(Dialog::Commit(form))) = &self.overlay else {
-            return (false, false);
+            return (None, false);
         };
         let Some(log) = &form.log else {
-            return (false, false);
+            return (None, false);
         };
         (
-            log.rows.as_ref().is_some_and(|rows| !rows.is_empty()),
+            log.rows
+                .as_ref()
+                .and_then(|rows| rows.iter().position(|row| row.oid == oid)),
             log.message.is_some(),
         )
     }
@@ -615,7 +617,7 @@ impl DesktopView {
                                     elide(directory_name(path))
                                         .flex_1()
                                         .text_color(rgb(theme().muted)),
-                                )
+                                ),
                         )
                     })
                     .collect()

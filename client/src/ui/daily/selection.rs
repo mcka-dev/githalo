@@ -27,7 +27,15 @@ fn file(rows: &[CommitTreeRow], index: usize) -> Option<&MergedChange> {
     }
 }
 
-// Indices are in display order. Check marks can change without changing this order.
+fn span(rows: &[CommitTreeRow], index: usize) -> Option<Range<usize>> {
+    match rows.get(index)? {
+        CommitTreeRow::File { .. } => Some(index..index + 1),
+        CommitTreeRow::Directory { end, .. } => Some(index + 1..*end),
+        CommitTreeRow::Group { .. } => None,
+    }
+}
+
+// File indices refer to the full tree. Folding and check marks do not change this order.
 pub(in crate::ui) struct WorkingSelection {
     snapshot: Weak<ChangesSnapshot>,
     rows: Rc<Vec<CommitTreeRow>>,
@@ -36,7 +44,6 @@ pub(in crate::ui) struct WorkingSelection {
     lead: usize,
     split: bool,
     grouped: bool,
-    collapsed: u64,
     pub(in crate::ui) clean: bool,
     pub(in crate::ui) untracked: bool,
     pub(in crate::ui) stage: bool,
@@ -49,7 +56,6 @@ impl WorkingSelection {
         rows: Rc<Vec<CommitTreeRow>>,
         split: bool,
         grouped: bool,
-        collapsed: u64,
     ) -> Self {
         Self {
             snapshot: Arc::downgrade(snapshot),
@@ -59,7 +65,6 @@ impl WorkingSelection {
             lead: 0,
             split,
             grouped,
-            collapsed,
             clean: true,
             untracked: true,
             stage: false,
@@ -73,6 +78,11 @@ impl WorkingSelection {
 
     pub(super) fn contains(&self, index: usize) -> bool {
         self.indices.binary_search(&index).is_ok()
+    }
+
+    pub(super) fn count_in(&self, range: Range<usize>) -> usize {
+        self.indices.partition_point(|&i| i < range.end)
+            - self.indices.partition_point(|&i| i < range.start)
     }
 
     pub(in crate::ui) fn matches_snapshot(&self, snapshot: &Arc<ChangesSnapshot>) -> bool {
@@ -151,49 +161,51 @@ impl WorkingSelection {
         index: usize,
         gesture: Gesture,
     ) -> Option<Self> {
-        let side = file(&self.rows, index)?.preferred_side;
+        let target = span(&self.rows, index)?;
+        let first = target.clone().find(|&i| file(&self.rows, i).is_some())?;
+        let side = file(&self.rows, first)?.preferred_side;
         let eligible = |i: &usize| {
             file(&self.rows, *i).is_some_and(|e| !self.split || e.preferred_side == side)
         };
         let current = current.filter(eligible);
         let previous = previous.filter(|s| Some(s.lead) == current);
-        let anchor = previous.map(|s| s.anchor).or(current).unwrap_or(index);
-        self.anchor = if matches!(gesture, Gesture::Range | Gesture::AddRange) {
-            anchor
+        let extend = matches!(gesture, Gesture::Range | Gesture::AddRange);
+        self.anchor = if extend {
+            previous.map(|s| s.anchor).or(current).unwrap_or(index)
         } else {
             index
         };
-        self.lead = index;
-        match gesture {
-            Gesture::All => self.indices = (0..self.rows.len()).filter(eligible).collect(),
-            Gesture::Single => self.indices.push(index),
-            Gesture::Range => {
-                self.indices = (anchor.min(index)..=anchor.max(index))
-                    .filter(eligible)
-                    .collect()
+        self.lead = current.filter(|i| target.contains(i)).unwrap_or(first);
+        let range = if gesture == Gesture::All {
+            0..self.rows.len()
+        } else if extend {
+            let from = span(&self.rows, self.anchor)?;
+            from.start.min(target.start)..from.end.max(target.end)
+        } else {
+            target
+        };
+
+        if matches!(gesture, Gesture::Toggle | Gesture::AddRange) {
+            // Replace the overlapping slice so a folder and its children never duplicate paths.
+            let old = previous.map_or(current.as_slice(), |s| s.indices.as_slice());
+            let start = old.partition_point(|&i| i < range.start);
+            let end = old.partition_point(|&i| i < range.end);
+            let count = match &self.rows[index] {
+                CommitTreeRow::Directory { file_count, .. } => *file_count,
+                _ => 1,
+            };
+            let remove = gesture == Gesture::Toggle && end - start == count;
+            self.indices.extend_from_slice(&old[..start]);
+            if !remove {
+                self.indices.extend(range.filter(eligible));
             }
-            Gesture::Toggle | Gesture::AddRange => {
-                if let Some(old) = previous {
-                    self.indices.clone_from(&old.indices);
-                } else {
-                    self.indices.extend(current);
-                }
-                if gesture == Gesture::AddRange {
-                    self.indices
-                        .extend((anchor.min(index)..=anchor.max(index)).filter(eligible));
-                    self.indices.sort_unstable();
-                    self.indices.dedup();
-                } else {
-                    match self.indices.binary_search(&index) {
-                        Ok(pos) => {
-                            self.indices.remove(pos);
-                            self.lead = *self.indices.get(pos).or_else(|| self.indices.last())?;
-                            self.anchor = self.lead;
-                        }
-                        Err(pos) => self.indices.insert(pos, index),
-                    }
-                }
+            self.indices.extend_from_slice(&old[end..]);
+            if remove {
+                self.lead = *self.indices.get(start).or_else(|| self.indices.last())?;
+                self.anchor = self.lead;
             }
+        } else {
+            self.indices.extend(range.filter(eligible));
         }
         for &i in &self.indices {
             let entry = file(&self.rows, i)?;
@@ -284,14 +296,14 @@ impl DesktopView {
             && group.matches_snapshot(d.changes.as_ref()?)
             && group.split == self.commit_staging_view
             && group.grouped == self.commit_group_by_dir
-            && group.collapsed == self.daily_ui.collapsed_version
             && *side == lead.preferred_side
             && *path == lead.path)
             .then_some(group)
     }
 
     pub(in crate::ui) fn working_group(&self) -> Option<&Rc<WorkingSelection>> {
-        self.current_file_selection().filter(|g| g.len() > 1)
+        self.current_file_selection()
+            .filter(|g| g.len() > 1 || matches!(g.rows[g.anchor], CommitTreeRow::Directory { .. }))
     }
 
     pub(in crate::ui) fn select_all_working(&mut self, cx: &mut Context<Self>) {
@@ -344,7 +356,7 @@ impl DesktopView {
             return;
         }
         let (rows, _) = self.cached_commit_tree(snapshot, cx);
-        if self.daily_ui.tree_cache.borrow().build.is_some() || file(&rows, index).is_none() {
+        if span(&rows, index).is_none() {
             return;
         }
         let current = if gesture == Gesture::Single {
@@ -357,7 +369,6 @@ impl DesktopView {
             rows,
             self.commit_staging_view,
             self.commit_group_by_dir,
-            self.daily_ui.collapsed_version,
         )
         .update(
             self.current_file_selection().map(Rc::as_ref),
@@ -402,7 +413,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gestures_follow_visible_files_and_keep_the_range_anchor() {
+    fn gestures_include_collapsed_files_and_keep_the_range_anchor() {
         let (_dir, target) = init_test_repo();
         let root = &target.root;
         std::fs::create_dir(root.join("docs")).unwrap();
@@ -412,7 +423,7 @@ mod tests {
         run_test_git(root, &["add", "a", "b"]);
         std::fs::write(root.join("a"), "local\n").unwrap();
         let snap = Arc::new(staging::changes(&target).unwrap());
-        let (rows, _) = build_commit_tree_rows(&snap, true, true, &HashSet::new(), None);
+        let (rows, _) = build_commit_tree_rows(&snap, true, true, None);
         let rows = Rc::new(rows);
         let files: Vec<_> = (0..rows.len())
             .filter(|&i| file(&rows, i).is_some())
@@ -421,7 +432,7 @@ mod tests {
             panic!("unexpected tree")
         };
         let select = |previous: Option<&WorkingSelection>, index, gesture| {
-            WorkingSelection::new(&snap, rows.clone(), true, true, 0).update(
+            WorkingSelection::new(&snap, rows.clone(), true, true).update(
                 previous,
                 previous.map(|s| s.lead),
                 index,
@@ -458,15 +469,140 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let (visible, _) = build_commit_tree_rows(&snap, true, true, &HashSet::from([key]), None);
-        let first = (0..visible.len())
-            .find(|&i| file(&visible, i).is_some())
+        let visible = visible_rows(&rows, &HashSet::from([key]));
+        assert!(!visible.contains(&first) && !visible.contains(&second));
+        let all = select(None, third, Gesture::All).unwrap();
+        assert_eq!(all.indices, [first, second, third, fourth]);
+        assert_eq!(all.index_paths(true).len(), 4);
+        assert!(all.index_paths(false).is_empty());
+    }
+
+    #[test]
+    fn folders_toggle_recursively_and_ranges_keep_unique_paths() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir(root.join("src2")).unwrap();
+        for path in ["src/nested/a", "src/nested/b", "src/c", "src2/d", "z"] {
+            std::fs::write(root.join(path), "local\n").unwrap();
+        }
+        let snap = Arc::new(staging::changes(&target).unwrap());
+        let (rows, _) = build_commit_tree_rows(&snap, true, true, None);
+        let rows = Rc::new(rows);
+        let folder = |name| {
+            rows.iter()
+                .position(|row| {
+                    matches!(row,
+                        CommitTreeRow::Directory { display_name, .. } if display_name == name
+                    )
+                })
+                .unwrap()
+        };
+        let src = folder("src");
+        let nested = folder("nested");
+        let root_file = rows
+            .iter()
+            .position(|row| {
+                matches!(row,
+                    CommitTreeRow::File { entry, .. } if entry.path == Path::new("z")
+                )
+            })
             .unwrap();
-        let visible = WorkingSelection::new(&snap, Rc::new(visible), true, true, 1)
-            .update(None, None, first, Gesture::All)
-            .unwrap();
-        assert_eq!(visible.len(), 2);
-        assert!(visible.entries().all(|(_, p)| !p.starts_with("docs")));
+        let select = |previous: Option<&WorkingSelection>, index, gesture| {
+            WorkingSelection::new(&snap, rows.clone(), true, true).update(
+                previous,
+                previous.map(|s| s.lead),
+                index,
+                gesture,
+            )
+        };
+        let single = select(None, src, Gesture::Single).unwrap();
+        assert_eq!(single.len(), 3);
+        assert!(single.entries().all(|(_, p)| p.starts_with("src")));
+        let mixed = select(Some(&single), root_file, Gesture::Toggle).unwrap();
+        assert_eq!(mixed.len(), 4);
+        let partial = select(Some(&mixed), nested, Gesture::Toggle).unwrap();
+        assert_eq!(
+            partial.paths(),
+            [PathBuf::from("src/c"), PathBuf::from("z")]
+        );
+        assert_eq!(partial.count_in(span(&rows, src).unwrap()), 1);
+        let full = select(Some(&partial), src, Gesture::Toggle).unwrap();
+        assert_eq!(full.indices, mixed.indices);
+        let only_root = select(Some(&full), src, Gesture::Toggle).unwrap();
+        assert_eq!(only_root.indices, [root_file]);
+        assert!(select(Some(&single), src, Gesture::Toggle).is_none());
+        let range = select(Some(&single), root_file, Gesture::Range).unwrap();
+        assert_eq!(range.len(), 5);
+        let reverse = select(Some(&only_root), src, Gesture::Range).unwrap();
+        assert_eq!(reverse.indices, range.indices);
+        let added = select(Some(&mixed), nested, Gesture::AddRange).unwrap();
+        assert_eq!(added.indices, range.indices);
+
+        let collapsed = HashSet::from([
+            "d:g:unstaged:src".to_owned(),
+            "d:g:unstaged:src/nested".to_owned(),
+        ]);
+        let visible = visible_rows(&rows, &collapsed);
+        assert!(visible.contains(&src) && !visible.contains(&nested));
+        assert_eq!(visible_file_lists(&rows, &visible), [0..5, 5..6]);
+        assert_eq!(mixed.rollback_targets(&snap).len(), 4);
+        let files = mixed.index_paths(true);
+        assert_eq!(
+            staging::batch_stage_paths(&target, &snap, &files).unwrap(),
+            4
+        );
+        let next = staging::changes(&target).unwrap();
+        assert_eq!(next.unstaged.len(), 1);
+        assert_eq!(next.unstaged[0].path, Path::new("src2/d"));
+        assert_eq!(
+            staging::batch_unstage_paths(&target, &next, &files).unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn select_all_includes_entire_collapsed_sections_in_tree_and_flat_views() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        std::fs::create_dir(root.join("dir")).unwrap();
+        for name in ["dir/partial", "dir/staged", "dir/untracked"] {
+            std::fs::write(root.join(name), "first\n").unwrap();
+        }
+        run_test_git(root, &["add", "dir/partial", "dir/staged"]);
+        std::fs::write(root.join("dir/partial"), "second\n").unwrap();
+        let snap = Arc::new(staging::changes(&target).unwrap());
+        for split in [true, false] {
+            for grouped in [true, false] {
+                let (rows, _) = build_commit_tree_rows(&snap, split, grouped, None);
+                let rows = Rc::new(rows);
+                let collapsed = rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        CommitTreeRow::Group { collapse_key, .. } => Some(collapse_key.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let visible = visible_rows(&rows, &collapsed);
+                assert_eq!(visible.len(), 2);
+                for side in [DiffSide::Staged, DiffSide::Unstaged] {
+                    let lead = (0..rows.len())
+                        .find(|&i| file(&rows, i).is_some_and(|e| e.preferred_side == side))
+                        .unwrap();
+                    let all = WorkingSelection::new(&snap, rows.clone(), split, grouped)
+                        .update(None, None, lead, Gesture::All)
+                        .unwrap();
+                    assert_eq!(all.len(), if split { 2 } else { 3 });
+                    assert_eq!(
+                        all.paths().into_iter().collect::<HashSet<_>>().len(),
+                        all.len()
+                    );
+                    if split {
+                        assert!(all.entries().all(|(s, _)| s == side));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -479,14 +615,14 @@ mod tests {
         run_test_git(root, &["add", "partial", "staged", "outside"]);
         std::fs::write(root.join("partial"), "local\n").unwrap();
         let snap = Arc::new(staging::changes(&target).unwrap());
-        let (rows, _) = build_commit_tree_rows(&snap, false, false, &HashSet::new(), None);
+        let (rows, _) = build_commit_tree_rows(&snap, false, false, None);
         let rows = Rc::new(rows);
         let mut group: Option<WorkingSelection> = None;
         for path in ["partial", "staged", "new"] {
             let i = (0..rows.len())
                 .find(|&i| file(&rows, i).is_some_and(|e| e.path == Path::new(path)))
                 .unwrap();
-            group = WorkingSelection::new(&snap, rows.clone(), false, false, 0).update(
+            group = WorkingSelection::new(&snap, rows.clone(), false, false).update(
                 group.as_ref(),
                 group.as_ref().map(|g| g.lead),
                 i,
