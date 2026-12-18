@@ -179,7 +179,7 @@ fn native_workflow_round_trip() {
                                         return false;
                                     }
                                     if !opened_popup {
-                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::Application(menu)) if menu.name=="Local"));
+                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::Application { menu, .. }) if menu.name=="Local"));
                                         v.close_overlay(w, cx);
                                         v.working_focus.focus(w, cx);
                                         key(w, cx, "shift-f10");

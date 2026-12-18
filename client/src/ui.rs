@@ -384,6 +384,8 @@ pub struct DesktopView {
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     #[cfg(windows)]
     menu_titles: std::cell::RefCell<Vec<gpui::SharedString>>,
+    #[cfg(windows)]
+    menu_button_bounds: Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_visible: bool,
     popup_menu_seq: u64,
@@ -784,6 +786,8 @@ impl DesktopView {
             installed_menu: Default::default(),
             #[cfg(windows)]
             menu_titles: Default::default(),
+            #[cfg(windows)]
+            menu_button_bounds: Default::default(),
             popup_menu: None,
             popup_menu_visible: false,
             popup_menu_seq: 0,
@@ -3794,6 +3798,10 @@ impl Render for DesktopView {
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
                 if view.dismiss_cross_flyout(window, cx) {
+                    return;
+                }
+                #[cfg(windows)]
+                if view.close_application_submenu(window, cx) {
                     return;
                 }
                 if view.popup_menu_visible {
