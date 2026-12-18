@@ -450,11 +450,16 @@ impl DesktopView {
         let scale = self.ui_scale as f32 / 100.;
         let top = files_height(self.working_files_height, height, scale);
         let dock = (width * 0.33).clamp(px(304. * scale), px(520. * scale));
-        let journal = (height * 0.18).clamp(px(100. * scale), px(220. * scale));
+        let min_journal = px(100. * scale);
+        let default_journal = (height * 0.18).clamp(min_journal, px(220. * scale));
+        let min_diff_space = px(265. * scale);
         let top = if self.graph_worktree {
             top.max(height * 0.45).min(height * 0.62)
         } else {
-            top.min((height - journal - px(265. * scale)).max(px(148. * scale)))
+            top.min(
+                (height - default_journal - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
+                    .max(px(148. * scale)),
+            )
         };
         div()
             .flex()
@@ -510,7 +515,37 @@ impl DesktopView {
             ))
             .child(self.working_patch(width, cx))
             .when(!self.graph_worktree, |body| {
+                let max_journal = (height - top - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
+                    .max(default_journal);
+                let journal = self
+                    .working_journal_height
+                    .unwrap_or(default_journal)
+                    .clamp(min_journal, max_journal);
+                let hint = tr!(WORKFLOW_RESIZE_JOURNAL);
                 body.child(
+                    horizontal_splitter("working-journal-size")
+                        .role(Role::Splitter)
+                        .aria_label(hint)
+                        .tooltip(tooltip(hint.to_owned()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                if event.click_count >= 2 {
+                                    view.working_journal_height = None;
+                                    view.working_journal_drag = None;
+                                    cx.notify();
+                                } else {
+                                    view.working_journal_drag = Some((
+                                        event.position.y,
+                                        journal,
+                                        min_journal..=max_journal,
+                                    ));
+                                }
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(
                     div()
                         .id("working-journal")
                         .h(journal)
@@ -518,8 +553,6 @@ impl DesktopView {
                         .flex()
                         .flex_col()
                         .min_h_0()
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
                         .child(
                             div()
                                 .px(px(12.))

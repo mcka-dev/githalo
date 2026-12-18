@@ -20,6 +20,9 @@ use gpui::{
 };
 
 use super::components::theme;
+use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
+
+mod edit_menu;
 
 actions!(
     code_editor,
@@ -64,6 +67,7 @@ actions!(
 
 pub(super) fn bind_keys(cx: &mut App) {
     const CTX: Option<&str> = Some("CodeEditor");
+    const EDITING: Option<&str> = Some("CodeEditor && !EditMenuOpen");
     let (
         word_left,
         word_right,
@@ -116,8 +120,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(word_right, WordRight, CTX),
         KeyBinding::new(sel_word_left, SelectWordLeft, CTX),
         KeyBinding::new(sel_word_right, SelectWordRight, CTX),
-        KeyBinding::new("up", Up, CTX),
-        KeyBinding::new("down", Down, CTX),
+        KeyBinding::new("up", Up, EDITING),
+        KeyBinding::new("down", Down, EDITING),
         KeyBinding::new("shift-up", SelectUp, CTX),
         KeyBinding::new("shift-down", SelectDown, CTX),
         KeyBinding::new(line_home, LineHome, CTX),
@@ -132,9 +136,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(doc_end, DocEnd, CTX),
         KeyBinding::new("pageup", PageUp, CTX),
         KeyBinding::new("pagedown", PageDown, CTX),
-        KeyBinding::new("enter", Newline, CTX),
-        KeyBinding::new("tab", Indent, CTX),
-        KeyBinding::new("shift-tab", Outdent, CTX),
+        KeyBinding::new("enter", Newline, EDITING),
+        KeyBinding::new("tab", Indent, EDITING),
+        KeyBinding::new("shift-tab", Outdent, EDITING),
         KeyBinding::new(primary_keystroke!("a"), SelectAll, CTX),
         KeyBinding::new(primary_keystroke!("x"), Cut, CTX),
         KeyBinding::new(primary_keystroke!("c"), Copy, CTX),
@@ -254,6 +258,8 @@ pub(super) struct CodeEditor {
     focus: FocusHandle,
     path: PathBuf,
     read_only: bool,
+    file_edit_menu_enabled: bool,
+    edit_menu: Option<EditMenu>,
     uses_crlf: bool,
     indent_spaces: usize,
     text: String,
@@ -321,6 +327,8 @@ impl CodeEditor {
             focus: cx.focus_handle(),
             path,
             read_only,
+            file_edit_menu_enabled: false,
+            edit_menu: None,
             uses_crlf,
             indent_spaces,
             original_text: normalized.clone(),
@@ -367,6 +375,11 @@ impl CodeEditor {
         };
         editor.schedule_highlight(false, cx);
         editor
+    }
+
+    pub(super) fn with_file_edit_menu(mut self) -> Self {
+        self.file_edit_menu_enabled = true;
+        self
     }
 
     pub(super) fn base_revision(&self) -> u64 {
@@ -1269,6 +1282,7 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_menu = None;
         let target = target.min(self.text.len());
         if !extend {
             self.anchor = target;
@@ -2137,7 +2151,23 @@ impl CodeEditor {
                 });
                 cx.stop_propagation();
             }
-            // Also support gutter menu if line numbers are hidden (so user can turn them back on!)
+            HitZone::Code { byte_offset, .. }
+                if self.file_edit_menu_enabled
+                    && (self.show_line_numbers
+                        || self.layout.as_ref().is_none_or(|layout| {
+                            event.position.x >= layout.code_bounds.left()
+                        })) =>
+            {
+                cx.stop_propagation();
+                if self.marked.is_none() {
+                    self.dragging = false;
+                    if self.selection().is_empty() {
+                        self.move_caret(byte_offset, false, true, window, cx);
+                    }
+                    self.open_edit_menu(event.position, window, cx);
+                }
+            }
+            // The padding to the left of the text still opens the gutter menu when it is hidden.
             HitZone::Code { line_idx, .. } if !self.show_line_numbers => {
                 cx.emit(EditorEvent::GutterContextMenu {
                     line_idx,
@@ -2199,12 +2229,8 @@ impl CodeEditor {
         }
     }
 
-    fn handle_scroll_wheel(
-        &mut self,
-        event: &ScrollEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit_menu = None;
         let delta = event.delta.pixel_delta(px(line_height_px()));
         self.follow_caret = false;
         let max_y = self.layout.as_ref().map_or(px(0.), |l| {
@@ -2366,6 +2392,7 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_edit_menu(cx);
         if self.read_only {
             return;
         }
@@ -2399,6 +2426,7 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_edit_menu(cx);
         if self.read_only {
             return;
         }
@@ -2834,7 +2862,7 @@ impl Render for CodeEditor {
         .h_full()
         .flex_1();
 
-        div()
+        let surface = div()
             .id("code-editor-surface")
             .flex()
             .flex_1()
@@ -2846,7 +2874,13 @@ impl Render for CodeEditor {
             .font_family(super::history::code_font())
             .text_size(px(code_style::font_size_px()))
             .cursor(CursorStyle::IBeam)
-            .key_context("CodeEditor")
+            .key_context(if self.edit_menu.is_some() {
+                "CodeEditor EditMenuTarget EditMenuOpen"
+            } else if self.file_edit_menu_enabled {
+                "CodeEditor EditMenuTarget"
+            } else {
+                "CodeEditor"
+            })
             .role(Role::TextInput)
             .track_focus(&self.focus)
             .tab_index(0)
@@ -2872,7 +2906,9 @@ impl Render for CodeEditor {
                 }),
             )
             .on_action(cx.listener(|ed, _: &Backspace, w, cx| ed.delete(false, w, cx)))
-            .on_action(cx.listener(|ed, _: &DeleteForward, w, cx| ed.delete(true, w, cx)))
+            .on_action(cx.listener(|ed, _: &DeleteForward, w, cx| {
+                ed.run_edit_command(EditCommand::Delete, w, cx)
+            }))
             .on_action(
                 cx.listener(|ed, _: &Left, w, cx| ed.step_horizontal(false, false, false, w, cx)),
             )
@@ -2934,19 +2970,23 @@ impl Render for CodeEditor {
             .on_action(cx.listener(|ed, _: &Indent, w, cx| ed.indent_selection(false, w, cx)))
             .on_action(cx.listener(|ed, _: &Outdent, w, cx| ed.indent_selection(true, w, cx)))
             .on_action(cx.listener(|ed, _: &SelectAll, w, cx| {
-                ed.anchor = 0;
-                let end = ed.text.len();
-                ed.move_caret(end, true, true, w, cx);
+                ed.run_edit_command(EditCommand::SelectAll, w, cx)
             }))
-            .on_action(cx.listener(|ed, _: &Copy, _, cx| ed.copy(cx)))
-            .on_action(cx.listener(|ed, _: &Cut, w, cx| ed.cut(w, cx)))
-            .on_action(cx.listener(|ed, _: &Paste, w, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    ed.replace_text_in_range(None, &text, w, cx);
-                }
-            }))
-            .on_action(cx.listener(|ed, _: &Undo, w, cx| ed.undo(w, cx)))
-            .on_action(cx.listener(|ed, _: &Redo, w, cx| ed.redo(w, cx)))
+            .on_action(
+                cx.listener(|ed, _: &Copy, w, cx| ed.run_edit_command(EditCommand::Copy, w, cx)),
+            )
+            .on_action(
+                cx.listener(|ed, _: &Cut, w, cx| ed.run_edit_command(EditCommand::Cut, w, cx)),
+            )
+            .on_action(
+                cx.listener(|ed, _: &Paste, w, cx| ed.run_edit_command(EditCommand::Paste, w, cx)),
+            )
+            .on_action(
+                cx.listener(|ed, _: &Undo, w, cx| ed.run_edit_command(EditCommand::Undo, w, cx)),
+            )
+            .on_action(
+                cx.listener(|ed, _: &Redo, w, cx| ed.run_edit_command(EditCommand::Redo, w, cx)),
+            )
             .on_action(cx.listener(|ed, _: &ToggleBookmark, _, cx| {
                 let line_idx = ed.line_index_at(ed.caret);
                 ed.toggle_bookmark(line_idx, cx);
@@ -2966,7 +3006,12 @@ impl Render for CodeEditor {
             .on_action(cx.listener(|_, _: &OpenGotoLine, _, cx| {
                 cx.emit(EditorEvent::OpenGotoLine);
             }))
-            .child(editor_canvas)
+            .child(editor_canvas);
+        if self.file_edit_menu_enabled {
+            self.attach_edit_menu(surface, window, cx)
+        } else {
+            surface
+        }
     }
 }
 

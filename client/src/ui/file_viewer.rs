@@ -527,7 +527,8 @@ impl DesktopView {
         {
             let editor = cx.new(|cx| {
                 let mut ed =
-                    CodeEditor::new(path.clone(), content, revision, version, read_only, cx);
+                    CodeEditor::new(path.clone(), content, revision, version, read_only, cx)
+                        .with_file_edit_menu();
                 ed.set_gutter_diff(gutter, cx);
                 ed.set_inline_blame(blame, blame_loading, cx);
                 ed
