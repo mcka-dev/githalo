@@ -1,7 +1,9 @@
+use super::change_menu::{CommitChangeFileTarget, FileAction, FileState};
 use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit};
 use githalo::staging::DiffSide;
+use githalo::worktree::WorktreeTarget;
 use gpui::{TitlebarOptions, WindowOptions, size, uniform_list};
 use std::sync::Arc;
 mod edit;
@@ -126,11 +128,7 @@ impl DesktopView {
         source: Source,
         cx: &mut Context<Self>,
     ) {
-        let title = format!(
-            "{} · {} · GitHalo",
-            path.display(),
-            tr!(WORKFLOW_COMPARE)
-        );
+        let title = format!("{} · {} · GitHalo", path.display(), tr!(WORKFLOW_COMPARE));
         let labels = (
             format!("{} ({})", path.display(), labels.0),
             format!("{} ({})", path.display(), labels.1),
@@ -241,11 +239,7 @@ impl DesktopView {
         let Some(repo) = self.active_worktree().cloned() else {
             return;
         };
-        let mut log = Log {
-            root: repo.root,
-            path,
-            ..Log::default()
-        };
+        let mut log = Log::new(repo, path);
         if log.path.is_none() && branch.is_none() {
             log.commits = self.workspace.commits.clone();
             log.graph = self.cached_commit_graph();
@@ -267,9 +261,15 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         let target = match (&log.path, &revision) {
-            (Some(path), _) => log.root.join(path).display().to_string(),
             (None, Some(revision)) => revision.clone(),
-            (None, None) => log.root.display().to_string(),
+            (path, _) => {
+                let path = path
+                    .as_ref()
+                    .map_or_else(|| log.target.root.clone(), |p| log.target.root.join(p));
+                #[cfg(windows)]
+                let path = githalo::platform::shell_path(&path);
+                path.display().to_string()
+            }
         };
         let title = format!("{target} · {} · GitHalo", tr!(WORKFLOW_GRAPH));
         let path = log.path.clone();
@@ -312,18 +312,36 @@ enum LoadedHistory {
     Repository(Vec<Commit>),
 }
 
-#[derive(Default)]
 struct Log {
     path: Option<PathBuf>,
     file_paths: Option<Vec<PathBuf>>,
     visible: Option<Vec<usize>>,
-    root: PathBuf,
+    target: WorktreeTarget,
+    selected_file: Option<CommitChangeFileTarget>,
     commits: Arc<Vec<Commit>>,
     graph: Option<Rc<graph::Graph>>,
     selected: Option<usize>,
     files: Vec<ChangedFile>,
     missing_parent: Option<git_history::MissingCommitParent>,
     file: Option<usize>,
+}
+
+impl Log {
+    fn new(target: WorktreeTarget, path: Option<PathBuf>) -> Self {
+        Self {
+            target,
+            path,
+            selected_file: None,
+            file_paths: None,
+            visible: None,
+            commits: Arc::default(),
+            graph: None,
+            selected: None,
+            files: Vec::new(),
+            missing_parent: None,
+            file: None,
+        }
+    }
 }
 
 pub(super) struct Inspector {
@@ -402,16 +420,14 @@ impl Inspector {
         branch: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let root = self.log.as_ref().unwrap().root.clone();
+        let root = self.log.as_ref().unwrap().target.root.clone();
         self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
         let task = cx.background_spawn(async move {
             match path {
-                Some(path) => git_history::file_log_at(
-                    &root,
-                    branch.as_deref().unwrap_or("HEAD"),
-                    &path,
-                )
-                .map(LoadedHistory::File),
+                Some(path) => {
+                    git_history::file_log_at(&root, branch.as_deref().unwrap_or("HEAD"), &path)
+                        .map(LoadedHistory::File)
+                }
                 None => git_history::recent_for_branch(&root, 1000, branch.as_deref())
                     .map(LoadedHistory::Repository),
             }
@@ -465,6 +481,8 @@ impl Inspector {
         }
         log.selected = None;
         log.file = None;
+        log.selected_file = None;
+        log.missing_parent = None;
         log.files.clear();
         self.patch = None;
         self.message = if log.path.is_some() && log.commits.is_empty() {
@@ -488,6 +506,7 @@ impl Inspector {
         log.files.clear();
         log.missing_parent = None;
         log.file = None;
+        log.selected_file = None;
         let visible_index = log
             .visible
             .as_ref()
@@ -502,7 +521,7 @@ impl Inspector {
             .as_ref()
             .and_then(|paths| paths.get(index))
             .cloned();
-        let root = log.root.clone();
+        let root = log.target.root.clone();
         let oid = commit.oid.clone();
         let task =
             cx.background_spawn(
@@ -540,10 +559,35 @@ impl Inspector {
         let Some(commit) = log.selected.and_then(|i| log.commits.get(i)) else {
             return;
         };
+        self.menu = None;
         log.file = Some(index);
+        let selected = CommitChangeFileTarget {
+            worktree: log.target.clone(),
+            local: Default::default(),
+            oids: vec![commit.oid.clone()],
+            file: file.clone(),
+            parent_oid: None,
+            total_commit_files: log.files.len(),
+            merge: commit.parents.len() > 1,
+            missing_parent: log.missing_parent.is_some(),
+        };
+        let local = Rc::downgrade(&selected.local);
+        let path = log.target.root.join(&file.path);
+        let old = file.previous_path.as_ref().map(|p| log.target.root.join(p));
+        log.selected_file = Some(selected);
+        let probe =
+            cx.background_spawn(async move { (path.is_file(), old.is_some_and(|p| p.is_file())) });
+        cx.spawn(async move |weak, cx| {
+            let paths = probe.await;
+            if let Some(local) = local.upgrade() {
+                local.set(paths);
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
         self.log_file_scroll
             .scroll_to_item(index, ScrollStrategy::Nearest);
-        let root = log.root.clone();
+        let root = log.target.root.clone();
         let oid = commit.oid.clone();
         let parent = commit
             .parents
@@ -558,23 +602,120 @@ impl Inspector {
         );
     }
 
-    fn open_selected_file_log(&self, cx: &mut Context<Self>) {
-        let Some(log) = &self.log else { return };
-        let Some(file) = log.file.and_then(|i| log.files.get(i)) else {
-            return;
+    #[cfg(all(test, windows))]
+    pub(super) fn test_log_step(
+        &mut self,
+        phase: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = self.log.as_ref().and_then(|l| l.selected_file.as_ref()) else {
+            return false;
         };
-        let Some(commit) = log.selected.and_then(|i| log.commits.get(i)) else {
-            return;
+        assert_eq!(file.file.path, std::path::Path::new("file.txt"));
+        let key = match phase {
+            21 => {
+                w.activate_window();
+                self.log_file_focus.focus(w, cx);
+                "shift-f10"
+            }
+            22 => {
+                assert!(self.menu.is_some());
+                "down"
+            }
+            23 => "up",
+            24 => {
+                assert!(self.menu.is_some());
+                "escape"
+            }
+            25 => {
+                assert!(self.menu.is_none());
+                "shift-f10"
+            }
+            26 => "enter",
+            28 => {
+                assert!(self.menu.is_none());
+                w.activate_window();
+                self.log_file_focus.focus(w, cx);
+                "ctrl-d"
+            }
+            _ => unreachable!(),
         };
-        let file_log = Log {
-            root: log.root.clone(),
-            path: Some(file.path.clone()),
-            ..Log::default()
-        };
-        let revision = commit.oid.clone();
-        let _ = self.owner.update(cx, |owner, cx| {
-            owner.open_log_window(file_log, Some(revision), 0, cx);
+        w.defer(cx, move |w, cx| {
+            assert!(
+                w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
+                "{key}"
+            );
         });
+        true
+    }
+
+    fn file_state(&self, cx: &App) -> Option<FileState> {
+        let log = self.log.as_ref()?;
+        let file = log.selected_file.as_ref()?;
+        let owner = self.owner.upgrade()?;
+        let view = owner.read(cx);
+        let mut state = file.state(view);
+        state.active = view.active_worktree() == Some(&log.target) && view.overlay.is_none();
+        Some(state)
+    }
+
+    fn show_file_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(state) = self.file_state(cx) {
+            self.popup = None;
+            self.menu = Some(window_menu::Popup::for_log_file(position, state));
+            cx.notify();
+        }
+    }
+
+    fn run_file_action(&self, action: FileAction, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_ref() else { return };
+        let Some(file) = log.selected_file.as_ref() else {
+            return;
+        };
+        if !self.file_state(cx).is_some_and(|s| action.enabled(s)) {
+            return;
+        }
+        if let Some(command) = action.copy_command() {
+            commands::copy_path(command, &log.target.root, &file.file.path, cx);
+            return;
+        }
+        if action == FileAction::Log {
+            let next = Log::new(log.target.clone(), Some(file.file.path.clone()));
+            let revision = file.oids.first().cloned();
+            let _ = self
+                .owner
+                .update(cx, |owner, cx| owner.open_log_window(next, revision, 0, cx));
+            return;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let Some(handle) = owner.read(cx).main_window else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            owner.update(cx, |view, cx| {
+                if view.overlay.is_none() && view.active_worktree() == Some(&log.target) {
+                    if action != FileAction::Show {
+                        window.activate_window();
+                    }
+                    file.run(action, view, window, cx);
+                }
+            });
+        });
+    }
+
+    fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_ref() else { return };
+        let next = match log.file {
+            Some(i) if forward => i + 1,
+            Some(i) => i.saturating_sub(1),
+            None => 0,
+        };
+        if log.file != Some(next) {
+            self.select_file(next, cx);
+        }
     }
 
     fn load_patch(
@@ -722,8 +863,7 @@ impl Inspector {
                                     if v.log.as_ref().and_then(|log| log.file) != Some(i) {
                                         v.select_file(i, cx);
                                     }
-                                    v.popup = None;
-                                    v.menu = Some(window_menu::Popup::for_log_file(event.position));
+                                    v.show_file_menu(event.position, cx);
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -791,8 +931,30 @@ impl Inspector {
                             .id("inspector-changed-files")
                             .role(Role::List)
                             .aria_label(tr!(LOG_CHANGED_FILES))
-                            .key_context("InspectorFiles")
+                            .key_context(if self.menu.is_some() {
+                                "InspectorFiles MenuOpen"
+                            } else {
+                                "InspectorFiles"
+                            })
                             .track_focus(&self.log_file_focus)
+                            .on_action(
+                                cx.listener(|v, _: &workflow::NextFile, _, cx| {
+                                    v.step_file(true, cx)
+                                }),
+                            )
+                            .on_action(cx.listener(|v, _: &workflow::PreviousFile, _, cx| {
+                                v.step_file(false, cx)
+                            }))
+                            .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
+                                let Some(index) = v.log.as_ref().and_then(|l| l.file) else {
+                                    return;
+                                };
+                                let scroll = v.log_file_scroll.0.borrow().base_handle.clone();
+                                let bounds = scroll.bounds();
+                                let y = (scroll.offset().y + px(26. * (index + 1) as f32))
+                                    .clamp(px(0.), bounds.size.height);
+                                v.show_file_menu(bounds.origin + gpui::point(px(12.), y), cx);
+                            }))
                             .flex()
                             .flex_col()
                             .flex_1()
@@ -809,7 +971,7 @@ impl MenuHost for Inspector {
     }
     fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
         match item {
-            Item::LogFile => self.open_selected_file_log(cx),
+            Item::Changed(action) => self.run_file_action(action, cx),
             Item::Save => self.save_compare(w, cx),
             Item::Reload => self.reload_working(cx),
             Item::Close => {
@@ -866,7 +1028,7 @@ impl MenuHost for Inspector {
 }
 
 impl Render for Inspector {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let weak = cx.weak_entity();
         let selection = history::DiffSelectionHost {
@@ -916,9 +1078,11 @@ impl Render for Inspector {
             }));
         window_menu::with_menu(
             root,
-            self.menu,
+            self.menu.clone(),
+            window.viewport_size().height,
             false,
             window_menu::Availability {
+                file: self.menu.as_ref().and_then(|_| self.file_state(cx)),
                 save: self.edit.as_ref().is_some_and(|edit| edit.can_save(cx)),
                 reload: self.can_reload_working(cx),
                 take_block: self.can_take_block(),

@@ -1,6 +1,9 @@
 //! Context menu, multi-tab Diff / Repository Version viewers, and dialogs for changed files
 //! inside the Commit Log details tree (Rebased 1.1.24 parity).
 
+mod file_actions;
+pub(super) use file_actions::{FileAction, FileState};
+
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -52,11 +55,14 @@ fn empty_diff_tooltip(_kind: DiffBlockKind) -> String {
 /// Target metadata when right-clicking a changed file row inside Commit Details.
 #[derive(Clone, Debug)]
 pub(super) struct CommitChangeFileTarget {
+    pub(super) worktree: WorktreeTarget,
     pub(super) local: Rc<std::cell::Cell<(bool, bool)>>,
     pub(super) oids: Vec<String>,
     pub(super) file: ChangedFile,
     pub(super) parent_oid: Option<String>,
     pub(super) total_commit_files: usize,
+    pub(super) merge: bool,
+    pub(super) missing_parent: bool,
 }
 
 /// Target metadata when right-clicking a directory row inside Commit Details.
@@ -430,543 +436,109 @@ impl DesktopView {
         item: &CommitChangeFileTarget,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(target) = self.active_worktree().cloned() else {
+        use FileAction::*;
+        if self.active_worktree() != Some(&item.worktree) {
             return vec![];
-        };
-        let file = item.file.clone();
-        let oids = item.oids.clone();
-        let primary_oid = oids
-            .first()
-            .cloned()
-            .or_else(|| self.workspace.selected_commit.clone())
-            .unwrap_or_default();
-        let parent_oid = item.parent_oid.clone();
-        let writable = self.daily_can_write();
-        let is_single = oids.len() == 1 && !primary_oid.is_empty();
-        let commit_obj = is_single
-            .then(|| self.workspace.commits.iter().find(|c| c.oid == primary_oid))
-            .flatten();
-        let is_merge = commit_obj.is_some_and(|c| c.parents.len() > 1);
-        let is_deleted_in_commit = file.status.starts_with('D');
-        let (local_path_exists, fallback_local_exists) = item.local.get();
-        let has_local_file = local_path_exists || fallback_local_exists;
-        let edit_local_path = if local_path_exists {
-            Some(file.path.clone())
-        } else if fallback_local_exists {
-            file.previous_path.clone()
-        } else {
-            None
-        };
-
-        // Determine if Extract / Drop are valid for this single commit.
-        let can_rewrite_single = writable
-            && is_single
-            && !is_merge
-            && parent_oid.is_none()
-            && item.total_commit_files > 1;
-        let rewrite_disabled_reason = if !writable {
-            Some(tr!(CHANGE_WORKTREE_BUSY).to_owned())
-        } else if !is_single {
-            Some(tr!(CHANGE_REQUIRES_SINGLE_SELECTED_COMMIT).to_owned())
-        } else if is_merge {
-            Some(tr!(CHANGE_NOT_AVAILABLE_MERGE_COMMITS).to_owned())
-        } else if parent_oid.is_some() {
-            Some(tr!(CHANGE_USE_PRIMARY_CHANGE_LIST).to_owned())
-        } else if item.total_commit_files <= 1 {
-            Some(tr!(CHANGE_ALL_CHANGES_COMMIT_ARE_SELECTED).to_owned())
-        } else {
-            None
-        };
-
-        let show_parents = self.workspace.show_changes_to_parents;
-        let shortcut_diff = if cfg!(target_os = "macos") {
-            "⌘D"
-        } else {
-            "Ctrl+D"
-        };
-        let mut items = Vec::with_capacity(20);
-
-        // --- Group 1: View & Compare ---
-        {
-            use super::commands::Command;
-            let repo = target.clone();
-            let revisions = oids.clone();
-            let selected = file.clone();
-            let parent = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-compare-window",
-                Command::Show.label(),
-                Some("F4"),
-                None,
-                !oids.is_empty(),
-                None,
-                cx,
-                move |view, _, w, cx| {
-                    view.close_overlay(w, cx);
-                    if view.active_worktree() == Some(&repo) {
-                        view.compare_commit_path(
-                            revisions.clone(),
-                            parent.clone(),
-                            selected.clone(),
-                            cx,
-                        );
-                    }
-                },
-            ));
-            for c in [Command::HistoryLog, Command::Blame] {
-                let path = file.path.clone();
-                let repo = target.clone();
-                let oid = primary_oid.clone();
-                let enabled = is_single && (c != Command::Blame || !is_deleted_in_commit);
+        }
+        let item = Rc::new(item.clone());
+        let state = item.state(self);
+        let mut items = Vec::with_capacity(26);
+        for &action in FileAction::MENU {
+            if action == Rule {
+                items.push(menu_rule());
+                continue;
+            }
+            if action == NewTab {
+                let item = item.clone();
                 items.push(ctx_item(
-                    ("chg-query", c as usize),
-                    c.label(),
-                    self.workflow_keys.then(|| c.hint(true)),
+                    "chg-show-diff",
+                    tr!(CHANGE_SHOW_DIFF),
+                    Some(if cfg!(target_os = "macos") {
+                        "⌘D"
+                    } else {
+                        "Ctrl+D"
+                    }),
                     None,
-                    enabled,
+                    true,
                     None,
                     cx,
-                    move |view, _, w, cx| {
-                        view.close_overlay(w, cx);
-                        if view.active_worktree() != Some(&repo) {
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        if view.active_worktree() != Some(&item.worktree)
+                            || view.active_selected_commit_oids() != item.oids
+                        {
                             return;
                         }
-                        if c == Command::Blame {
-                            view.open_file_inspect_dialog(oid.clone(), path.clone(), w, cx);
-                        } else {
-                            view.open_file_log_at(path.clone(), oid.clone(), cx);
-                        }
-                    },
-                ));
-            }
-            items.push(menu_rule());
-        }
-        {
-            let p = file.path.clone();
-            let p_oid = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-show-diff",
-                tr!(CHANGE_SHOW_DIFF),
-                Some(shortcut_diff),
-                None,
-                true,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.custom_tabs.active_id = None;
-                    if let Some(parent) = p_oid.clone() {
+                        view.custom_tabs.active_id = None;
+                        let path = item.file.path.clone();
                         view.dispatch(
-                            Action::SelectParentFile {
-                                parent_oid: parent,
-                                path: p.clone(),
+                            match &item.parent_oid {
+                                Some(parent) => Action::SelectParentFile {
+                                    parent_oid: parent.clone(),
+                                    path,
+                                },
+                                None => Action::SelectFile(path),
                             },
                             cx,
                         );
-                    } else {
-                        view.dispatch(Action::SelectFile(p.clone()), cx);
-                    }
-                    view.commit_diff_expanded = true;
-                    cx.notify();
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-show-diff-new-tab",
-                tr!(CHANGE_SHOW_DIFF_NEW_TAB),
-                None,
-                None,
-                true,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_commit_file_diff_tab(
-                        t.clone(),
-                        o.clone(),
-                        f.clone(),
-                        p_oid.clone(),
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            let enabled = !is_deleted_in_commit || has_local_file;
-            items.push(ctx_item(
-                "chg-compare-local",
-                tr!(CHANGE_COMPARE_LOCAL),
-                None,
-                None,
-                enabled,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_local_compare_tab(
-                        t.clone(),
-                        o.clone(),
-                        f.clone(),
-                        false,
-                        p_oid.clone(),
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            let is_added = file.status.starts_with('A');
-            let enabled = !is_added || has_local_file;
-            items.push(ctx_item(
-                "chg-compare-before-local",
-                tr!(CHANGE_COMPARE_BEFORE_LOCAL),
-                None,
-                None,
-                enabled,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_local_compare_tab(
-                        t.clone(),
-                        o.clone(),
-                        f.clone(),
-                        true,
-                        p_oid.clone(),
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let edit_p = edit_local_path.clone();
-            let enabled = edit_p.is_some();
-            let sub = (!enabled).then(|| tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCALLY).to_owned());
-            items.push(ctx_item(
-                "chg-edit-source",
-                tr!(CHANGE_EDIT_SOURCE),
-                cfg!(target_os = "macos").then_some("⌘↓"),
-                sub,
-                enabled,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    if let Some(p) = edit_p.clone() {
-                        view.custom_tabs.active_id = None;
-                        view.open_project_file_tab(p, true, window, cx);
-                    }
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let oid = primary_oid.clone();
-            let p = file.path.clone();
-            let enabled = !oid.is_empty() && !is_deleted_in_commit;
-            let sub = is_deleted_in_commit.then(|| tr!(CHANGE_FILE_WAS_DELETED_COMMIT).to_owned());
-            items.push(ctx_item(
-                "chg-open-repo-version",
-                tr!(CHANGE_OPEN_REPOSITORY_VERSION),
-                None,
-                sub,
-                enabled,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.open_repo_version_tab(t.clone(), oid.clone(), p.clone(), cx);
-                },
-            ));
-        }
-
-        items.push(menu_rule());
-
-        // --- Group 2: Apply to Working Tree & Rewrite Commit ---
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-revert-selected",
-                tr!(CHANGE_REVERT_SELECTED_CHANGES),
-                None,
-                None,
-                writable && !o.is_empty(),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.dispatch_repo_op(
-                        RepoOpAction::ApplySelectedFileChanges {
-                            target: t.clone(),
-                            oids: o.clone(),
-                            files: vec![f.clone()],
-                            reverse: true,
-                            explicit_parent: p_oid.clone(),
-                        },
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-cherry-pick-selected",
-                tr!(CHANGE_CHERRY_PICK_SELECTED_CHANGES),
-                None,
-                None,
-                writable && !o.is_empty(),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.dispatch_repo_op(
-                        RepoOpAction::ApplySelectedFileChanges {
-                            target: t.clone(),
-                            oids: o.clone(),
-                            files: vec![f.clone()],
-                            reverse: false,
-                            explicit_parent: p_oid.clone(),
-                        },
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let oid = primary_oid.clone();
-            let f = file.clone();
-            items.push(ctx_item(
-                "chg-extract-selected",
-                tr!(CHANGE_EXTRACT_SELECTED_CHANGES_SEPARATE_COMMIT_ACTION),
-                None,
-                rewrite_disabled_reason.clone(),
-                can_rewrite_single,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.open_extract_changes_dialog(
-                        t.clone(),
-                        oid.clone(),
-                        vec![f.clone()],
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let oid = primary_oid.clone();
-            let f = file.clone();
-            items.push(ctx_item(
-                "chg-drop-selected",
-                tr!(CHANGE_DROP_SELECTED_CHANGES_ACTION),
-                None,
-                rewrite_disabled_reason,
-                can_rewrite_single,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.open_drop_changes_dialog(
-                        t.clone(),
-                        oid.clone(),
-                        vec![f.clone()],
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        items.push(menu_rule());
-
-        // --- Group 3: Patch, Checkout, History & Parents ---
-        {
-            let t = target.clone();
-            let o = oids.clone();
-            let f = file.clone();
-            let p_oid = parent_oid.clone();
-            items.push(ctx_item(
-                "chg-create-patch",
-                tr!(CHANGE_CREATE_PATCH_ACTION),
-                None,
-                None,
-                !o.is_empty(),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.open_create_patch_dialog(
-                        t.clone(),
-                        o.clone(),
-                        vec![f.clone()],
-                        p_oid.clone(),
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let t = target.clone();
-            let oid = primary_oid.clone();
-            let f = file.clone();
-            items.push(ctx_item(
-                "chg-get-from-revision",
-                tr!(CHANGE_GET_REVISION_ACTION),
-                None,
-                None,
-                writable && !oid.is_empty(),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.open_get_from_revision_dialog(
-                        t.clone(),
-                        oid.clone(),
-                        vec![f.clone()],
-                        window,
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        {
-            let rev = if !primary_oid.is_empty() {
-                primary_oid.clone()
-            } else {
-                "HEAD".to_owned()
-            };
-            let p = file.path.clone();
-            items.push(ctx_item(
-                "chg-history-up-to-here",
-                tr!(CHANGE_HISTORY_UP_HERE),
-                None,
-                None,
-                true,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.open_file_inspect_dialog_mode(rev.clone(), p.clone(), false, window, cx);
-                },
-            ));
-        }
-
-        items.push(ctx_item(
-            "chg-show-changes-to-parents",
-            tr!(CHANGE_SHOW_CHANGES_PARENTS),
-            None,
-            None,
-            true,
-            Some(show_parents),
-            cx,
-            move |view, _, window, cx| {
-                view.close_overlay(window, cx);
-                let next = !view.workspace.show_changes_to_parents;
-                view.dispatch(Action::SetShowChangesToParents(next), cx);
-                view.save_preferences();
-                cx.notify();
-            },
-        ));
-
-        items.push(menu_rule());
-
-        // --- Group 4: Copy Path & File Manager ---
-        {
-            let rel = file.path.display().to_string();
-            items.push(ctx_item(
-                "chg-copy-rel-path",
-                tr!(COMMON_COPY_RELATIVE_PATH),
-                self.workflow_keys.then_some("Alt+Shift+Insert"),
-                None,
-                true,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
-                    view.notice = Some(tr!(CHANGE_COPIED_RELATIVE_PATH).to_owned());
-                    view.close_overlay(window, cx);
-                },
-            ));
-        }
-
-        {
-            let abs = target.root.join(&file.path);
-            #[cfg(windows)]
-            let abs = githalo::platform::shell_path(&abs);
-            let abs = abs.display().to_string();
-            items.push(ctx_item(
-                "chg-copy-abs-path",
-                tr!(WORKFLOW_COPY_PATH),
-                self.workflow_keys.then_some("Alt+Insert"),
-                None,
-                true,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(abs.clone()));
-                    view.notice = Some(tr!(CHANGE_COPIED_ABSOLUTE_PATH).to_owned());
-                    view.close_overlay(window, cx);
-                },
-            ));
-        }
-
-        {
-            let reveal_target = edit_local_path.map(|p| target.root.join(p));
-            let enabled = reveal_target.is_some();
-            items.push(ctx_item(
-                "chg-reveal-finder",
-                if cfg!(target_os = "macos") {
-                    tr!(COMMON_REVEAL_FINDER)
-                } else {
-                    tr!(CHANGE_SHOW_FILE_MANAGER)
-                },
-                None,
-                None,
-                enabled,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    if let Some(abs) = reveal_target.as_deref()
-                        && let Err(e) = reveal_in_file_manager(abs, cx)
-                    {
-                        view.notice = Some(e);
+                        view.commit_diff_expanded = true;
                         cx.notify();
-                    }
+                    },
+                ));
+            }
+            let (label, hint) = action.caption();
+            let shortcut = if action == Edit && cfg!(target_os = "macos") {
+                Some("⌘↓")
+            } else {
+                (!hint.is_empty() && (self.workflow_keys || action == Show)).then_some(hint)
+            };
+            let reason = match action {
+                Edit if !state.local => Some(tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCALLY)),
+                OpenVersion if state.deleted => Some(tr!(CHANGE_FILE_WAS_DELETED_COMMIT)),
+                Extract | Drop if !state.writable => Some(tr!(CHANGE_WORKTREE_BUSY)),
+                Extract | Drop if !state.single => {
+                    Some(tr!(CHANGE_REQUIRES_SINGLE_SELECTED_COMMIT))
+                }
+                Extract | Drop if state.merge => Some(tr!(CHANGE_NOT_AVAILABLE_MERGE_COMMITS)),
+                Extract | Drop if state.parent_list => Some(tr!(CHANGE_USE_PRIMARY_CHANGE_LIST)),
+                Extract | Drop if !state.multiple_files => {
+                    Some(tr!(CHANGE_ALL_CHANGES_COMMIT_ARE_SELECTED))
+                }
+                _ => None,
+            };
+            let item = item.clone();
+            items.push(ctx_item(
+                ("commit-file-command", action as usize),
+                label,
+                shortcut,
+                reason.map(str::to_owned),
+                action.enabled(state),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    item.run(action, view, window, cx);
                 },
             ));
+            if action == History {
+                items.push(ctx_item(
+                    "chg-show-changes-to-parents",
+                    tr!(CHANGE_SHOW_CHANGES_PARENTS),
+                    None,
+                    None,
+                    true,
+                    Some(self.workspace.show_changes_to_parents),
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        let next = !view.workspace.show_changes_to_parents;
+                        view.dispatch(Action::SetShowChangesToParents(next), cx);
+                        view.save_preferences();
+                        cx.notify();
+                    },
+                ));
+            }
         }
-
         items
     }
 

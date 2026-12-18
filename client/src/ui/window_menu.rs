@@ -1,3 +1,4 @@
+use super::change_menu::{FileAction, FileState};
 use super::*;
 use Item::*;
 
@@ -14,7 +15,7 @@ pub(super) enum Item {
     SelectAll,
     Find,
     FindNext,
-    LogFile,
+    Changed(FileAction),
     Previous,
     Next,
     Split,
@@ -35,6 +36,7 @@ pub(super) enum Item {
 impl Item {
     fn enabled(self, availability: Availability) -> bool {
         match self {
+            Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
             Save => availability.save,
             Reload => availability.reload,
             TakeLeft | TakeRight => availability.take_block,
@@ -70,7 +72,8 @@ impl Item {
             SelectAll => (tr!(COMMON_SELECT_ALL), "Ctrl+A"),
             Find => (tr!(MENU_FIND_FILE_ACTION), "Ctrl+F"),
             FindNext => (tr!(WORKFLOW_NEXT), "F3"),
-            LogFile => (tr!(WORKFLOW_HISTORY), super::commands::FILE_LOG_SHORTCUT),
+            Changed(FileAction::NewTab) => (tr!(CHANGE_SHOW_DIFF_NEW_TAB), "Ctrl+D"),
+            Changed(action) => action.caption(),
             Previous => (tr!(COMMON_PREVIOUS_DIFFERENCE), "Alt+Up"),
             Next => (tr!(COMMON_NEXT_DIFFERENCE), "Alt+Down"),
             Split => (tr!(ACTION_TOGGLE_SPLIT_UNIFIED_DIFF), ""),
@@ -98,8 +101,9 @@ pub(super) struct Run(pub(super) Item);
 #[action(no_json)]
 struct Open(usize);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Popup {
+    scroll: gpui::ScrollHandle,
     section: Option<usize>,
     position: Point<Pixels>,
     items: &'static [Item],
@@ -109,6 +113,7 @@ pub(super) struct Popup {
 impl Popup {
     fn for_section(index: bool, section: usize) -> Self {
         Self {
+            scroll: Default::default(),
             section: Some(section),
             position: gpui::point(px(4. + 76. * section as f32), px(28.)),
             items: sections(index)[section].1,
@@ -123,6 +128,7 @@ impl Popup {
             _ => &[Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Save],
         };
         Self {
+            scroll: Default::default(),
             section: None,
             position,
             items,
@@ -132,6 +138,7 @@ impl Popup {
 
     pub(super) fn for_compare_editor(position: Point<Pixels>) -> Self {
         Self {
+            scroll: Default::default(),
             section: None,
             position,
             items: &[
@@ -141,12 +148,22 @@ impl Popup {
         }
     }
 
-    pub(super) fn for_log_file(position: Point<Pixels>) -> Self {
+    pub(super) fn for_log_file(position: Point<Pixels>, state: FileState) -> Self {
+        const ITEMS: [Item; FileAction::MENU.len()] = {
+            let mut list = [Changed(FileAction::Rule); FileAction::MENU.len()];
+            let mut i = 0;
+            while i < list.len() {
+                list[i] = Changed(FileAction::MENU[i]);
+                i += 1;
+            }
+            list
+        };
         Self {
+            scroll: Default::default(),
             section: None,
             position,
-            items: &[LogFile],
-            selected: Some(0),
+            items: &ITEMS,
+            selected: FileAction::MENU.iter().position(|a| a.enabled(state)),
         }
     }
 
@@ -157,6 +174,7 @@ impl Popup {
             i = (i + if forward { 1 } else { count - 1 }) % count;
             if self.items[i].enabled(availability) {
                 self.selected = Some(i);
+                self.scroll.scroll_to_item(i);
                 return;
             }
         }
@@ -187,12 +205,36 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("f5", Run(Reload), Some("IndexWindow")),
         KeyBinding::new("f5", Run(Reload), Some("Inspector")),
         KeyBinding::new("f3", Run(FindNext), Some("Inspector > CodeEditor")),
-        KeyBinding::new("ctrl-l", Run(LogFile), Some("Inspector > InspectorFiles")),
         KeyBinding::new("alt-1", Run(Head), Some("IndexWindow")),
         KeyBinding::new("alt-2", Run(Index), Some("IndexWindow")),
         KeyBinding::new("alt-3", Run(Working), Some("IndexWindow")),
         KeyBinding::new("escape", Dismiss, Some("IndexWindow")),
     ]);
+    cx.bind_keys(file_bindings());
+}
+
+fn file_bindings() -> Vec<KeyBinding> {
+    let files = Some("Inspector > InspectorFiles");
+    let list = Some("Inspector > (InspectorFiles && !MenuOpen)");
+    let mut keys = vec![
+        KeyBinding::new("shift-f10", workflow::FilePopup, files),
+        KeyBinding::new("menu", workflow::FilePopup, files),
+        KeyBinding::new("up", workflow::PreviousFile, list),
+        KeyBinding::new("down", workflow::NextFile, list),
+        KeyBinding::new("enter", Run(Changed(FileAction::Show)), list),
+    ];
+    for (key, action) in [
+        ("f4", FileAction::Show),
+        ("ctrl-l", FileAction::Log),
+        ("ctrl-shift-l", FileAction::Blame),
+        ("ctrl-e", FileAction::Edit),
+        ("ctrl-d", FileAction::NewTab),
+        ("alt-insert", FileAction::CopyPath),
+        ("alt-shift-insert", FileAction::CopyRelative),
+    ] {
+        keys.push(KeyBinding::new(key, Run(Changed(action)), files));
+    }
+    keys
 }
 
 pub(super) trait MenuHost: Sized + 'static {
@@ -249,6 +291,7 @@ fn sections(index: bool) -> [(&'static str, &'static [Item]); 5] {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Availability {
+    pub(super) file: Option<FileState>,
     pub(super) save: bool,
     pub(super) reload: bool,
     pub(super) take_block: bool,
@@ -258,12 +301,13 @@ pub(super) struct Availability {
 pub(super) fn with_menu<T: MenuHost>(
     root: Div,
     active: Option<Popup>,
+    height: Pixels,
     index: bool,
     availability: Availability,
     cx: &mut Context<T>,
 ) -> Div {
     let sections = sections(index);
-    let active_section = active.and_then(|m| m.section);
+    let active_section = active.as_ref().and_then(|m| m.section);
     let mut bar = div()
         .flex()
         .flex_shrink_0()
@@ -299,7 +343,8 @@ pub(super) fn with_menu<T: MenuHost>(
             cx.notify();
         }))
         .on_action(cx.listener(move |v, run: &Run, w, cx| {
-            if run.0.enabled(availability) {
+            // File shortcuts revalidate the live selection in the inspector.
+            if matches!(run.0, Changed(_)) || run.0.enabled(availability) {
                 v.execute(run.0, w, cx);
             }
         }))
@@ -335,6 +380,7 @@ pub(super) fn with_menu<T: MenuHost>(
         cx.stop_propagation();
         cx.notify();
     }));
+    let files = matches!(popup.items.first(), Some(Changed(_)));
     let mut menu = div()
         .id("window-popup")
         .role(Role::Menu)
@@ -344,17 +390,23 @@ pub(super) fn with_menu<T: MenuHost>(
         .border_color(rgb(theme().border))
         .rounded(px(4.))
         .p(px(4.))
-        .w(px(288.))
-        .max_h(px(320.))
+        .w(px(if files { 368. } else { 288. }))
+        .track_scroll(&popup.scroll)
+        .max_h((height - px(12.)).min(px(if files { 660. } else { 320. })))
         .overflow_y_scroll();
     for (offset, &item) in popup.items.iter().enumerate() {
+        if item == Changed(FileAction::Rule) {
+            menu = menu.child(div().my(px(4.)).h(px(1.)).bg(rgb(theme().border)));
+            continue;
+        }
         let (name, hint) = item.caption();
         let enabled = item.enabled(availability);
         menu = menu.child(
             div()
-                .id(("window-command", item as usize))
+                .id(("window-command", offset))
                 .role(Role::MenuItem)
                 .aria_label(name)
+                .aria_disabled(!enabled)
                 .when(popup.selected == Some(offset), |s| {
                     s.bg(rgb(theme().active))
                 })
@@ -411,6 +463,107 @@ pub(super) fn with_menu<T: MenuHost>(
 mod tests {
     use super::*;
     #[test]
+    fn changed_file_shortcuts_require_the_detached_file_list() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(file_bindings());
+        for (key, action) in [
+            ("f4", FileAction::Show),
+            ("enter", FileAction::Show),
+            ("ctrl-l", FileAction::Log),
+            ("ctrl-shift-l", FileAction::Blame),
+            ("ctrl-e", FileAction::Edit),
+            ("ctrl-d", FileAction::NewTab),
+            ("alt-insert", FileAction::CopyPath),
+            ("alt-shift-insert", FileAction::CopyRelative),
+        ] {
+            for focus in ["InspectorFiles", "TextField", "CodeEditor", "DiffSearch"] {
+                let hits = map
+                    .bindings_for_input(
+                        &[Keystroke::parse(key).unwrap()],
+                        &[
+                            KeyContext::parse("Inspector").unwrap(),
+                            KeyContext::parse(focus).unwrap(),
+                        ],
+                    )
+                    .0;
+                if focus == "InspectorFiles" {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(
+                        hits[0].action().as_any().downcast_ref::<Run>(),
+                        Some(&Run(Changed(action)))
+                    );
+                } else {
+                    assert!(hits.is_empty(), "{key} in {focus}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_menu_owns_navigation_and_enter() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(file_bindings());
+        let stack = [
+            KeyContext::parse("Inspector").unwrap(),
+            KeyContext::parse("InspectorFiles MenuOpen").unwrap(),
+        ];
+        for key in ["up", "down", "enter"] {
+            assert!(
+                map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack)
+                    .0
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn changed_file_menu_skips_unavailable_commands_and_separators() {
+        use FileAction::*;
+        let mut state = FileState {
+            active: true,
+            single: true,
+            deleted: true,
+            ..Default::default()
+        };
+        let mut menu = Popup::for_log_file(Default::default(), state);
+        assert_eq!(menu.items[menu.selected.unwrap()], Changed(Show));
+        let available = Availability {
+            file: Some(state),
+            ..Default::default()
+        };
+        menu.step(true, available);
+        assert_eq!(menu.items[menu.selected.unwrap()], Changed(Log));
+        menu.step(true, available);
+        assert_eq!(menu.items[menu.selected.unwrap()], Changed(NewTab));
+        assert!(!OpenVersion.enabled(state) && !Edit.enabled(state) && !Blame.enabled(state));
+        state.local = true;
+        state.working_change = true;
+        state.writable = true;
+        state.multiple_files = true;
+        assert!(Edit.enabled(state) && WorkingTree.enabled(state) && CompareLocal.enabled(state));
+        assert!(Extract.enabled(state) && Drop.enabled(state));
+        state.merge = true;
+        assert!(!Extract.enabled(state) && !Drop.enabled(state));
+        state.active = false;
+        let mut menu = Popup::for_log_file(Default::default(), state);
+        assert_eq!(menu.items[menu.selected.unwrap()], Changed(Log));
+        menu.step(
+            false,
+            Availability {
+                file: Some(state),
+                ..Default::default()
+            },
+        );
+        assert_eq!(menu.items[menu.selected.unwrap()], Changed(CopyRelative));
+        for &action in FileAction::MENU {
+            assert_eq!(
+                action.enabled(state),
+                matches!(action, Log | CopyName | CopyPath | CopyRelative)
+            );
+        }
+    }
+
+    #[test]
     fn keyboard_skips_disabled_save_and_outer_panes_never_offer_writes() {
         let mut file = Popup::for_section(false, 0);
         file.step(true, Availability::default());
@@ -418,6 +571,7 @@ mod tests {
         file.step(
             false,
             Availability {
+                file: None,
                 reload: true,
                 save: false,
                 take_block: false,
@@ -428,6 +582,7 @@ mod tests {
         file.step(
             false,
             Availability {
+                file: None,
                 reload: true,
                 save: true,
                 take_block: false,

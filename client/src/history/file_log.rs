@@ -55,7 +55,12 @@ pub fn file_log_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<FileL
         return Ok(Vec::new());
     }
 
-    let (mut commits, changes, paths) = parse_file_log(&data, path)?;
+    let ParsedFileLog {
+        mut commits,
+        changes,
+        paths,
+    } = parse_file_log(&data, path)?;
+    drop(data);
     let graph_parents = projected_parents(root, revision, &paths, &commits)?;
     let mut refs = read_commit_refs(root);
     for commit in &mut commits {
@@ -74,10 +79,13 @@ pub fn file_log_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<FileL
         .collect())
 }
 
-fn parse_file_log(
-    data: &[u8],
-    path: &Path,
-) -> Result<(Vec<Commit>, Vec<ChangedFile>, HashSet<PathBuf>), String> {
+struct ParsedFileLog {
+    commits: Vec<Commit>,
+    changes: Vec<ChangedFile>,
+    paths: HashSet<PathBuf>,
+}
+
+fn parse_file_log(data: &[u8], path: &Path) -> Result<ParsedFileLog, String> {
     let mut commits = Vec::new();
     let mut changes = Vec::new();
     let mut current_path = path.to_path_buf();
@@ -108,7 +116,11 @@ fn parse_file_log(
         commits.push(commit);
         changes.push(change);
     }
-    Ok((commits, changes, paths))
+    Ok(ParsedFileLog {
+        commits,
+        changes,
+        paths,
+    })
 }
 
 fn projected_parents(

@@ -63,8 +63,15 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", Invoke(Command::Refresh), Some("GitClient")),
         KeyBinding::new("ctrl-alt-t", Invoke(Command::Index), files),
         KeyBinding::new("shift-f10", FilePopup, files),
+        KeyBinding::new("menu", FilePopup, files),
         KeyBinding::new("shift-f10", FilePopup, Some("BranchesTree")),
         KeyBinding::new("shift-f10", FilePopup, Some("HistoryFiles")),
+        KeyBinding::new("menu", FilePopup, Some("HistoryFiles")),
+        KeyBinding::new(
+            "ctrl-e",
+            EditSelectedSource,
+            Some("WorkflowKeys > HistoryFiles"),
+        ),
         KeyBinding::new("shift-f10", FilePopup, Some("CommitLog")),
         KeyBinding::new("shift-f10", FilePopup, Some("RepositoryRow")),
         KeyBinding::new("up", PreviousFile, Some("HistoryFiles")),
@@ -84,6 +91,7 @@ fn bindings() -> Vec<KeyBinding> {
         (
             Some("WorkflowKeys > WorkingFiles"),
             &[
+                ("ctrl-e", Command::Edit),
                 ("ctrl-t", Command::Stage),
                 ("ctrl-shift-t", Command::Unstage),
                 ("ctrl-shift-l", Command::Blame),
@@ -634,7 +642,7 @@ pub(super) fn application_items(
                 }
                 Action { name, .. } => Some(super::commands::disabled_item(
                     id,
-                    name.clone().into(),
+                    name.clone(),
                     "",
                     false,
                 )),
@@ -724,6 +732,7 @@ mod tests {
             ("BranchesTree", "ctrl-r", Command::Reset),
             ("CommitLog", "ctrl-r", Command::ResetCommit),
             ("BranchesTree", "ctrl-c", Command::CopyBranch),
+            ("WorkingFiles", "ctrl-e", Command::Edit),
             ("WorkingFiles", "ctrl-i", Command::Ignore),
             ("WorkingFiles", "ctrl-z", Command::Discard),
             ("WorkingFiles", "ctrl-shift-l", Command::Blame),

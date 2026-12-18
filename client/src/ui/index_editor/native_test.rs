@@ -50,6 +50,7 @@ fn native_workflow_round_trip() {
         "-m",
         "Original body\n\nSecond paragraph",
     ]);
+    let original = git(&["rev-parse", "HEAD"]).trim().to_owned();
     git(&["remote", "add", "sample", "../fixture.git"]);
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
     let root = repo.clone();
@@ -415,11 +416,45 @@ fn native_workflow_round_trip() {
                                     "confirm clean"
                                 }
                                 20 if !root.join("clean-me.txt").exists() => "cleaned",
+                                21..=26 | 28 => {
+                                    if completed.get() != phase {
+                                        let completed = completed.clone();
+                                        let step = phase;
+                                        let inspectors = cx.windows().into_iter()
+                                            .filter_map(|h| h.downcast::<super::super::detached::Inspector>())
+                                            .collect::<Vec<_>>();
+                                        cx.defer(move |cx| {
+                                            for inspector in inspectors {
+                                                if inspector.update(cx, |v, w, cx| v.test_log_step(step, w, cx)).unwrap() {
+                                                    completed.set(step);
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                        return false;
+                                    }
+                                    "log file keyboard"
+                                }
+                                27 if v.custom_tabs.active().is_some() => {
+                                    use super::super::change_menu::CustomMainTabKind;
+                                    let CustomMainTabKind::RepoVersion { path, oid, .. } = &v.custom_tabs.active().unwrap().kind else { panic!("expected repository version") };
+                                    assert_eq!(oid, &original);
+                                    assert_eq!(path, std::path::Path::new("file.txt"));
+                                    "log opened repository version"
+                                }
+                                29 if v.custom_tabs.active().is_some() => {
+                                    use super::super::change_menu::{CustomMainTabKind, DiffTabSource};
+                                    let CustomMainTabKind::Diff { source, .. } = &v.custom_tabs.active().unwrap().kind else { panic!("expected diff") };
+                                    let DiffTabSource::CommitFile { oids, file, .. } = source.as_ref() else { panic!("expected commit file") };
+                                    assert_eq!(oids, std::slice::from_ref(&original));
+                                    assert_eq!(file.path, std::path::Path::new("file.txt"));
+                                    "log retained original revision"
+                                }
                                 _ => return false,
                             };
                             recorded.lock().unwrap().push(step.to_owned());
                             phase += 1;
-                            phase == 21
+                            phase == 30
                         })
                         .unwrap();
                     if done {
@@ -439,7 +474,7 @@ fn native_workflow_round_trip() {
         }
     }
     let report = report.lock().unwrap();
-    assert_eq!(report.len(), 22, "{report:?}");
+    assert_eq!(report.len(), 31, "{report:?}");
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(
         git(&["show", "-s", "--format=%B", "HEAD"]).trim(),

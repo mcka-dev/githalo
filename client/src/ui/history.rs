@@ -2088,7 +2088,7 @@ impl DesktopView {
             .collect()
     }
 
-    fn active_selected_commit_oids(&self) -> Vec<String> {
+    pub(super) fn active_selected_commit_oids(&self) -> Vec<String> {
         if !self.workspace.selected_commits.is_empty() {
             self.workspace.selected_commits.clone()
         } else {
@@ -2096,14 +2096,29 @@ impl DesktopView {
         }
     }
 
-    fn file_menu_target(&self, file: ChangedFile, parent_oid: Option<String>) -> MenuKind {
-        MenuKind::CommitChangedFile(CommitChangeFileTarget {
+    fn file_menu_target(&self, file: ChangedFile, parent_oid: Option<String>) -> Option<MenuKind> {
+        let oids = self.active_selected_commit_oids();
+        let merge = matches!(&oids[..], [oid] if self.workspace.commits.iter()
+            .any(|c| &c.oid == oid && c.parents.len() > 1));
+        Some(MenuKind::CommitChangedFile(CommitChangeFileTarget {
+            worktree: self.active_worktree()?.clone(),
             local: Default::default(),
-            oids: self.active_selected_commit_oids(),
+            merge,
+            missing_parent: self.workspace.missing_changes_parent.is_some(),
+            oids,
             file,
             parent_oid,
             total_commit_files: self.workspace.changes.len(),
-        })
+        }))
+    }
+
+    pub(super) fn selected_history_file(&self) -> Option<&ChangedFile> {
+        if self.history_details.holding || self.workspace.changes_loading {
+            return None;
+        }
+        let path = self.workspace.selected_file.as_ref()?;
+        let (order, changes) = self.commit_file_order();
+        order.at(changes, *order.positions.get(path)?)
     }
 
     pub(super) fn selected_history_menu(&self, files: bool) -> Option<MenuKind> {
@@ -2111,11 +2126,9 @@ impl DesktopView {
             return None;
         }
         if files {
-            let path = self.workspace.selected_file.as_ref()?;
-            let (order, changes) = self.commit_file_order();
-            let file = order.at(changes, *order.positions.get(path)?)?;
-            return Some(
-                self.file_menu_target(file.clone(), self.workspace.selected_file_parent.clone()),
+            return self.file_menu_target(
+                self.selected_history_file()?.clone(),
+                self.workspace.selected_file_parent.clone(),
             );
         }
         let mut oids = self.active_selected_commit_oids();
@@ -2353,8 +2366,9 @@ impl DesktopView {
                     MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        let target = view.file_menu_target(ctx_file.clone(), ctx_parent.clone());
-                        view.open_menu(target, event.position, window, cx);
+                        if let Some(target) = view.file_menu_target(ctx_file.clone(), ctx_parent.clone()) {
+                            view.open_menu(target, event.position, window, cx);
+                        }
                     }),
                 )
             })

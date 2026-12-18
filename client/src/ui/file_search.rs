@@ -112,7 +112,7 @@ impl DesktopView {
             && state.query() == self.file_search_ui.query
     }
 
-    fn accepts_file_row(&self, rows: &Arc<SearchResults>) -> bool {
+    pub(super) fn accepts_file_row(&self, rows: &Arc<SearchResults>) -> bool {
         self.file_results_current()
             && self
                 .workspace

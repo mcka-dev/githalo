@@ -34,6 +34,7 @@ workflow-revert = Revert
 workflow-show = Show Changes
 workflow-open = Open
 workflow-open-file = Open File
+workflow-working-file-menu = Working Tree Actions…
 workflow-explorer = Reveal in Explorer
 workflow-set-exec = Set Executable Flag
 workflow-unset-exec = Unset Executable Flag
