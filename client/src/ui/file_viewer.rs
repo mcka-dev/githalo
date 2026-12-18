@@ -914,6 +914,17 @@ impl DesktopView {
         cx.notify();
     }
 
+    fn step_editor_match(&self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.file_viewer_ui.find_input.read(cx).is_composing()
+            && !self.file_viewer_ui.replace_input.read(cx).is_composing()
+            && let Some(ed) = self.active_editor()
+        {
+            ed.update(cx, |e, cx| {
+                e.step_find_match(if forward { 1 } else { -1 }, window, cx)
+            });
+        }
+    }
+
     fn sync_active_editor_find(&mut self, window: &Window, cx: &mut Context<Self>) {
         let query = self.file_viewer_ui.find_input.read(cx).text().to_owned();
         let case_sensitive = self.file_viewer_ui.find_case_sensitive;
@@ -1366,27 +1377,30 @@ impl DesktopView {
         // Collapsible Find / Replace bar
         let find_bar: Option<Div> =
             (self.file_viewer_ui.find_bar_open && editor.is_some() && show_editor).then(|| {
-                let (cur, total) = editor
-                    .as_ref()
-                    .map_or((0, 0), |e| e.read(cx).find_match_status());
-                let query_empty = self.file_viewer_ui.find_input.read(cx).text().is_empty();
-                let count_label = if query_empty {
-                    String::new()
-                } else if editor.as_ref().is_some_and(|e| e.read(cx).find_pending()) {
-                    tr!(COMMON_LOADING_ACTION).to_owned()
-                } else if editor.as_ref().is_some_and(|e| e.read(cx).find_overflow()) {
-                    tr!(FIND_TOO_MANY_MATCHES).to_owned()
-                } else if total == 0 {
-                    tr!(FIND_ZERO_MATCHES).to_owned()
+                let status = if self.file_viewer_ui.find_input.read(cx).text().is_empty() {
+                    super::search_nav::Status::Idle
                 } else {
-                    format!("{cur}/{total}")
+                    editor
+                        .as_ref()
+                        .map_or(super::search_nav::Status::Idle, |ed| {
+                            super::search_nav::Status::editor(ed.read(cx))
+                        })
                 };
                 let case_on = self.file_viewer_ui.find_case_sensitive;
                 let replace_open = self.file_viewer_ui.replace_bar_open;
-                let can_replace = !is_read_only && total > 0;
+                let can_replace = !is_read_only
+                    && matches!(status, super::search_nav::Status::Matches(_, total) if total > 0);
 
                 div()
-                    .key_context("GroupNameDialog")
+                    .key_context("GroupNameDialog FileFind")
+                    .on_action(
+                        cx.listener(|view, _: &super::workflow::FindPrevious, w, cx| {
+                            view.step_editor_match(false, w, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|view, _: &super::workflow::FindNext, w, cx| {
+                        view.step_editor_match(true, w, cx)
+                    }))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         if view.file_viewer_ui.find_input.read(cx).is_composing()
                             || view.file_viewer_ui.replace_input.read(cx).is_composing()
@@ -1406,8 +1420,8 @@ impl DesktopView {
                                     e.replace_current_match(&rep, window, cx);
                                 });
                             }
-                        } else if let Some(ed) = view.active_editor() {
-                            ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
+                        } else {
+                            view.step_editor_match(true, window, cx);
                         }
                     }))
                     .px(px(10.))
@@ -1467,52 +1481,21 @@ impl DesktopView {
                                     ),
                             )
                             .child(
-                                text_button("find-case-toggle", "Cc", case_on)
-                                    .h(px(23.))
-                                    .px(px(6.))
-                                    .text_size(px(11.))
-                                    .on_click(cx.listener(|view, _, window, cx| {
+                                super::search_nav::case_button(case_on).on_click(cx.listener(
+                                    |view, _, window, cx| {
                                         view.file_viewer_ui.find_case_sensitive =
                                             !view.file_viewer_ui.find_case_sensitive;
                                         view.sync_active_editor_find(window, cx);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
-                            .when(!count_label.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .min_w(px(42.))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(if total == 0 {
-                                            theme().warning
-                                        } else {
-                                            theme().muted
-                                        }))
-                                        .child(count_label),
-                                )
-                            })
-                            .child(
-                                command_button("find-prev", "↑", false, total > 0)
-                                    .h(px(23.))
-                                    .px(px(7.))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        if let Some(ed) = view.active_editor() {
-                                            ed.update(cx, |e, cx| {
-                                                e.step_find_match(-1, window, cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                command_button("find-next", "↓", false, total > 0)
-                                    .h(px(23.))
-                                    .px(px(7.))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        if let Some(ed) = view.active_editor() {
-                                            ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
-                                        }
-                                    })),
-                            )
+                            .child(super::search_nav::controls(
+                                "file-find-nav",
+                                status,
+                                |v, forward, w, cx| v.step_editor_match(forward, w, cx),
+                                cx,
+                            ))
                             .child(div().flex_1())
                             .child(
                                 icon_button(

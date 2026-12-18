@@ -237,6 +237,13 @@ pub(super) enum BranchTreeRow {
 }
 
 impl BranchTreeRow {
+    fn is_ref(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalBranch { .. } | Self::RemoteBranch { .. } | Self::Tag { .. }
+        )
+    }
+
     fn key(&self) -> &str {
         match self {
             Self::Head { key, .. }
@@ -1472,6 +1479,40 @@ impl DesktopView {
             )
     }
 
+    fn step_branch_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.branches_ui.search.read(cx).text();
+        let snapshot = self.active_branch_snapshot();
+        let rows = self.cached_branch_tree_rows(snapshot.as_ref(), query);
+        let (current, total) = self.branch_match_position(&rows);
+        let Some(next) = super::search_nav::next(current, total, forward) else {
+            return;
+        };
+        if let Some((index, row)) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_ref())
+            .nth(next)
+        {
+            self.branches_ui.selected_key = Some(row.key().to_owned());
+            self.branches_ui
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    fn branch_match_position(&self, rows: &[BranchTreeRow]) -> (Option<usize>, usize) {
+        let mut current = None;
+        let mut count = 0;
+        for row in rows.iter().filter(|row| row.is_ref()) {
+            if self.branches_ui.selected_key.as_deref() == Some(row.key()) {
+                current = Some(count);
+            }
+            count += 1;
+        }
+        (current, count)
+    }
+
     fn branches_tree_body(
         &self,
         list_id: &'static str,
@@ -1481,11 +1522,23 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let has_query = !query_text.trim().is_empty();
-        let search_bar = div()
-            .px(px(6.))
-            .py(px(4.))
-            .flex_shrink_0()
-            .child(self.branches_ui.search.clone());
+        let search_bar =
+            div()
+                .px(px(6.))
+                .py(px(4.))
+                .flex_shrink_0()
+                .child(super::search_nav::filter_row(
+                    "branches-nav",
+                    &self.branches_ui.search,
+                    if has_query {
+                        let (current, total) = self.branch_match_position(&rows);
+                        super::search_nav::Status::at(current, total)
+                    } else {
+                        super::search_nav::Status::Idle
+                    },
+                    Self::step_branch_match,
+                    cx,
+                ));
 
         let fav_banner = self.branches_only_favorites.then(|| {
             div()

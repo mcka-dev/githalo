@@ -1,6 +1,9 @@
 //! Repository-level navigation. A tab owns only a bookmark; mutable Git state
 //! always goes through Workspace and is validated again on activation.
 use super::*;
+
+#[cfg(all(test, windows))]
+mod native_test;
 use gpui::{
     Bounds, ScrollEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
@@ -30,6 +33,7 @@ struct ViewState {
     log_scroll: UniformListScrollHandle,
     branch_scroll: UniformListScrollHandle,
     working_filter: daily::WorkingFilter,
+    working_selection: Option<(githalo::staging::DiffSide, PathBuf)>,
     working_query: String,
     working_collapsed: HashSet<String>,
     before_filter: Option<HashSet<String>>,
@@ -59,6 +63,7 @@ impl Default for ViewState {
             log_scroll: Default::default(),
             branch_scroll: Default::default(),
             working_filter: Default::default(),
+            working_selection: None,
             working_query: String::new(),
             working_collapsed: Default::default(),
             before_filter: None,
@@ -385,6 +390,7 @@ impl DesktopView {
             log_scroll: self.log_scroll.clone(),
             branch_scroll: self.branches_ui.scroll.clone(),
             working_filter: self.daily_ui.filter.clone(),
+            working_selection: self.workspace.daily.selection.clone(),
             working_query: self.working_filter.read(cx).text().to_owned(),
             working_collapsed: self.daily_ui.collapsed.clone(),
             before_filter: self.daily_ui.before_filter.clone(),
@@ -425,8 +431,15 @@ impl DesktopView {
         self.daily_ui.files_scroll = view.working_scroll;
         self.daily_ui.split_files_scroll = view.split_scroll;
         self.reset_working_tree_cache();
-        if self.daily_ui.filter.active() && self.workspace.daily.selection.is_some() {
-            self.dispatch_daily(DailyAction::CloseChange, cx);
+        // A tab can outlive the bounded preview cache. The pending read validates
+        // the side and path against the new snapshot before opening a diff.
+        if self.workspace.panel == Panel::Commit
+            && self.workspace.daily.changes_loading
+            && self.workspace.daily.selection != view.working_selection
+        {
+            self.workspace
+                .dispatch(Action::Daily(DailyAction::CloseChange));
+            self.workspace.daily.selection = view.working_selection;
         }
         self.project_scroll = view.project_scroll;
         self.file_viewer_ui

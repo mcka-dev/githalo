@@ -61,6 +61,25 @@ fn native_workflow_round_trip() {
     std::fs::write(repo.join("file.txt"), "working\n").unwrap();
     std::fs::create_dir(repo.join("nested")).unwrap();
     std::fs::write(repo.join("nested/second.txt"), "another\n").unwrap();
+    // Build an unreferenced merge with a different change for each parent.
+    git(&["add", "nested/second.txt"]);
+    let both = git(&["write-tree"]);
+    git(&["update-index", "--force-remove", "file.txt"]);
+    let second = git(&["write-tree"]);
+    let other = git(&["commit-tree", second.trim(), "-m", "other side"]);
+    let merge = git(&[
+        "commit-tree",
+        both.trim(),
+        "-p",
+        &original,
+        "-p",
+        other.trim(),
+        "-m",
+        "merge fixture",
+    ])
+    .trim()
+    .to_owned();
+    git(&["read-tree", "HEAD"]);
     let root = repo.clone();
     let previous = std::env::var_os("GITHALO_DB");
     // Run in a separate test process. No other thread reads this environment.
@@ -109,7 +128,7 @@ fn native_workflow_round_trip() {
                 let mut discard_step=0;
                 let completed = Rc::new(std::cell::Cell::new(0));
                 let mut last = String::new();
-                for _ in 0..250 {
+                for _ in 0..300 {
                     background.timer(Duration::from_millis(100)).await;
                     let done = handle
                         .update(cx, |v, w, cx| {
@@ -513,8 +532,15 @@ fn native_workflow_round_trip() {
                                             .update(cx, |v, window, cx| {
                                                 v.execute(Item::Head,window,cx);
                                                 assert_eq!(v.search_pane,0);
+                                                v.find.update(cx, |f, cx| f.set_text("BASE".into(), cx));
+                                                v.search(None,window,cx);
+                                                assert_eq!(v.editors[0].read(cx).find_match_status(), (1,1));
+                                                assert_eq!(v.editors[0].read(cx).selected_text(), "base");
                                                 v.execute(Item::Working,window,cx);
                                                 assert_eq!(v.search_pane,2);
+                                                assert_eq!(v.editors[0].read(cx).find_match_status(), (0,0));
+                                                assert_eq!(v.editors[2].read(cx).find_match_status(), (0,0));
+                                                v.find.update(cx, TextField::reset);
                                                 v.execute(Item::Index,window,cx);
                                                 assert_eq!(v.search_pane,1);
                                                 let lines=v.editors[1].read(cx).show_line_numbers();
@@ -649,7 +675,11 @@ fn native_workflow_round_trip() {
                                     "confirm clean"
                                 }
                                 20 if !root.join("clean-me.txt").exists() => "cleaned",
-                                21..=26 | 28 | 30..=36 => {
+                                44 => {
+                                    v.open_branch_log(merge.clone(), cx);
+                                    "merge log"
+                                }
+                                21..=26 | 28 | 30..=43 | 45..=48 => {
                                     if completed.get() != phase {
                                         let completed = completed.clone();
                                         let step = phase;
@@ -687,7 +717,7 @@ fn native_workflow_round_trip() {
                             };
                             recorded.lock().unwrap().push(step.to_owned());
                             phase += 1;
-                            phase == 37
+                            phase == 49
                         })
                         .unwrap();
                     if done {
@@ -707,7 +737,7 @@ fn native_workflow_round_trip() {
         }
     }
     let report = report.lock().unwrap();
-    assert_eq!(report.len(), 38, "{report:?}");
+    assert_eq!(report.len(), 50, "{report:?}");
     assert_eq!(git(&["branch", "--show-current"]).trim(), "test");
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(

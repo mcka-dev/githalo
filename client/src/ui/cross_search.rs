@@ -80,6 +80,8 @@ pub(super) struct CrossSearch {
     origin: Option<(WorktreeId, String)>,
     scroll: UniformListScrollHandle,
     scope_scroll: UniformListScrollHandle,
+    scope_matches: Vec<usize>,
+    scope_cursor: usize,
 }
 impl CrossSearch {
     pub fn new(cx: &mut Context<DesktopView>) -> Self {
@@ -122,6 +124,8 @@ impl CrossSearch {
             origin: None,
             scroll: Default::default(),
             scope_scroll: Default::default(),
+            scope_matches: Vec::new(),
+            scope_cursor: 0,
         }
     }
     fn count_scope(&mut self) {
@@ -293,6 +297,15 @@ impl DesktopView {
             if rows.len() == start + 1 {
                 rows.pop();
             }
+        }
+        self.cross.scope_cursor = 0;
+        self.cross.scope_matches.clear();
+        if !q.is_empty() {
+            self.cross.scope_matches.extend(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| (!e.group).then_some(i)),
+            );
         }
         self.cross.rows = rows;
         self.cross.count_scope();
@@ -542,10 +555,12 @@ impl DesktopView {
         if !self.cross.usable() || self.cross.results.hits.is_empty() {
             return;
         }
-        let next = if down {
-            (self.cross.selected + 1).min(self.cross.results.hits.len() - 1)
-        } else {
-            self.cross.selected.saturating_sub(1)
+        let Some(next) = search_nav::next(
+            Some(self.cross.selected),
+            self.cross.results.hits.len(),
+            down,
+        ) else {
+            return;
         };
         self.cross.scroll.scroll_to_item(next, ScrollStrategy::Top);
         self.select_hit(next, cx)
@@ -683,6 +698,14 @@ impl DesktopView {
                 .flex_1()
                 .when(s.warning.is_some(), |v| v.text_color(rgb(t.error))),
         );
+        if s.usable() && s.applied.is_some() {
+            footer = footer.child(search_nav::controls(
+                "cross-nav",
+                search_nav::Status::at(Some(s.selected), results),
+                |view, forward, _, cx| view.step_hit(forward, cx),
+                cx,
+            ));
+        }
         if s.dirty && !running && s.applied.is_some() {
             footer = footer.child(
                 text_button("cross-restore", tr!(CROSS_REVERT), false).on_click(cx.listener(
@@ -1184,14 +1207,40 @@ impl DesktopView {
                             })),
                     );
                 }
+                let current = s.scope_matches.get(s.scope_cursor).copied();
+                let status = if s.filter.read(cx).text().trim().is_empty() {
+                    search_nav::Status::Idle
+                } else {
+                    search_nav::Status::at(Some(s.scope_cursor), s.scope_matches.len())
+                };
                 menu = menu
-                    .child(s.filter.clone())
+                    .child(search_nav::filter_row(
+                        "scope-nav",
+                        &s.filter,
+                        status,
+                        |v, forward, cx| {
+                            let scope = &mut v.cross;
+                            if let Some(cursor) = search_nav::next(
+                                Some(scope.scope_cursor),
+                                scope.scope_matches.len(),
+                                forward,
+                            ) {
+                                scope.scope_cursor = cursor;
+                                scope.scope_scroll.scroll_to_item(
+                                    scope.scope_matches[cursor],
+                                    ScrollStrategy::Center,
+                                );
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
                     .child(shortcuts)
                     .child(
                         uniform_list(
                             "cross-scope-rows",
                             n,
-                            cx.processor(|v, range: Range<usize>, _, cx| {
+                            cx.processor(move |v, range: Range<usize>, _, cx| {
                                 let t = theme();
                                 range
                                     .filter_map(|i| {
@@ -1210,6 +1259,7 @@ impl DesktopView {
                                                 .pl(px(5. + entry.depth as f32 * 15.))
                                                 .pr(px(6.))
                                                 .rounded(px(4.))
+                                                .when(current == Some(i), |r| r.bg(rgb(t.active)))
                                                 .hover(|st| st.bg(rgb(theme().hover)))
                                                 .child(
                                                     div()

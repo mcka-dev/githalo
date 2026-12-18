@@ -360,7 +360,8 @@ pub(super) struct Inspector {
     menu: Option<window_menu::Popup>,
     menu_bounds: window_menu::MenuBounds,
     find: Entity<TextField>,
-    no_match: bool,
+    results: find::Results,
+    find_case: bool,
     popup: Option<(Point<Pixels>, String)>,
     edit: Option<edit::Working>,
     query: Entity<TextField>,
@@ -403,12 +404,23 @@ impl Inspector {
             view.filter_log(cx)
         })
         .detach();
+        let placeholder = if log.is_some() {
+            msg::FIND_DIFF_OR_LOG
+        } else {
+            msg::WORKFLOW_FIND
+        };
+        let find = cx.new(|cx| TextField::search(placeholder, cx));
+        cx.subscribe_in(&find, window, |view, _, _: &text_field::Changed, w, cx| {
+            view.search(None, w, cx);
+        })
+        .detach();
         Self {
             owner,
             menu: None,
             menu_bounds: Default::default(),
-            find: cx.new(|cx| TextField::search(msg::WORKFLOW_FIND, cx)),
-            no_match: false,
+            find,
+            results: Default::default(),
+            find_case: false,
             popup: None,
             edit: None,
             query,
@@ -501,10 +513,14 @@ impl Inspector {
         self.patch = None;
         self.message = if log.path.is_some() && log.commits.is_empty() {
             tr!(LOG_NO_FILE_COMMITS).into()
+        } else if log.visible.is_some() {
+            tr!(LOG_NO_MATCHING_COMMITS).into()
         } else {
             tr!(LOG_NO_COMMITS_YET_REPOSITORY).into()
         };
-        if let Some(index) = log.visible.as_ref().map_or(Some(0), |v| v.first().copied()) {
+        let first = log.visible.as_ref().map_or(Some(0), |v| v.first().copied());
+        self.refresh_diff(cx);
+        if let Some(index) = first {
             self.select_commit(index, cx);
         }
         cx.notify();
@@ -516,6 +532,7 @@ impl Inspector {
             return;
         };
         self.menu = None;
+        self.results.in_history = false;
         log.selected = Some(index);
         log.files.clear();
         log.parents.clear();
@@ -540,6 +557,7 @@ impl Inspector {
         let root = log.target.root.clone();
         let oid = commit.oid.clone();
         let merge = commit.parents.len() > 1;
+        self.refresh_diff(cx);
         let task =
             cx.background_spawn(
                 async move { git_history::changes_for_display(&root, &[oid], merge) },
@@ -667,6 +685,43 @@ impl Inspector {
         let Some(file) = self.log.as_ref().and_then(|l| l.selected_file.as_ref()) else {
             return false;
         };
+        if phase >= 45 {
+            let log = self.log.as_ref().unwrap();
+            if phase == 48 {
+                if file.merge {
+                    return false;
+                }
+                assert_eq!(self.query.read(cx).text(), "TEST");
+                assert!(self.find.read(cx).text().is_empty());
+                assert_eq!(log.filtered_position(), Some(0));
+                assert_eq!(file.file.path, std::path::Path::new("file.txt"));
+                return true;
+            }
+            if !file.merge || self.patch.is_none() {
+                return false;
+            }
+            assert!(self.query.read(cx).text().is_empty());
+            assert_eq!(log.parents.len(), 2);
+            let parent = usize::from(phase != 45);
+            assert_eq!(log.parent, parent);
+            assert_eq!(
+                file.parent_oid.as_ref(),
+                Some(&log.parents[parent].parent_oid)
+            );
+            assert_eq!(
+                file.file.path,
+                std::path::Path::new(["nested/second.txt", "file.txt"][parent])
+            );
+            match phase {
+                45 => self.select_log_parent(1, cx),
+                46 => self.find.update(cx, |f, cx| f.set_text("BASE".into(), cx)),
+                _ => assert_eq!(
+                    self.patch.as_ref().unwrap().selected_text().as_deref(),
+                    Some("base")
+                ),
+            }
+            return true;
+        }
         assert_eq!(file.file.path, std::path::Path::new("file.txt"));
         let key = match phase {
             21 => {
@@ -732,6 +787,62 @@ impl Inspector {
             36 => {
                 assert!(self.menu.is_none());
                 assert!(self.query.focus_handle(cx).is_focused(w));
+                "ctrl-f"
+            }
+            37 => {
+                assert!(self.find.focus_handle(cx).is_focused(w));
+                self.find.update(cx, |f, cx| f.set_text("BASE".into(), cx));
+                return true;
+            }
+            38 => {
+                assert!(matches!(
+                    self.search_status(cx),
+                    search_nav::Status::Matches(1, 1)
+                ));
+                assert_eq!(
+                    self.patch.as_ref().unwrap().selected_text().as_deref(),
+                    Some("base")
+                );
+                "shift-enter"
+            }
+            39 => {
+                assert!(matches!(
+                    self.search_status(cx),
+                    search_nav::Status::Matches(1, 1)
+                ));
+                self.execute(Item::Split, w, cx);
+                assert_eq!(
+                    self.patch.as_ref().unwrap().selected_text().as_deref(),
+                    Some("base")
+                );
+                self.find.update(cx, |f, cx| f.set_text("TEST".into(), cx));
+                return true;
+            }
+            40 => {
+                assert!(self.history_hits());
+                assert!(matches!(
+                    self.search_status(cx),
+                    search_nav::Status::Matches(1, 1)
+                ));
+                "enter"
+            }
+            41 => {
+                if self.patch.is_none() {
+                    return false;
+                }
+                assert!(self.history_hits());
+                self.find.update(cx, TextField::reset);
+                self.query.focus_handle(cx).focus(w, cx);
+                self.query.update(cx, |f, cx| f.set_text("TEST".into(), cx));
+                return true;
+            }
+            42 => {
+                assert!(matches!(self.search_status(cx), search_nav::Status::Idle));
+                assert_eq!(self.log.as_ref().unwrap().filtered_position(), Some(0));
+                "shift-f3"
+            }
+            43 => {
+                assert_eq!(self.log.as_ref().unwrap().filtered_position(), Some(0));
                 return true;
             }
             _ => unreachable!(),
@@ -820,6 +931,7 @@ impl Inspector {
             None => 0,
         };
         if log.file != Some(next) {
+            self.results.in_history = false;
             self.select_file(next, cx);
         }
     }
@@ -834,7 +946,7 @@ impl Inspector {
         self.patch = None;
         self.labels = labels;
         self.popup = None;
-        self.no_match = false;
+        self.patch_loaded(cx);
         self.block = None;
         self.scroll = UniformListScrollHandle::new();
         self.message = tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION).into();
@@ -873,6 +985,7 @@ impl Inspector {
                             .detach();
                         }
                         view.patch = Some(patch);
+                        view.patch_loaded(cx);
                     }
                     Err(error) => view.message = error,
                 }
@@ -957,6 +1070,7 @@ impl Inspector {
                             .child(elide(format!("{}  {}", f.status, f.path.display())))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.log_file_focus.focus(w, cx);
+                                v.results.in_history = false;
                                 v.select_file(i, cx);
                             }))
                             .on_mouse_down(
@@ -967,6 +1081,7 @@ impl Inspector {
                                     }
                                     v.log_file_focus.focus(w, cx);
                                     if v.log.as_ref().and_then(|log| log.file) != Some(i) {
+                                        v.results.in_history = false;
                                         v.select_file(i, cx);
                                     }
                                     v.show_file_menu(event.position, cx);
@@ -1113,7 +1228,7 @@ impl MenuHost for Inspector {
             }
             Item::FindCommit => self.query.focus_handle(cx).focus(w, cx),
             Item::Find => self.find.focus_handle(cx).focus(w, cx),
-            Item::FindNext => self.find_next(w, cx),
+            Item::FindNext | Item::FindPrevious => self.search(Some(item == Item::FindNext), w, cx),
             Item::TakeLeft => self.take_draft_block(0, w, cx),
             Item::TakeRight => self.take_draft_block(1, w, cx),
             Item::Copy | Item::SelectAll if self.log.is_some() => {
@@ -1170,6 +1285,7 @@ impl MenuHost for Inspector {
                 if let Some(patch) = &self.patch {
                     patch.selection.clear();
                 }
+                self.refresh_diff(cx);
             }
             _ => {}
         }
@@ -1215,7 +1331,9 @@ impl Render for Inspector {
             .on_action(cx.listener(|v, _: &Dismiss, w, cx| {
                 if v.menu.take().is_some() || v.popup.take().is_some() {
                     cx.notify();
-                } else if v.find.focus_handle(cx).is_focused(w) {
+                } else if v.find.focus_handle(cx).is_focused(w)
+                    || v.query.focus_handle(cx).is_focused(w)
+                {
                     v.focus.focus(w, cx);
                 } else if v.can_close(cx) {
                     w.remove_window()
@@ -1225,7 +1343,10 @@ impl Render for Inspector {
             .on_action(cx.listener(|v, _: &workflow::FocusDiffSearch, w, cx| {
                 v.find.focus_handle(cx).focus(w, cx)
             }))
-            .on_action(cx.listener(|v, _: &workflow::FindNext, w, cx| v.find_next(w, cx)))
+            .on_action(cx.listener(|v, _: &workflow::FindNext, w, cx| v.search(Some(true), w, cx)))
+            .on_action(
+                cx.listener(|v, _: &workflow::FindPrevious, w, cx| v.search(Some(false), w, cx)),
+            )
             .on_action(cx.listener(|view, _: &DiffCopy, _, cx| {
                 if let Some(text) = view.patch.as_ref().and_then(|p| p.selected_text()) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1355,15 +1476,49 @@ impl Render for Inspector {
                         .min_w_0()
                         .child(self.find.clone()),
                 )
-                .when(self.no_match, |r| r.child(tr!(WORKFLOW_NOT_FOUND)))
                 .child(
-                    icon_button("diff-find", Icon::Search, tr!(WORKFLOW_NEXT))
-                        .on_click(cx.listener(|v, _, w, cx| v.find_next(w, cx))),
-                ),
+                    search_nav::case_button(self.find_case).on_click(cx.listener(|v, _, w, cx| {
+                        v.find_case = !v.find_case;
+                        v.search(None, w, cx);
+                    })),
+                )
+                .when(self.history_hits(), |row| {
+                    row.child(div().text_size(px(12.)).child(tr!(WORKFLOW_HISTORY)))
+                })
+                .child(search_nav::controls(
+                    "diff-nav",
+                    self.search_status(cx),
+                    |v, forward, w, cx| v.search(Some(forward), w, cx),
+                    cx,
+                )),
         )
         .when_some(self.log.as_ref(), |root, log| {
-            root.child(div().h(px(32.)).flex_shrink_0().child(self.query.clone()))
-                .child(self.log_panel(log, cx))
+            root.child(
+                div()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .gap(px(8.))
+                    .key_context("DiffSearch")
+                    .on_action(cx.listener(|v, _: &workflow::FindNext, _, cx| {
+                        v.step_commit_filter(true, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &workflow::FindPrevious, _, cx| {
+                        v.step_commit_filter(false, cx)
+                    }))
+                    .child(div().flex_1().min_w_0().child(self.query.clone()))
+                    .when_some(log.visible.as_ref(), |row, visible| {
+                        row.child(search_nav::controls(
+                            "log-nav",
+                            search_nav::Status::at(log.filtered_position(), visible.len()),
+                            |v, forward, _, cx| v.step_commit_filter(forward, cx),
+                            cx,
+                        ))
+                    }),
+            )
+            .child(self.log_panel(log, cx))
         })
         .children(self.edit_controls(cx))
         .child(self.render_draft_comparison(cx).unwrap_or_else(|| {

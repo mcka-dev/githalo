@@ -65,6 +65,7 @@ mod repo_ops;
 mod repo_tabs;
 mod repository_note;
 mod scrollbar;
+mod search_nav;
 mod shelf;
 mod sidebar;
 #[cfg(windows)]

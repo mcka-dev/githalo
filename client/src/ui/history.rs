@@ -916,6 +916,30 @@ impl DesktopView {
         );
     }
 
+    fn commit_match_position(&self, visible: &[usize]) -> Option<usize> {
+        let oid = self.workspace.selected_commit.as_deref()?;
+        visible
+            .binary_search(&self.workspace.commit_position(oid)?)
+            .ok()
+    }
+
+    fn step_commit_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.overlay.is_some()
+            || self.search.read(cx).is_composing()
+            || self.search.read(cx).text().trim().is_empty()
+        {
+            return;
+        }
+        let visible = self.visible_commit_indices(cx);
+        if let Some(i) =
+            super::search_nav::next(self.commit_match_position(&visible), visible.len(), forward)
+        {
+            let oid = self.workspace.commits[visible[i]].oid.clone();
+            self.dispatch(Action::SelectCommit(oid), cx);
+            self.log_scroll.scroll_to_item(i, ScrollStrategy::Center);
+        }
+    }
+
     pub(super) fn history_filters(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let scope = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
@@ -966,11 +990,27 @@ impl DesktopView {
                     .min_w_0()
                     .max_w(rems(20.))
                     .id("history-search-help")
+                    .key_context("DiffSearch")
+                    .on_action(cx.listener(|v, _: &super::workflow::FindNext, _, cx| {
+                        v.step_commit_match(true, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &super::workflow::FindPrevious, _, cx| {
+                        v.step_commit_match(false, cx)
+                    }))
                     .tooltip(tooltip(
                         tr!(LOG_FILTERS_AUTHOR_BRANCH_AFTER_BEFORE).to_owned(),
                     ))
                     .child(self.search.clone()),
             )
+            .when(!self.search.read(cx).text().trim().is_empty(), |row| {
+                let hits = self.visible_commit_indices(cx);
+                row.child(super::search_nav::controls(
+                    "history-nav",
+                    super::search_nav::Status::at(self.commit_match_position(&hits), hits.len()),
+                    |v, forward, _, cx| v.step_commit_match(forward, cx),
+                    cx,
+                ))
+            })
             .child(go)
     }
     fn log_meta(&self, cx: &mut Context<Self>) -> Div {
@@ -5945,13 +5985,8 @@ impl ParsedPatch {
             DiffSelectionSide::Unified => self
                 .lines
                 .get(row)
-                .filter(|line| {
-                    !matches!(
-                        line.tone,
-                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
-                    )
-                })
-                .map(|line| line.text.to_string()),
+                .and_then(DiffLine::selectable_text)
+                .map(str::to_owned),
         }
     }
 
@@ -6194,6 +6229,16 @@ impl DiffLineTone {
             Self::Subtle => (t.subtle, t.panel),
             Self::Meta => (t.muted, t.panel),
         }
+    }
+}
+
+impl DiffLine {
+    pub(super) fn selectable_text(&self) -> Option<&str> {
+        (!matches!(
+            self.tone,
+            DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
+        ))
+        .then_some(&self.text)
     }
 }
 

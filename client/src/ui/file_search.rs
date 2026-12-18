@@ -125,20 +125,15 @@ impl DesktopView {
         if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
             return;
         }
-        let Some(last) = self
+        let count = self
             .workspace
             .file_search
             .results()
-            .and_then(|r| r.len().checked_sub(1))
-        else {
-            return;
-        };
+            .map_or(0, |rows| rows.len());
         let ui = &mut self.file_search_ui;
         let old = self.workspace.file_search.cursor();
-        let cursor = if down {
-            (old + 1).min(last)
-        } else {
-            old.saturating_sub(1).min(last)
+        let Some(cursor) = super::search_nav::next(Some(old), count, down) else {
+            return;
         };
         self.workspace.file_search.select(cursor);
         ui.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
@@ -265,7 +260,15 @@ impl DesktopView {
             .gap(px(5.))
             .text_size(rems(0.69))
             .text_color(rgb(theme().muted))
-            .child(elide(summary).flex_1())
+            .when(ready, |row| {
+                row.child(super::search_nav::controls(
+                    "project-nav",
+                    super::search_nav::Status::at(Some(state.cursor()), count),
+                    |view, forward, _, cx| view.step_file_search(forward, cx),
+                    cx,
+                ))
+            })
+            .when(!ready, |row| row.child(elide(summary).flex_1()))
             .child(
                 div()
                     .id("include-ignored")

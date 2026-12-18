@@ -1447,7 +1447,21 @@ impl DesktopView {
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         view.confirm_repo_search(window, cx)
                     }))
-                    .child(self.repo_filter.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().min_w_0().flex_1().child(self.repo_filter.clone()))
+                    .when(has_query, |row| {
+                        row.child(super::search_nav::controls(
+                            "repo-nav",
+                            super::search_nav::Status::at(
+                                Some(cache.search.cursor),
+                                cache.search.hits.len(),
+                            ),
+                            |view, forward, _, cx| view.step_repo_search(forward, cx),
+                            cx,
+                        ))
+                    })
             });
 
         let scale = self.ui_scale as f32 / 100.;
