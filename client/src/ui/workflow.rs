@@ -73,6 +73,11 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f4", Invoke(Command::Show), Some("GitClient")),
         KeyBinding::new("f5", Invoke(Command::Refresh), Some("GitClient")),
         KeyBinding::new("ctrl-alt-t", Invoke(Command::Index), files),
+        KeyBinding::new(
+            "ctrl-alt-r",
+            Invoke(Command::UndoLastCommit),
+            Some("GitClient"),
+        ),
         KeyBinding::new("shift-f10", FilePopup, files),
         KeyBinding::new("menu", FilePopup, files),
         KeyBinding::new("shift-f10", FilePopup, Some("BranchesTree")),
@@ -824,6 +829,16 @@ mod tests {
                 .0
         };
         let profile = "GitClient WorkflowKeys";
+        for context in ["GitClient", profile] {
+            for focus in ["WorkingFiles", "CommitLog", "BranchesTree"] {
+                let matched = resolve("ctrl-alt-r", context, focus);
+                assert_eq!(matched.len(), 1);
+                assert_eq!(
+                    matched[0].action().as_any().downcast_ref::<Invoke>(),
+                    Some(&Invoke(Command::UndoLastCommit))
+                );
+            }
+        }
         for key in ["ctrl-t", "ctrl-shift-t"] {
             let matched = resolve(key, profile, "WorkingFiles");
             assert_eq!(matched.len(), 1);

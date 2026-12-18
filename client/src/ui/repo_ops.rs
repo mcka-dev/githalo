@@ -26,9 +26,8 @@ use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{Confirm, DesktopView, TextField};
 
 pub(super) struct UndoCommitDialog {
-    pub(super) target: WorktreeTarget,
-    pub(super) oid: String,
-    pub(super) subject: String,
+    target: WorktreeTarget,
+    allow_published: bool,
 }
 
 pub(super) struct ResetDialog {
@@ -159,8 +158,7 @@ impl DesktopView {
 
     pub(super) fn open_undo_commit_dialog(
         &mut self,
-        oid: String,
-        subject: String,
+        expected_oid: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -172,11 +170,17 @@ impl DesktopView {
         };
         self.open_confirmation(
             Dialog::UndoCommit(UndoCommitDialog {
-                target,
-                oid,
-                subject,
+                target: target.clone(),
+                allow_published: false,
             }),
             window,
+            cx,
+        );
+        self.dispatch_repo_op(
+            RepoOpAction::PrepareUndo {
+                target,
+                expected_oid,
+            },
             cx,
         );
     }
@@ -1082,34 +1086,145 @@ impl DesktopView {
         )
     }
 
+    fn undo_preview(
+        &self,
+        form: &UndoCommitDialog,
+    ) -> Option<&githalo::history_ops::UndoCommitPreview> {
+        match self.workspace.repo_ops.preview.as_ref()? {
+            RepoOpPreview::Undo(p)
+                if p.worktree() == &form.target && self.active_worktree() == Some(&form.target) =>
+            {
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
+    fn undo_ready(&self, form: &UndoCommitDialog) -> bool {
+        self.can_start_repo_op()
+            && self
+                .undo_preview(form)
+                .is_some_and(|p| !p.published() || form.allow_published)
+    }
+
+    pub(super) fn confirm_undo_commit(
+        &mut self,
+        preview_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::Dialog(Dialog::UndoCommit(form))) = &self.overlay else {
+            return;
+        };
+        if preview_id != self.workspace.repo_ops.preview_id || !self.undo_ready(form) {
+            return;
+        }
+        self.dispatch_repo_op(RepoOpAction::ExecuteUndo { preview_id }, cx);
+        self.dismiss_overlay_after_submit(window, cx);
+    }
+
     pub(super) fn undo_commit_dialog(
         &self,
-        dialog: &UndoCommitDialog,
+        form: &UndoCommitDialog,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let enabled = self.can_start_repo_op() && self.active_worktree() == Some(&dialog.target);
-        let target = dialog.target.clone();
-        let oid = dialog.oid.clone();
+        let state = &self.workspace.repo_ops;
+        let preview_id = state.preview_id;
+        let ready = self.undo_ready(form);
+        let mut body = div()
+            .id("undo-review-body")
+            .min_h_0()
+            .max_h(viewport_height - px(144.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(review_detail(
+                tr!(COMMON_REPOSITORY),
+                githalo::platform::display_path(&form.target.root)
+                    .display()
+                    .to_string(),
+            ));
+        if let Some(preview) = self.undo_preview(form) {
+            let commit = preview.commit();
+            body = body
+                .child(review_detail(
+                    tr!(COMMON_CURRENT_BRANCH),
+                    branch_label(preview.branch_ref(), Some(&commit.oid)),
+                ))
+                .child(review_detail(
+                    tr!(REPOSITORY_UNDO_COMMIT),
+                    format!("{}  {}", short_oid(&commit.oid), commit.subject),
+                ))
+                .child(review_detail(
+                    tr!(REPOSITORY_UNDO_PARENT),
+                    short_oid(preview.parent_oid()).to_owned(),
+                ))
+                .when(commit.parents.len() > 1, |body| {
+                    body.child(tr!(REPOSITORY_UNDO_MERGE))
+                })
+                .child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(REPOSITORY_SOFT_RESET_MOVES_HEAD_PARENT_COMMIT_ALL)),
+                )
+                .when(preview.published(), |body| {
+                    body.child(
+                        div()
+                            .text_color(rgb(theme().error))
+                            .child(tr!(REPOSITORY_UNDO_PUBLISHED)),
+                    )
+                    .child(
+                        div()
+                            .id("undo-allow-published")
+                            .role(Role::CheckBox)
+                            .aria_label(tr!(REPOSITORY_UNDO_ALLOW_PUBLISHED))
+                            .aria_toggled(if form.allow_published {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .button_feedback()
+                            .child(check_indicator(form.allow_published))
+                            .child(tr!(REPOSITORY_UNDO_ALLOW_PUBLISHED))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.workspace.repo_ops.preview_id == preview_id
+                                    && let Some(Overlay::Dialog(Dialog::UndoCommit(form))) =
+                                        &mut view.overlay
+                                {
+                                    form.allow_published = !form.allow_published;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                });
+        } else {
+            let status = if state.preparing {
+                tr!(COMMON_LOADING_ACTION)
+            } else {
+                state
+                    .error
+                    .as_deref()
+                    .unwrap_or(tr!(REPOSITORY_PREVIEW_CHANGED_MAKE_SELECTION_AGAIN))
+            };
+            body = body.child(
+                div()
+                    .text_color(rgb(theme().muted))
+                    .child(status.to_owned()),
+            );
+        }
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
+            .min_h_0()
             .child(dialog_heading(tr!(REPOSITORY_UNDO_LAST_COMMIT)))
-            .child(review_detail(
-                tr!(COMMON_REPOSITORY),
-                githalo::platform::display_path(&dialog.target.root)
-                    .display()
-                    .to_string(),
-            ))
-            .child(review_detail(
-                tr!(REPOSITORY_UNDO_COMMIT),
-                format!("{}  {}", short_oid(&dialog.oid), dialog.subject),
-            ))
-            .child(
-                div()
-                    .text_color(rgb(theme().muted))
-                    .child(tr!(REPOSITORY_SOFT_RESET_MOVES_HEAD_PARENT_COMMIT_ALL)),
-            )
+            .child(body)
             .child(
                 div()
                     .flex()
@@ -1117,27 +1232,23 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-undo-commit", tr!(COMMON_CANCEL), false).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
+                        text_button("cancel-undo-commit", tr!(COMMON_CANCEL), false)
+                            .w(px(132.))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                            ),
                     )
                     .child(
                         command_button(
                             "confirm-undo-commit",
                             tr!(REPOSITORY_UNDO_COMMIT),
                             true,
-                            enabled,
+                            ready,
                         )
-                        .when(enabled, |btn| {
+                        .w(px(132.))
+                        .when(ready, |btn| {
                             btn.on_click(cx.listener(move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_repo_op(
-                                    RepoOpAction::UndoLastCommit {
-                                        target: target.clone(),
-                                        head_oid: oid.clone(),
-                                    },
-                                    cx,
-                                );
+                                view.confirm_undo_commit(preview_id, window, cx);
                             }))
                         }),
                     ),

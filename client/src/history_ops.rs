@@ -97,6 +97,37 @@ impl ResetPreview {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UndoCommitPreview {
+    worktree: WorktreeTarget,
+    identity: WorktreeIdentity,
+    head: ChangesHead,
+    commit: Commit,
+    published: bool,
+}
+
+impl UndoCommitPreview {
+    pub fn worktree(&self) -> &WorktreeTarget {
+        &self.worktree
+    }
+
+    pub fn branch_ref(&self) -> Option<&OsStr> {
+        self.head.branch_ref.as_deref()
+    }
+
+    pub fn commit(&self) -> &Commit {
+        &self.commit
+    }
+
+    pub fn parent_oid(&self) -> &str {
+        &self.commit.parents[0]
+    }
+
+    pub fn published(&self) -> bool {
+        self.published
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UndoCommitOutcome {
     pub undone_oid: String,
     pub new_head_oid: String,
@@ -224,23 +255,64 @@ pub fn undo_last_commit(
     target: &WorktreeTarget,
     expected_head_oid: &str,
 ) -> Result<UndoCommitOutcome, String> {
-    if !is_oid(expected_head_oid.as_bytes()) {
+    let preview = preview_undo_last_commit(target, Some(expected_head_oid))?;
+    execute_undo_last_commit(&preview)
+}
+
+/// Resolve HEAD independently of the visible log, including when it is filtered.
+pub fn preview_undo_last_commit(
+    target: &WorktreeTarget,
+    expected_head_oid: Option<&str>,
+) -> Result<UndoCommitPreview, String> {
+    if expected_head_oid.is_some_and(|oid| !is_oid(oid.as_bytes())) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let checkout = Checkout::read(target)?;
     checkout.ensure_idle()?;
     let head = checkout.head()?;
-    if head.oid.as_deref() != Some(expected_head_oid) {
+    let oid = head
+        .oid
+        .as_deref()
+        .ok_or(tr!(COMMON_CURRENT_BRANCH_HAS_NO_COMMITS))?;
+    if expected_head_oid.is_some_and(|expected| expected != oid) {
         return Err(tr!(HISTORY_ONLY_LATEST_COMMIT_BRANCH_CAN_BE_UNDONE).into());
     }
-    let commit = checkout.commit_metadata(expected_head_oid)?;
-    let Some(parent_oid) = commit.parents.first().cloned() else {
-        return Err(tr!(HISTORY_CANNOT_UNDO_ROOT_COMMIT_BECAUSE_HAS_NO_PARENT).into());
-    };
+    let commit = checkout.commit_metadata(oid)?;
+    if commit.parents.is_empty() {
+        return Err(if history::is_shallow_boundary(&target.root, oid) {
+            tr!(HISTORY_UNDO_SHALLOW)
+        } else {
+            tr!(HISTORY_CANNOT_UNDO_ROOT_COMMIT_BECAUSE_HAS_NO_PARENT)
+        }
+        .into());
+    }
+    let published = history::on_remote_tracking_branch(&target.root, oid)?;
     checkout.verify_head(&head)?;
+    Ok(UndoCommitPreview {
+        worktree: target.clone(),
+        identity: checkout.identity,
+        head,
+        commit,
+        published,
+    })
+}
+
+pub fn execute_undo_last_commit(preview: &UndoCommitPreview) -> Result<UndoCommitOutcome, String> {
+    let checkout = Checkout::read(&preview.worktree)?;
+    if checkout.identity != preview.identity {
+        return Err(WORKTREE_CHANGED.get().into());
+    }
+    checkout.ensure_idle()?;
+    let commit = &preview.commit;
+    if !preview.published
+        && history::on_remote_tracking_branch(&preview.worktree.root, &commit.oid)?
+    {
+        return Err(tr!(HISTORY_UNDO_PUBLICATION_CHANGED).into());
+    }
+    checkout.verify_head(&preview.head)?;
     let output = run(checkout
         .write_command()
-        .args(["reset", "--soft", &parent_oid]))?;
+        .args(["reset", "--soft", preview.parent_oid()]))?;
     if !output.status.success() {
         return Err(operation_failure(
             tr!(HISTORY_FAILED_UNDO_LAST_COMMIT),
@@ -251,10 +323,13 @@ pub fn undo_last_commit(
     let new_head_oid = new_head
         .oid
         .ok_or(tr!(HISTORY_FAILED_READ_HEAD_AFTER_UNDOING_COMMIT))?;
+    if new_head_oid != preview.parent_oid() || new_head.branch_ref != preview.head.branch_ref {
+        return Err(WORKTREE_CHANGED.get().into());
+    }
     Ok(UndoCommitOutcome {
-        undone_oid: commit.oid,
+        undone_oid: commit.oid.clone(),
         new_head_oid,
-        undone_subject: commit.subject,
+        undone_subject: commit.subject.clone(),
     })
 }
 

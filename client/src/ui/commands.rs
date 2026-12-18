@@ -64,6 +64,7 @@ pub(super) enum Command {
     RepoLog,
     HistoryLog,
     ResetCommit,
+    UndoLastCommit,
     RepoSettings,
 }
 
@@ -131,6 +132,7 @@ impl Command {
             BranchLog => Log.descriptor(),
             HistoryLog => Log.descriptor(),
             ResetCommit => Reset.descriptor(),
+            UndoLastCommit => (tr!(WORKFLOW_UNDO_LAST_COMMIT), Icon::Rollback, "Ctrl+Alt+R"),
             RepoSettings => (tr!(WORKFLOW_REPO_SETTINGS), Icon::Settings, "Alt+Enter"),
             RepoLog => (tr!(WORKFLOW_LOG), Icon::HistoryClock, ""),
             BranchPush => Push.descriptor(),
@@ -141,7 +143,7 @@ impl Command {
         self.descriptor().0
     }
     pub(super) fn hint(self, profile: bool) -> &'static str {
-        if profile || matches!(self, Show | Commit | Refresh | Index) {
+        if profile || matches!(self, Show | Commit | Refresh | Index | UndoLastCommit) {
             return self.descriptor().2;
         }
         match self {
@@ -323,6 +325,7 @@ impl<'a> Availability<'a> {
             }
             Pick => history && v.can_start_cherry_pick(),
             Revert | ResetCommit => history && v.can_start_repo_op(),
+            UndoLastCommit => v.active_worktree().is_some() && v.can_start_repo_op(),
             Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush => {
                 v.branch_command_available(c)
             }
@@ -474,6 +477,7 @@ impl DesktopView {
             NewBranch => w.dispatch_action(Box::new(app_menu::MenuNewBranch), cx),
             SaveStash => w.dispatch_action(Box::new(app_menu::MenuOpenStash), cx),
             Clean => self.open_clean_dialog(w, cx),
+            UndoLastCommit => self.open_undo_commit_dialog(None, w, cx),
             ApplyStash => self.choose_stash_to_apply(w, cx),
             Refresh => self.dispatch(Action::RefreshActive, cx),
             Switch => self.open_branches(gpui::point(px(24.), px(80.)), w, cx),

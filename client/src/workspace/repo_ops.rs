@@ -37,6 +37,13 @@ use crate::{
 pub enum RepoOpAction {
     ReloadStates,
     CancelPreview,
+    PrepareUndo {
+        target: WorktreeTarget,
+        expected_oid: Option<String>,
+    },
+    ExecuteUndo {
+        preview_id: u64,
+    },
     UndoLastCommit {
         target: WorktreeTarget,
         head_oid: String,
@@ -358,6 +365,7 @@ pub struct CompareRevisionsData {
 
 #[derive(Clone, Debug)]
 pub enum RepoOpPreview {
+    Undo(Arc<history_ops::UndoCommitPreview>),
     Reset(Arc<ResetPreview>),
     Revert(Arc<RevertPreview>),
     Merge(Arc<MergePreview>),
@@ -631,18 +639,60 @@ impl Workspace {
                 .is_some_and(|current| Arc::ptr_eq(current, status))
     }
 
+    fn write_undo(
+        &mut self,
+        target: WorktreeTarget,
+        undo: impl FnOnce() -> Result<history_ops::UndoCommitOutcome, String> + Send + 'static,
+    ) {
+        self.write(target, move || {
+            let outcome = undo()?;
+            Ok(Effect::Changed(tr_format!(
+                OperationUndidCommitChangesRemainStaged,
+                commit = short_oid(&outcome.undone_oid),
+                undone_subject = outcome.undone_subject
+            )))
+        });
+    }
+
     pub(super) fn dispatch_repo_op(&mut self, action: RepoOpAction) {
         match action {
             RepoOpAction::ReloadStates => self.load_repo_op_states(),
             RepoOpAction::CancelPreview => self.cancel_repo_op_preview(),
+            RepoOpAction::PrepareUndo {
+                target,
+                expected_oid,
+            } => {
+                if !self.check_prepare_target(&target) {
+                    return;
+                }
+                self.start_repo_op_preview(move || {
+                    let preview =
+                        history_ops::preview_undo_last_commit(&target, expected_oid.as_deref())?;
+                    Ok(RepoOpPreview::Undo(Arc::new(preview)))
+                });
+            }
+            RepoOpAction::ExecuteUndo { preview_id } => {
+                let Some(RepoOpPreview::Undo(preview)) = self
+                    .repo_ops
+                    .preview
+                    .as_ref()
+                    .filter(|_| self.repo_ops.preview_id == preview_id)
+                    .cloned()
+                else {
+                    self.daily_error(tr!(REPOSITORY_PREVIEW_CHANGED_MAKE_SELECTION_AGAIN));
+                    return;
+                };
+                if !self.check_prepare_target(preview.worktree()) {
+                    return;
+                }
+                self.cancel_repo_op_preview();
+                self.write_undo(preview.worktree().clone(), move || {
+                    history_ops::execute_undo_last_commit(&preview)
+                });
+            }
             RepoOpAction::UndoLastCommit { target, head_oid } => {
-                self.write(target.clone(), move || {
-                    let outcome = history_ops::undo_last_commit(&target, &head_oid)?;
-                    Ok(Effect::Changed(tr_format!(
-                        OperationUndidCommitChangesRemainStaged,
-                        commit = short_oid(&outcome.undone_oid),
-                        undone_subject = outcome.undone_subject
-                    )))
+                self.write_undo(target.clone(), move || {
+                    history_ops::undo_last_commit(&target, &head_oid)
                 });
             }
             RepoOpAction::PrepareReset { target, oid } => {

@@ -103,6 +103,93 @@ fn undo_commit_soft_resets_head_and_keeps_changes_staged() {
 }
 
 #[test]
+fn undo_keeps_existing_index_worktree_and_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    assert!(history_ops::preview_undo_last_commit(&target, None).is_err());
+    let base = commit_file(&root, "file.txt", "base\n", "base");
+    let last = commit_file(&root, "file.txt", "committed\n", "last");
+    fs::write(root.join("file.txt"), "staged\n").unwrap();
+    fs::write(root.join("added.txt"), "new\n").unwrap();
+    git(&root, &["add", "file.txt", "added.txt"]);
+    let index = git(&root, &["write-tree"]);
+    fs::write(root.join("file.txt"), "working\n").unwrap();
+    fs::write(root.join("untracked.txt"), "local\n").unwrap();
+    let before = git(&root, &["diff"]);
+    let preview = history_ops::preview_undo_last_commit(&target, None).unwrap();
+    assert_eq!(preview.commit().oid, last);
+    assert_eq!(preview.parent_oid(), base);
+    assert!(!preview.published());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+
+    history_ops::execute_undo_last_commit(&preview).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&root, &["rev-parse", "ORIG_HEAD"]), last);
+    assert_eq!(git(&root, &["write-tree"]), index);
+    assert_eq!(git(&root, &["diff"]), before);
+    assert_eq!(fs::read(root.join("untracked.txt")).unwrap(), b"local\n");
+    assert!(history_ops::execute_undo_last_commit(&preview).is_err());
+}
+
+#[test]
+fn undo_rejects_changed_branch_remote_status_and_active_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    let base = commit_file(&root, "a", "base", "base");
+    let last = commit_file(&root, "a", "new", "last");
+    let preview = history_ops::preview_undo_last_commit(&target, Some(&last)).unwrap();
+    git(&root, &["switch", "-c", "same-tip"]);
+    assert!(history_ops::execute_undo_last_commit(&preview).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+    git(&root, &["switch", "main"]);
+    fs::write(root.join(".git/MERGE_HEAD"), format!("{base}\n")).unwrap();
+    assert!(history_ops::execute_undo_last_commit(&preview).is_err());
+    fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    git(&root, &["update-ref", "refs/remotes/origin/main", &last]);
+    assert!(history_ops::execute_undo_last_commit(&preview).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+    let published = history_ops::preview_undo_last_commit(&target, None).unwrap();
+    assert!(published.published());
+    history_ops::execute_undo_last_commit(&published).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&root, &["rev-parse", "origin/main"]), last);
+}
+
+#[test]
+fn undo_merge_returns_to_first_parent_and_keeps_merged_files_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    let base = commit_file(&root, "base", "base", "base");
+    git(&root, &["switch", "-c", "other"]);
+    commit_file(&root, "other.txt", "content", "other");
+    git(&root, &["switch", "main"]);
+    git(&root, &["merge", "--no-ff", "-m", "merge other", "other"]);
+    let preview = history_ops::preview_undo_last_commit(&target, None).unwrap();
+    assert_eq!(preview.commit().parents.len(), 2);
+    assert_eq!(preview.parent_oid(), base);
+    history_ops::execute_undo_last_commit(&preview).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        git(&root, &["diff", "--cached", "--name-only"]),
+        "other.txt"
+    );
+    assert!(git(&root, &["diff"]).is_empty());
+}
+
+#[test]
+fn undo_distinguishes_shallow_boundary_from_root_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    commit_file(&root, "f", "base", "base");
+    let root_error = history_ops::preview_undo_last_commit(&target, None).unwrap_err();
+    let last = commit_file(&root, "f", "tip", "tip");
+    fs::write(root.join(".git/shallow"), format!("{last}\n")).unwrap();
+    let shallow_error = history_ops::preview_undo_last_commit(&target, None).unwrap_err();
+    assert_ne!(root_error, shallow_error);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+}
+
+#[test]
 fn reset_modes_soft_mixed_hard_and_keep_match_git_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let (target, root) = init_repo(&dir, "repo");
