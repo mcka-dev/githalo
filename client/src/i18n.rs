@@ -431,6 +431,8 @@ pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
 }
 
 pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
+pub const DEFAULT_COMMIT_DRAFT_HEIGHT: u16 = 92;
+pub const DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT: u16 = 220;
 
 /// Child ID → parent ID → path revision. A manual position takes precedence
 /// until the child is confirmed clean. The saved order itself is independent.
@@ -443,6 +445,8 @@ pub struct AppPreferences {
     pub workflow_keys: bool,
     pub show_workflow_toolbar: bool,
     pub working_files_height: u16,
+    pub working_journal_height: Option<u16>,
+    pub commit_draft_height: u16,
     pub language: LanguagePreference,
     pub theme: ThemePreference,
     pub ui_scale: u16,
@@ -476,6 +480,9 @@ pub struct AppPreferences {
     pub commit_details_bottom_height: u16,
     /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
     pub commit_details_right_split: Option<u16>,
+    pub multi_commit_details_height: u16,
+    /// Share of the Log Graph content height in thousandths.
+    pub commit_diff_preview_split: Option<u16>,
     pub diff_side_by_side: bool,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
@@ -511,6 +518,7 @@ pub struct AppPreferences {
     pub recent_repos: Vec<i64>,
     /// Only retained registrations, in visual order. Never persist draft contents here.
     pub open_tabs: Vec<i64>,
+    pub repo_sidebar_width: Option<u16>,
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
     pub reduce_motion: bool,
@@ -579,6 +587,8 @@ impl Default for AppPreferences {
             commit_details_position: CommitDetailsPosition::Right,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
             commit_details_right_split: None,
+            multi_commit_details_height: DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT,
+            commit_diff_preview_split: None,
             diff_side_by_side: true,
             show_branches_panel: false,
             show_branches_drawer: true,
@@ -601,6 +611,8 @@ impl Default for AppPreferences {
             workflow_keys: cfg!(windows),
             show_workflow_toolbar: true,
             working_files_height: 300,
+            working_journal_height: None,
+            commit_draft_height: DEFAULT_COMMIT_DRAFT_HEIGHT,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
@@ -608,6 +620,7 @@ impl Default for AppPreferences {
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
             open_tabs: Vec::new(),
+            repo_sidebar_width: None,
             branch_pane_width: 260,
             branch_pane_height: 302,
             reduce_motion: false,
@@ -724,6 +737,14 @@ impl AppPreferences {
                         .ok()
                         .filter(|split| (1..COMMIT_DETAILS_SPLIT_SCALE).contains(split));
                 }
+                "multi_commit_details_height" => {
+                    if let Ok(height) = value.parse::<u16>() {
+                        prefs.multi_commit_details_height = height.clamp(120, 520);
+                    }
+                }
+                "commit_diff_preview_split" => {
+                    prefs.commit_diff_preview_split = value.parse().ok();
+                }
                 "diff_side_by_side" => prefs.diff_side_by_side = parse_bool(value),
                 "show_branches_panel" => prefs.show_branches_panel = parse_bool(value),
                 "show_branches_drawer" => {
@@ -779,6 +800,14 @@ impl AppPreferences {
                         prefs.working_files_height = height.clamp(160, 900);
                     }
                 }
+                "working_journal_height" => {
+                    prefs.working_journal_height = value.parse().ok().filter(|&height| height > 0);
+                }
+                "commit_draft_height" => {
+                    if let Ok(height) = value.parse::<u16>() {
+                        prefs.commit_draft_height = height.clamp(64, 260);
+                    }
+                }
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
                 "auto_fetch_interval" => {
                     prefs.auto_fetch_interval = AutoFetchInterval::from_key(value);
@@ -787,6 +816,9 @@ impl AppPreferences {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "repo_sidebar_width" => {
+                    prefs.repo_sidebar_width = value.parse().ok().filter(|&width| width > 0);
+                }
                 "branch_pane_width" => {
                     prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).clamp(186, 400)
                 }
@@ -980,8 +1012,21 @@ impl AppPreferences {
             "start_working_tree={}\nworkflow_keys={}\nworking_files_height={}\nshow_workflow_toolbar={}\n",
             self.start_working_tree, self.workflow_keys, self.working_files_height, self.show_workflow_toolbar,
         ));
+        if let Some(height) = self.working_journal_height {
+            content.push_str(&format!("working_journal_height={height}\n"));
+        }
+        content.push_str(&format!(
+            "commit_draft_height={}\nmulti_commit_details_height={}\n",
+            self.commit_draft_height, self.multi_commit_details_height,
+        ));
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
+        }
+        if let Some(split) = self.commit_diff_preview_split {
+            content.push_str(&format!("commit_diff_preview_split={split}\n"));
+        }
+        if let Some(width) = self.repo_sidebar_width {
+            content.push_str(&format!("repo_sidebar_width={width}\n"));
         }
         for ((id, rev), names) in &self.repo_favorites {
             let values = names
@@ -1260,6 +1305,8 @@ mod tests {
             commit_details_position: CommitDetailsPosition::Bottom,
             commit_details_bottom_height: 412,
             commit_details_right_split: Some(580),
+            multi_commit_details_height: 280,
+            commit_diff_preview_split: Some(460),
             diff_side_by_side: false,
             show_branches_panel: true,
             show_branches_drawer: false,
@@ -1285,6 +1332,8 @@ mod tests {
             workflow_keys: true,
             show_workflow_toolbar: false,
             working_files_height: 360,
+            working_journal_height: Some(280),
+            commit_draft_height: 144,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
@@ -1292,6 +1341,7 @@ mod tests {
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
             open_tabs: vec![8, 12],
+            repo_sidebar_width: Some(350),
             branch_pane_width: 262,
             branch_pane_height: 300,
             reduce_motion: true,

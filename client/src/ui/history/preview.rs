@@ -3,14 +3,29 @@ use super::*;
 const DEFAULT_FRACTION: f32 = 0.4;
 const MIN_FRACTION: f32 = 0.24;
 const MAX_FRACTION: f32 = 0.72;
+const SPLIT_SCALE: f32 = 1_000.;
 
 #[derive(Default)]
 pub(in crate::ui) struct PreviewState {
     fraction: Option<f32>,
     drag: Option<(Pixels, Pixels, f32)>,
+    resized: bool,
 }
 
 impl PreviewState {
+    pub(super) fn new(split: Option<u16>) -> Self {
+        Self {
+            fraction: split
+                .map(|value| (f32::from(value) / SPLIT_SCALE).clamp(MIN_FRACTION, MAX_FRACTION)),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::ui) fn saved_split(&self) -> Option<u16> {
+        self.fraction
+            .map(|fraction| (fraction * SPLIT_SCALE).round() as u16)
+    }
+
     fn fraction(&self) -> f32 {
         self.fraction.unwrap_or(DEFAULT_FRACTION)
     }
@@ -21,7 +36,11 @@ impl PreviewState {
         };
         if event.pressed_button == Some(MouseButton::Left) {
             let delta = (origin - event.position.y) / available_height;
-            self.fraction = Some((initial + delta).clamp(MIN_FRACTION, MAX_FRACTION));
+            let fraction = (initial + delta).clamp(MIN_FRACTION, MAX_FRACTION);
+            if self.fraction() != fraction {
+                self.fraction = Some(fraction);
+                self.resized = true;
+            }
         } else {
             self.end_drag();
         }
@@ -30,6 +49,11 @@ impl PreviewState {
 
     pub(in crate::ui) fn end_drag(&mut self) {
         self.drag = None;
+    }
+
+    pub(in crate::ui) fn finish_drag(&mut self) -> bool {
+        self.end_drag();
+        std::mem::take(&mut self.resized)
     }
 }
 
@@ -54,9 +78,11 @@ impl DesktopView {
                 cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                     let preview = &mut view.history_details.preview;
                     if event.click_count >= 2 {
-                        preview.fraction = None;
-                        preview.end_drag();
-                        cx.notify();
+                        preview.finish_drag();
+                        if preview.fraction.take().is_some() {
+                            view.save_preferences();
+                            cx.notify();
+                        }
                     } else if let Some(height) = available_height.get() {
                         preview.drag = Some((event.position.y, height, fraction));
                     }

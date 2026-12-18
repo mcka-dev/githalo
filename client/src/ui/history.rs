@@ -1,4 +1,3 @@
-use githalo::i18n::is_zh;
 use githalo::tr;
 use githalo::tr_format;
 use std::cell::{Cell, Ref, RefCell};
@@ -16,7 +15,7 @@ use githalo::history::{
 };
 use githalo::i18n::{
     COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, CommitTimeFormat,
-    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
+    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT, is_zh,
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
@@ -1817,8 +1816,10 @@ impl DesktopView {
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count >= 2 {
-                        view.multi_commit_details_height = px(220.);
+                        view.multi_commit_details_height =
+                            px(f32::from(DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT));
                         view.multi_commit_details_drag = None;
+                        view.save_preferences();
                         cx.notify();
                     } else {
                         view.multi_commit_details_drag =
@@ -4333,6 +4334,13 @@ impl DesktopView {
 }
 
 impl HistoryDetails {
+    pub(super) fn new(preview_split: Option<u16>) -> Self {
+        Self {
+            preview: preview::PreviewState::new(preview_split),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn rehighlight_patch(&self) -> Option<(Rc<ParsedPatch>, DiffSyntaxJob)> {
         let patch = self.patch.clone()?;
         let job = patch.prepare_rehighlight()?;
