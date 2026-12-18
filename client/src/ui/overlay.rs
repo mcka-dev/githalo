@@ -1,7 +1,6 @@
 use githalo::i18n::LocalizedText;
 use githalo::tr;
 use githalo::tr_format;
-use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -162,6 +161,7 @@ pub(super) enum Overlay {
     Menu {
         kind: MenuKind,
         anchor: Point<Pixels>,
+        allow_native: bool,
     },
     Dialog(Dialog),
     Toolbar(ToolbarPicker),
@@ -256,14 +256,6 @@ pub(super) enum Dialog {
     },
 }
 
-thread_local! {
-    static MENU_HEIGHT_ACC: Cell<f32> = const { Cell::new(0.0) };
-}
-
-pub(super) fn record_menu_height(height: f32) {
-    MENU_HEIGHT_ACC.with(|acc| acc.set(acc.get() + height));
-}
-
 impl MenuKind {
     fn is_application_menu(&self) -> bool {
         #[cfg(windows)]
@@ -301,7 +293,22 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     }
 }
 
-/// Compute screen-space bounds for an independent floating popup menu window.
+fn menu_offset() -> Point<Pixels> {
+    point(px(2.), px(4.))
+}
+
+/// In-window context menus can let GPUI flip the measured panel around the cursor.
+pub(super) fn cursor_menu(position: Point<Pixels>) -> gpui::Anchored {
+    anchored()
+        .attach(
+            Bounds::new(position, Size::default()),
+            gpui::Anchor::BottomRight,
+        )
+        .offset(menu_offset())
+        .snap_to_window_with_margin(px(8.))
+}
+
+/// Compute screen-space bounds for both inline and floating menus.
 ///
 /// Unlike an in-window popover, the menu may freely extend beyond the main application window
 /// onto the desktop (matching Rebased / native macOS menus), and is only constrained by the
@@ -326,9 +333,10 @@ fn compute_popup_menu_bounds(
     let vis_right = display_visible.origin.x + display_visible.size.width - margin;
     let vis_bottom = display_visible.origin.y + display_visible.size.height - margin;
 
-    let mut x = cursor_x + px(2.);
+    let gap = menu_offset();
+    let mut x = cursor_x + gap.x;
     if x + win_w > vis_right {
-        let flipped = cursor_x - win_w - px(2.);
+        let flipped = cursor_x - win_w - gap.x;
         if flipped >= vis_left {
             x = flipped;
         } else {
@@ -336,9 +344,9 @@ fn compute_popup_menu_bounds(
         }
     }
 
-    let mut y = cursor_y + px(4.);
+    let mut y = cursor_y + gap.y;
     if y + win_h > vis_bottom {
-        let above = cursor_y - win_h - px(4.);
+        let above = cursor_y - win_h - gap.y;
         if above >= vis_top {
             y = above;
         } else {
@@ -346,7 +354,7 @@ fn compute_popup_menu_bounds(
         }
     }
 
-    Bounds::new(point(x, y), size(win_w, win_h))
+    Bounds::new(point(x.max(vis_left), y.max(vis_top)), size(win_w, win_h))
 }
 
 fn menu_fits_in_parent_window(
@@ -888,21 +896,6 @@ impl DesktopView {
         });
     }
 
-    fn measure_menu_size(&mut self, kind: &MenuKind, cx: &mut Context<Self>) -> Size<Pixels> {
-        MENU_HEIGHT_ACC.with(|acc| acc.set(0.0));
-        let _ = self.menu_items(kind, cx);
-        let raw_h = MENU_HEIGHT_ACC.with(Cell::get);
-        let scale = (self.ui_scale as f32 / 100.0).max(0.9);
-        // Add container padding (8px) + border (2px) + subtle breathing margin (4px).
-        let height = if raw_h > 0.0 {
-            raw_h * scale.max(1.0) + 14.0
-        } else {
-            48.0
-        };
-        let width = menu_width_px(kind) * scale.max(1.0);
-        size(px(width), px(height))
-    }
-
     // Probe once per menu, never while measuring or drawing it. The cells
     // belong to that particular menu instance, even in a native popup.
     fn check_menu_paths(&self, kind: &MenuKind, cx: &mut Context<Self>) {
@@ -965,46 +958,36 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let main_handle = window.window_handle();
-        self.main_window = Some(main_handle);
+        self.main_window = Some(window.window_handle());
         self.remember_focus(window, cx);
-        if kind.is_application_menu() {
-            // Keep the menu bar and its dropdown in the same window for pointer tracking.
-            self.open_menu_overlay(kind, anchor, window, cx);
+        if !kind.is_application_menu() {
+            self.check_menu_paths(&kind, cx);
+        }
+        self.open_menu_overlay(kind, anchor, window, cx);
+    }
+
+    fn open_native_menu(
+        &mut self,
+        popup_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.overlay,
+            Some(Overlay::Menu {
+                allow_native: true,
+                ..
+            })
+        ) {
             return;
         }
-        if matches!(self.overlay, Some(Overlay::Menu { .. })) {
-            self.overlay = None;
-            cx.notify();
-        }
-
-        self.check_menu_paths(&kind, cx);
-        let menu_size = self.measure_menu_size(&kind, cx);
-        let parent_bounds = window.bounds();
-        let viewport = window.viewport_size();
-        let display = window.display(cx);
-        let display_id = display.as_ref().map(|d| d.id());
-        let display_visible = display
-            .as_ref()
-            .map(|d| d.visible_bounds())
-            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
-        let popup_bounds =
-            compute_popup_menu_bounds(parent_bounds.origin, anchor, menu_size, display_visible);
-
-        if menu_fits_in_parent_window(parent_bounds.origin, viewport, popup_bounds) {
-            let local_anchor = popup_bounds.origin - parent_bounds.origin;
-            self.open_menu_overlay(kind, local_anchor, window, cx);
+        let Some(Overlay::Menu { kind, anchor, .. }) = self.overlay.take() else {
             return;
-        }
-
-        // Immediately hide any previously visible popup with zero fade-out before opening/moving.
-        #[cfg(target_os = "macos")]
-        if let Some(raw) = self.popup_ns_window {
-            mac_popup::hide_window(raw);
-        }
-        #[cfg(not(target_os = "macos"))]
-        self.close_popup_menu(cx);
-
+        };
+        let main_handle = window.window_handle();
+        let display_id = window.display(cx).map(|d| d.id());
+        self.popup_menu_anchor = anchor;
+        cx.notify();
         let seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_seq = seq;
         self.popup_menu_visible = true;
@@ -1131,7 +1114,8 @@ impl DesktopView {
                                     view.popup_menu_visible = false;
                                     view.overlay = Some(Overlay::Menu {
                                         kind,
-                                        anchor: anchor + point(px(1.), px(9.)),
+                                        anchor,
+                                        allow_native: false,
                                     });
                                     view.overlay_focus.focus(main_window, cx);
                                     cx.notify();
@@ -1152,70 +1136,35 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.popup_menu_visible {
-            self.close_popup_menu(cx);
-        }
-        self.overlay = Some(Overlay::Menu { kind, anchor });
+        self.close_popup_menu(cx);
+        self.overlay = Some(Overlay::Menu {
+            kind,
+            anchor,
+            allow_native: true,
+        });
         self.overlay_focus.focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn replace_menu(&mut self, kind: MenuKind, cx: &mut Context<Self>) {
         if self.popup_menu_visible
-            && let Some(handle) = self.popup_menu
+            && let Some(main) = self.main_window
         {
-            let next_size = self.measure_menu_size(&kind, cx);
-            let next_kind = kind;
-            #[cfg(target_os = "macos")]
-            let raw_ns = self.popup_ns_window;
+            // A replacement may have a different size and fit back inside the parent.
+            let seq = self.popup_menu_seq;
+            let entity = cx.weak_entity();
             cx.defer(move |cx| {
-                let mut resized_bounds: Option<Bounds<Pixels>> = None;
-                let _ = handle.update(cx, |popup, window, cx| {
-                    popup.kind = next_kind;
-                    popup.scroll.set_offset(point(px(0.), px(0.)));
-                    let cur = window.bounds();
-                    let display_visible = window
-                        .display(cx)
-                        .map(|d| d.visible_bounds())
-                        .unwrap_or_else(|| {
-                            Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))
-                        });
-                    let max_w = (display_visible.size.width - px(16.)).max(px(160.));
-                    let max_h = (display_visible.size.height - px(24.)).max(px(120.));
-                    let next_w = next_size.width.min(max_w);
-                    let next_h = next_size.height.min(max_h);
-                    let clamped_x = cur
-                        .origin
-                        .x
-                        .min(
-                            display_visible.origin.x + display_visible.size.width - px(8.) - next_w,
-                        )
-                        .max(display_visible.origin.x + px(8.));
-                    let clamped_y = cur
-                        .origin
-                        .y
-                        .min(
-                            display_visible.origin.y + display_visible.size.height
-                                - px(8.)
-                                - next_h,
-                        )
-                        .max(display_visible.origin.y + px(8.));
-                    resized_bounds = Some(Bounds::new(
-                        point(clamped_x, clamped_y),
-                        size(next_w, next_h),
-                    ));
-                    #[cfg(not(target_os = "macos"))]
-                    window.resize(size(next_w, next_h));
-                    cx.notify();
+                let _ = main.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |view, cx| {
+                        if view.popup_menu_visible && view.popup_menu_seq == seq {
+                            window.activate_window();
+                            view.open_menu_overlay(kind, view.popup_menu_anchor, window, cx);
+                        }
+                    });
                 });
-                #[cfg(target_os = "macos")]
-                if let (Some(raw), Some(bounds)) = (raw_ns, resized_bounds) {
-                    mac_popup::reposition_and_show(raw, bounds);
-                }
             });
-            return;
-        }
-        if let Some(Overlay::Menu { kind: current, .. }) = &mut self.overlay {
+        } else if let Some(Overlay::Menu { kind: current, .. }) = &mut self.overlay {
+            self.popup_menu_seq = self.popup_menu_seq.wrapping_add(1);
             *current = kind;
             cx.notify();
         }
@@ -1516,6 +1465,56 @@ impl DesktopView {
         self.dispatch(action, cx);
     }
 
+    // Measure once during prepaint, so the exact same rows, padding and font sizes
+    // determine both the popup's position and what gets painted.
+    fn position_menu(
+        &self,
+        mut panel: AnyElement,
+        anchor: Point<Pixels>,
+        display: Option<Bounds<Pixels>>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let seq = self.popup_menu_seq;
+        let entity = cx.weak_entity();
+        gpui::canvas(
+            move |_, window, cx| {
+                let parent = window.bounds().origin;
+                let viewport = window.viewport_size();
+                let limits = display.unwrap_or_else(|| Bounds::new(parent, viewport));
+                let measured = panel.layout_as_root(
+                    size(
+                        gpui::AvailableSpace::MaxContent,
+                        gpui::AvailableSpace::MaxContent,
+                    ),
+                    window,
+                    cx,
+                );
+                let bounds = compute_popup_menu_bounds(parent, anchor, measured, limits);
+                if display.is_some() && !menu_fits_in_parent_window(parent, viewport, bounds) {
+                    // A dismissed or replaced menu must not reappear after this frame.
+                    window.defer(cx, move |window, cx| {
+                        let _ = entity.update(cx, |view, cx| {
+                            if view.popup_menu_seq == seq {
+                                view.open_native_menu(bounds, window, cx);
+                            }
+                        });
+                    });
+                    return None;
+                }
+                panel.prepaint_at(bounds.origin - parent, window, cx);
+                Some(panel)
+            },
+            |_, panel, window, cx| {
+                if let Some(mut panel) = panel {
+                    panel.paint(window, cx);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
     pub(super) fn render_overlay(
         &self,
         window: &Window,
@@ -1540,72 +1539,80 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
-            Overlay::Menu { kind, anchor } => {
+            Overlay::Menu {
+                kind,
+                anchor,
+                allow_native,
+            } => {
                 let items = self.menu_items(kind, cx);
                 let scale = (self.ui_scale as f32 / 100.0).max(1.0);
                 let application_dropdown =
                     kind.is_application_menu() && self.fullscreen_diff.is_none();
-                let height_inset = if application_dropdown {
+                let viewport = window.viewport_size();
+                let parent = window.bounds().origin;
+                let visible = if *allow_native && !kind.is_application_menu() {
+                    window.display(cx).map(|d| d.visible_bounds())
+                } else {
+                    None
+                };
+                let limits = visible.unwrap_or_else(|| Bounds::new(parent, viewport));
+                let inset = if application_dropdown {
                     super::workflow::APPLICATION_BAR_HEIGHT + px(16.)
                 } else {
-                    px(24.)
+                    px(16.)
                 };
+                let width =
+                    px(menu_width_px(kind) * scale).min((limits.size.width - px(16.)).max(px(1.)));
                 let panel = menu_panel(
                     "popup-menu",
-                    px(menu_width_px(kind) * scale),
-                    window.viewport_size().height - height_inset,
+                    width,
+                    (limits.size.height - inset).max(px(1.)),
                 );
+                #[cfg(all(test, windows))]
+                let panel = panel.track_scroll(&self.test_menu_scroll);
                 #[cfg(windows)]
                 let panel = panel.when(kind.is_application_menu(), |panel| {
                     panel.on_scroll(cx.listener(|view, _, window, cx| {
                         view.close_application_submenu(window, cx);
                     }))
                 });
+                let panel = panel
+                    .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, w, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => view.advance_focus(event.keystroke.key == "up", w, cx),
+                            #[cfg(windows)]
+                            "left" if view.close_application_submenu(w, cx) => {}
+                            #[cfg(windows)]
+                            "left" | "right" => {
+                                view.step_main_menu(event.keystroke.key == "right", w, cx);
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .track_focus(&self.overlay_focus)
+                    .children(items)
+                    .with_animation(
+                        "menu-enter",
+                        gpui::Animation::new(Duration::from_millis(85)),
+                        |menu, delta| menu.opacity(0.82 + 0.18 * delta),
+                    );
+                let panel = if kind.is_application_menu() {
+                    anchored()
+                        .position(*anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(panel)
+                        .into_any_element()
+                } else {
+                    self.position_menu(panel.into_any_element(), *anchor, visible, cx)
+                };
                 let menu = div()
                     .absolute()
                     .inset_0()
                     .child(backdrop.when(application_dropdown, |backdrop| {
                         backdrop.top(super::workflow::APPLICATION_BAR_HEIGHT)
                     }))
-                    .child(
-                        anchored()
-                            .position(*anchor)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(
-                                panel
-                                    .on_key_down(cx.listener(
-                                        |view, event: &gpui::KeyDownEvent, w, cx| {
-                                            match event.keystroke.key.as_str() {
-                                                "up" | "down" => view.advance_focus(
-                                                    event.keystroke.key == "up",
-                                                    w,
-                                                    cx,
-                                                ),
-                                                #[cfg(windows)]
-                                                "left" if view.close_application_submenu(w, cx) => {
-                                                }
-                                                #[cfg(windows)]
-                                                "left" | "right" => {
-                                                    view.step_main_menu(
-                                                        event.keystroke.key == "right",
-                                                        w,
-                                                        cx,
-                                                    );
-                                                }
-                                                _ => return,
-                                            }
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                    .track_focus(&self.overlay_focus)
-                                    .children(items)
-                                    .with_animation(
-                                        "menu-enter",
-                                        gpui::Animation::new(Duration::from_millis(85)),
-                                        |menu, delta| menu.opacity(0.82 + 0.18 * delta),
-                                    ),
-                            ),
-                    );
+                    .child(panel);
                 #[cfg(windows)]
                 let menu = menu.children(self.render_application_submenu(kind, window, cx));
                 menu.into_any_element()
@@ -3259,7 +3266,11 @@ impl DesktopView {
     }
 }
 
-pub(super) fn menu_panel(id: &'static str, width: Pixels, height: Pixels) -> gpui::Stateful<gpui::Div> {
+pub(super) fn menu_panel(
+    id: &'static str,
+    width: Pixels,
+    height: Pixels,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(Role::Menu)
@@ -3284,7 +3295,6 @@ pub(super) fn menu_item(
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
 ) -> AnyElement {
     let label = label.into();
-    record_menu_height(if subtitle.is_some() { 42.0 } else { 27.0 });
     let run = Rc::new(run);
     div()
         .id(id)
@@ -3328,7 +3338,6 @@ fn add_worktree(group: Option<GroupId>, cx: &mut Context<DesktopView>) -> AnyEle
 }
 
 pub(super) fn menu_rule() -> AnyElement {
-    record_menu_height(7.0);
     div()
         .my(px(3.))
         .mx(px(4.))
@@ -3487,7 +3496,8 @@ mod tests {
         use std::sync::Mutex;
         use std::time::Duration;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow,
+            GUITHREADINFO, GW_ENABLEDPOPUP, GW_OWNER, GetClassNameW, GetGUIThreadInfo, GetWindow,
+            IsWindowVisible,
         };
 
         let profile = tempfile::tempdir().unwrap();
@@ -3533,7 +3543,15 @@ mod tests {
                             .update(cx, |_, window, _| window.activate_window())
                             .unwrap();
                         background.timer(Duration::from_millis(300)).await;
-                        let main_hwnd = unsafe { GetForegroundWindow() } as usize;
+                        // Another process may own the foreground between test windows.
+                        let mut info = GUITHREADINFO {
+                            cbSize: size_of::<GUITHREADINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                        assert_ne!(unsafe { GetGUIThreadInfo(thread, &mut info) }, 0);
+                        let main_hwnd = info.hwndActive as usize;
+                        assert_ne!(main_hwnd, 0);
                         handle
                             .update(cx, |view, window, cx| {
                                 let x = if floating {
@@ -3571,23 +3589,24 @@ mod tests {
                         let prompt_pending = handle
                             .update(cx, |view, _, _| view.path_prompt_open)
                             .unwrap();
-                        let foreground = unsafe { GetForegroundWindow() };
-                        let owner = unsafe { GetWindow(foreground, GW_OWNER) } as usize;
+                        let dialog = unsafe { GetWindow(main_hwnd as _, GW_ENABLEDPOPUP) };
+                        let owner = unsafe { GetWindow(dialog, GW_OWNER) } as usize;
                         let mut class = [0u16; 32];
                         let class_len = unsafe {
-                            GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32)
+                            GetClassNameW(dialog, class.as_mut_ptr(), class.len() as i32)
                         } as usize;
                         let is_native_dialog =
                             String::from_utf16_lossy(&class[..class_len]) == "#32770";
                         eprintln!(
-                            "{label}: menu_ready={menu_was_ready}, pending={prompt_pending}, class={}, main={main_hwnd:#x}, foreground={:#x}, owner={owner:#x}",
+                            "{label}: menu_ready={menu_was_ready}, pending={prompt_pending}, class={}, main={main_hwnd:#x}, dialog={:#x}, owner={owner:#x}",
                             String::from_utf16_lossy(&class[..class_len]),
-                            foreground as usize,
+                            dialog as usize,
                         );
                         recorded.lock().unwrap().push((
                             label,
                             menu_was_ready,
-                            prompt_pending && is_native_dialog && owner == main_hwnd,
+                            prompt_pending && is_native_dialog && owner == main_hwnd
+                                && unsafe { IsWindowVisible(dialog) } != 0,
                         ));
                         // Closing our test owner also cancels its native dialog.
                         handle
@@ -3620,6 +3639,32 @@ mod tests {
                 "{label}: native picker lost its main-window owner"
             );
         }
+    }
+
+    #[test]
+    fn flipped_menus_keep_the_cursor_gap_for_different_layout_sizes() {
+        let display = Bounds::new(point(px(-1920.), px(25.)), size(px(1920.), px(1055.)));
+        let parent = point(px(-1600.), px(40.));
+        let cursor = point(px(1580.), px(1000.));
+        for h in [126., 360.5, 691., 950.] {
+            let measured = size(px(352.), px(h));
+            let bounds = compute_popup_menu_bounds(parent, cursor, measured, display);
+            assert_eq!(bounds.size, measured);
+            assert_eq!(bounds.right(), parent.x + cursor.x - px(2.));
+            assert_eq!(bounds.bottom(), parent.y + cursor.y - px(4.));
+        }
+    }
+
+    #[test]
+    fn oversized_menus_stay_inside_the_visible_area() {
+        let visible = Bounds::new(point(px(12.), px(40.)), size(px(640.), px(480.)));
+        let bounds = compute_popup_menu_bounds(
+            visible.origin,
+            point(px(310.), px(70.)),
+            size(px(800.), px(1400.)),
+            visible,
+        );
+        assert_eq!(bounds, visible.inset(px(8.)));
     }
 
     #[test]

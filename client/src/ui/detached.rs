@@ -1225,30 +1225,27 @@ impl Render for Inspector {
         }))
         .when_some(self.popup.as_ref(), |root, (point, _)| {
             root.child(
-                gpui::anchored()
-                    .position(*point)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .id("inspect-copy-popup")
-                            .occlude()
-                            .bg(rgb(theme().popup))
-                            .p(px(4.))
-                            .on_mouse_down_out(cx.listener(|v, _, _, cx| {
-                                v.popup = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                text_button("inspect-copy", tr!(COMMON_COPY), false).on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        if let Some((_, text)) = v.popup.take() {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                            cx.notify();
-                                        }
-                                    }),
-                                ),
+                super::overlay::cursor_menu(*point).child(
+                    div()
+                        .id("inspect-copy-popup")
+                        .occlude()
+                        .bg(rgb(theme().popup))
+                        .p(px(4.))
+                        .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                            v.popup = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            text_button("inspect-copy", tr!(COMMON_COPY), false).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    if let Some((_, text)) = v.popup.take() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        cx.notify();
+                                    }
+                                }),
                             ),
-                    ),
+                        ),
+                ),
             )
         })
     }

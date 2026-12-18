@@ -380,6 +380,13 @@ pub(super) fn with_menu<T: MenuHost>(
         cx.stop_propagation();
         cx.notify();
     }));
+    let placement = if popup.section.is_some() {
+        gpui::anchored()
+            .position(popup.position)
+            .snap_to_window_with_margin(px(4.))
+    } else {
+        super::overlay::cursor_menu(popup.position)
+    };
     let files = matches!(popup.items.first(), Some(Changed(_)));
     let mut menu = div()
         .id("window-popup")
@@ -450,12 +457,7 @@ pub(super) fn with_menu<T: MenuHost>(
                         }),
                     ),
             )
-            .child(
-                gpui::anchored()
-                    .position(popup.position)
-                    .snap_to_window_with_margin(px(4.))
-                    .child(menu),
-            ),
+            .child(placement.child(menu)),
     ))
 }
 

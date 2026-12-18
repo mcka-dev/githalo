@@ -1,9 +1,9 @@
 use super::components::{ButtonFeedback, theme};
-use super::overlay::{menu_panel, menu_rule};
+use super::overlay::{cursor_menu, menu_panel, menu_rule};
 use githalo::tr;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Focusable, KeyBinding, Pixels, Point, Role, Stateful,
-    Subscription, Window, actions, anchored, deferred, div, prelude::*, px, rgb,
+    Subscription, Window, actions, deferred, div, prelude::*, px, rgb,
 };
 
 actions!(
@@ -250,14 +250,9 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
             );
         }
         Some(
-            deferred(
-                anchored()
-                    .position(menu.position)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(panel),
-            )
-            .with_priority(3)
-            .into_any_element(),
+            deferred(cursor_menu(menu.position).child(panel))
+                .with_priority(3)
+                .into_any_element(),
         )
     }
 }

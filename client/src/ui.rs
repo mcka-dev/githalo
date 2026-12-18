@@ -392,6 +392,9 @@ pub struct DesktopView {
     menu_button_bounds: Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_visible: bool,
+    popup_menu_anchor: Point<Pixels>,
+    #[cfg(all(test, windows))]
+    test_menu_scroll: gpui::ScrollHandle,
     popup_menu_seq: u64,
     #[cfg(target_os = "macos")]
     popup_ns_window: Option<usize>,
@@ -814,6 +817,9 @@ impl DesktopView {
             menu_button_bounds: Default::default(),
             popup_menu: None,
             popup_menu_visible: false,
+            popup_menu_anchor: Point::default(),
+            #[cfg(all(test, windows))]
+            test_menu_scroll: gpui::ScrollHandle::new(),
             popup_menu_seq: 0,
             #[cfg(target_os = "macos")]
             popup_ns_window: None,
