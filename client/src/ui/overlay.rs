@@ -251,6 +251,19 @@ pub(super) fn record_menu_height(height: f32) {
     MENU_HEIGHT_ACC.with(|acc| acc.set(acc.get() + height));
 }
 
+impl MenuKind {
+    fn is_application_menu(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Application(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         #[cfg(windows)]
@@ -942,6 +955,11 @@ impl DesktopView {
         let main_handle = window.window_handle();
         self.main_window = Some(main_handle);
         self.remember_focus(window, cx);
+        if kind.is_application_menu() {
+            // Keep the menu bar and its dropdown in the same window for pointer tracking.
+            self.open_menu_overlay(kind, anchor + point(px(2.), px(4.)), window, cx);
+            return;
+        }
         if matches!(self.overlay, Some(Overlay::Menu { .. })) {
             self.overlay = None;
             cx.notify();
@@ -961,16 +979,8 @@ impl DesktopView {
             compute_popup_menu_bounds(parent_bounds.origin, anchor, menu_size, display_visible);
 
         if menu_fits_in_parent_window(parent_bounds.origin, viewport, popup_bounds) {
-            if self.popup_menu_visible {
-                self.close_popup_menu(cx);
-            }
             let local_anchor = popup_bounds.origin - parent_bounds.origin;
-            self.overlay = Some(Overlay::Menu {
-                kind,
-                anchor: local_anchor,
-            });
-            self.overlay_focus.focus(window, cx);
-            cx.notify();
+            self.open_menu_overlay(kind, local_anchor, window, cx);
             return;
         }
 
@@ -1120,6 +1130,21 @@ impl DesktopView {
             })
             .detach();
         });
+    }
+
+    fn open_menu_overlay(
+        &mut self,
+        kind: MenuKind,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popup_menu_visible {
+            self.close_popup_menu(cx);
+        }
+        self.overlay = Some(Overlay::Menu { kind, anchor });
+        self.overlay_focus.focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn replace_menu(&mut self, kind: MenuKind, cx: &mut Context<Self>) {
@@ -1497,10 +1522,19 @@ impl DesktopView {
             Overlay::Menu { kind, anchor } => {
                 let items = self.menu_items(kind, cx);
                 let scale = (self.ui_scale as f32 / 100.0).max(1.0);
+                let application_dropdown =
+                    kind.is_application_menu() && self.fullscreen_diff.is_none();
+                let height_inset = if application_dropdown {
+                    super::workflow::APPLICATION_BAR_HEIGHT + px(16.)
+                } else {
+                    px(24.)
+                };
                 div()
                     .absolute()
                     .inset_0()
-                    .child(backdrop)
+                    .child(backdrop.when(application_dropdown, |backdrop| {
+                        backdrop.top(super::workflow::APPLICATION_BAR_HEIGHT)
+                    }))
                     .child(
                         anchored()
                             .position(*anchor)
@@ -1532,7 +1566,7 @@ impl DesktopView {
                                     .tab_group()
                                     .occlude()
                                     .w(px(menu_width_px(kind) * scale))
-                                    .max_h(window.viewport_size().height - px(24.))
+                                    .max_h(window.viewport_size().height - height_inset)
                                     .overflow_y_scroll()
                                     .p(px(4.))
                                     .bg(rgb(theme().popup))
