@@ -34,6 +34,7 @@ macro_rules! primary_keystroke {
 
 mod admin;
 mod app_menu;
+mod avatars;
 mod branches;
 mod change_menu;
 mod cherry_pick;
@@ -462,6 +463,7 @@ pub struct DesktopView {
     commit_time_format: CommitTimeFormat,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
+    pub(super) use_gravatar: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) commit_details_bottom_height: Pixels,
     pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
@@ -593,6 +595,7 @@ impl DesktopView {
         startup_proxy: Option<githalo::proxy::ProxySettingsUpdate<'static>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        avatars::set_enabled(prefs.use_gravatar, cx);
         let startup_proxy = startup_proxy.map(|update| {
             (
                 update,
@@ -906,6 +909,7 @@ impl DesktopView {
             commit_time_format: prefs.commit_time_format,
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
+            use_gravatar: prefs.use_gravatar,
             commit_details_position: prefs.commit_details_position,
             commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
                 prefs.commit_details_bottom_height,
@@ -1094,6 +1098,7 @@ impl DesktopView {
             pull_strategy: self.default_pull_strategy,
             commit_time_format: self.commit_time_format,
             show_commit_details: self.show_commit_details,
+            use_gravatar: self.use_gravatar,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
             commit_details_bottom_height: normalize_commit_details_bottom_height(

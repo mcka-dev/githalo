@@ -38,6 +38,12 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
 
+### Author photos
+
+GitHalo shows initials by default. To load photos, enable **Edit → Preferences → Workspace & Layout → Panels & Commit Log → Show author photos from Gravatar**. This applies immediately to the main and separate Log Graph windows, Journal, commit details and file history.
+
+GitHalo uses the system `curl` to request photos over HTTPS. Gravatar receives a SHA-256 hash of the author's trimmed, lowercase email address and the requesting IP address. If no photo is available, GitHalo keeps the initials. Disabling the option cancels pending requests and clears the in-memory photo cache.
+
 ### Using the separate Log Graph window
 
 Open **Window → Open Log Window**. Press **F10** or click a menu heading, then move the pointer across headings to switch menus. Use the arrow keys to navigate, **Enter** to run a command, and **Esc** to dismiss the menu.

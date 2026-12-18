@@ -825,6 +825,7 @@ impl Checkout {
             date: next()?,
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
+            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
             refs: Vec::new(),
             is_unpushed: false,
         })
@@ -874,6 +875,7 @@ impl Checkout {
                 date: next()?,
                 timestamp: next()?.trim().parse::<i64>().ok(),
                 subject: next()?,
+                gravatar: crate::gravatar::GravatarId::from_email(&next()?),
                 refs: Vec::new(),
                 is_unpushed: false,
             });

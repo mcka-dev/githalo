@@ -502,6 +502,7 @@ mod tests {
                     oid: id.to_string(),
                     parents: Vec::new(),
                     author: String::new(),
+                    gravatar: None,
                     subject: String::new(),
                     date: String::new(),
                     timestamp: None,

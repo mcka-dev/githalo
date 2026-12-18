@@ -222,33 +222,6 @@ fn format_blame_display_line(raw: &str) -> String {
     expanded
 }
 
-fn blame_author_initials(name: &str) -> String {
-    let parts: Vec<&str> = name.split_whitespace().filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 {
-        let mut s = String::new();
-        if let Some(c) = parts[0].chars().next() {
-            s.extend(c.to_uppercase());
-        }
-        if let Some(c) = parts[parts.len() - 1].chars().next() {
-            s.extend(c.to_uppercase());
-        }
-        s
-    } else {
-        name.chars()
-            .take(2)
-            .flat_map(|c| c.to_uppercase())
-            .collect()
-    }
-}
-
-fn blame_avatar_color(name: &str) -> u32 {
-    let palette = theme().avatar_palette;
-    let hash = name.bytes().fold(5381usize, |acc, b| {
-        acc.wrapping_mul(33).wrapping_add(b as usize)
-    });
-    palette[hash % palette.len()]
-}
-
 type InspectFilterResult = (
     Option<usize>,
     Option<Rc<Vec<usize>>>,
@@ -2193,9 +2166,6 @@ impl DesktopView {
                                     let c = commits_arc.commits.get(raw_idx)?;
                                     let short = c.oid.get(..8).unwrap_or(&c.oid).to_owned();
                                     let is_selected = (filtering && current == visible_idx) || list_selected.as_deref() == Some(c.oid.as_str());
-                                    let avatar_bg = blame_avatar_color(&c.author);
-                                    let initials = blame_author_initials(&c.author);
-
                                     let sel_oid = c.oid.clone();
                                     let sel_view = weak_view.clone();
                                     let jump_oid = c.oid.clone();
@@ -2240,20 +2210,7 @@ impl DesktopView {
                                                     }
                                                 });
                                             })
-                                            .child(
-                                                div()
-                                                    .size(px(22.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(999.))
-                                                    .bg(rgb(avatar_bg))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(10.))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(t.avatar_fg))
-                                                    .child(initials),
-                                            )
+                                            .child(super::history::author_avatar(c, 22.))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -7130,6 +7087,20 @@ impl DesktopView {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.set_commit_time_format(format, cx);
                                     }))
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "settings-use-gravatar",
+                            tr!(SETTINGS_USE_GRAVATAR),
+                            tr!(SETTINGS_USE_GRAVATAR_HINT),
+                            None,
+                            self.use_gravatar,
+                            true,
+                            cx.listener(|view, _, _, cx| {
+                                view.use_gravatar = !view.use_gravatar;
+                                super::avatars::set_enabled(view.use_gravatar, cx);
+                                view.save_preferences();
+                                cx.notify();
                             }),
                         ))
                         .child(settings_toggle_row(

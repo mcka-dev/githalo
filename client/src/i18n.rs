@@ -493,6 +493,7 @@ pub struct AppPreferences {
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
     pub show_commit_details: bool,
+    pub use_gravatar: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
     pub commit_details_position: CommitDetailsPosition,
@@ -610,6 +611,7 @@ impl Default for AppPreferences {
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
             show_commit_details: true,
+            use_gravatar: false,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
@@ -756,6 +758,7 @@ impl AppPreferences {
                     prefs.commit_time_format = CommitTimeFormat::from_key(value)
                 }
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
+                "use_gravatar" => prefs.use_gravatar = value.trim().eq_ignore_ascii_case("true"),
                 "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
                 "commit_details_position" => {
                     prefs.commit_details_position = CommitDetailsPosition::from_key(value);
@@ -1028,7 +1031,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -1045,6 +1048,7 @@ impl AppPreferences {
             pull_key,
             self.commit_time_format.as_key(),
             self.show_commit_details,
+            self.use_gravatar,
             self.commit_refs_expanded,
             self.commit_details_position.as_key(),
             normalize_commit_details_bottom_height(self.commit_details_bottom_height),
@@ -1350,6 +1354,9 @@ mod tests {
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
+        assert!(!legacy.use_gravatar);
+        fs::write(&path, "use_gravatar=invalid\n").unwrap();
+        assert!(!AppPreferences::load(&path).use_gravatar);
         assert!(legacy.commit_refs_expanded);
         assert!(legacy.prioritize_changed_children);
         assert!(legacy.sidebar_group_order.is_empty());
@@ -1401,6 +1408,7 @@ mod tests {
             pull_strategy: PullStrategy::Rebase,
             commit_time_format: CommitTimeFormat::Absolute,
             show_commit_details: false,
+            use_gravatar: true,
             commit_refs_expanded: false,
             commit_details_position: CommitDetailsPosition::Bottom,
             commit_details_bottom_height: 412,
