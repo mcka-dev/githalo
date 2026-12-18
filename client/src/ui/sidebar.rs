@@ -1121,6 +1121,12 @@ impl DesktopView {
                 .h(rems(1.5))
                 .px(rems(if tight { 0.28 } else { 0.48 }))
                 .rounded(px(5.))
+                .border_1()
+                .border_color(if active {
+                    rgb(t.brand_border).into()
+                } else {
+                    transparent_black()
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1130,8 +1136,7 @@ impl DesktopView {
                 } else {
                     theme().panel
                 }))
-                .text_color(rgb(if active { theme().text } else { theme().muted }))
-                .when(active, |t| t.font_weight(FontWeight::MEDIUM))
+                .text_color(rgb(if active { t.brand_text } else { t.muted }))
                 .hover(move |s| {
                     s.bg(rgb(if active {
                         theme().select_soft
@@ -1140,7 +1145,7 @@ impl DesktopView {
                     }))
                     .text_color(rgb(theme().text))
                 })
-                .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
+                .focus_visible(|s| s.border_color(rgb(theme().brand)))
                 .when_some(tip, |tab, text| {
                     let tip_text = text.clone();
                     tab.tooltip(tooltip(tip_text)).on_hover(cx.listener(
@@ -1148,11 +1153,6 @@ impl DesktopView {
                             view.set_hovered_hint(hovered.then(|| text.clone()), cx);
                         },
                     ))
-                })
-                .when(active, |b| {
-                    b.border_1()
-                        .border_color(rgb(theme().brand_border))
-                        .text_color(rgb(theme().brand_text))
                 })
                 .when(!tight && target == Panel::ProjectFiles, |b| {
                     b.child(icon(Icon::Folder, theme().muted))
