@@ -1483,6 +1483,7 @@ log-filters-author-branch-after-before = Filters: author:, branch:, after:, befo
 log-focus-only-commit = Focus only this commit
 log-full-file-context-unavailable-non-contiguous-combined-commits = Full-file context is unavailable for non-contiguous combined commits
 log-graph = Graph
+log-no-file-commits = No commits changed this file
 log-hide = Hide
 log-history = History
 log-history-blame = History / Blame

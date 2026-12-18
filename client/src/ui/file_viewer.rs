@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use super::code_editor::{CodeEditor, EditorEvent};
+use super::commands::FILE_LOG_SHORTCUT;
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
@@ -2502,6 +2503,29 @@ impl DesktopView {
     }
 
     /// Context menu for files and folders in the Project Files sidebar.
+    pub(super) fn open_selected_project_file_log(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.panel != Panel::ProjectFiles || self.overlay.is_some() {
+            return;
+        }
+        let path = if self.file_search_ui.active() {
+            self.selected_search_hit(cx).map(|(_, hit)| hit.path)
+        } else {
+            self.file_viewer_ui
+                .selected_tree_path
+                .as_ref()
+                .filter(|path| {
+                    self.workspace
+                        .tree
+                        .iter()
+                        .any(|entry| !entry.is_dir && &entry.path == *path)
+                })
+                .cloned()
+        };
+        if let Some(path) = path {
+            self.open_file_log(path, cx);
+        }
+    }
+
     pub(super) fn project_entry_menu_items(
         &self,
         target: &ProjectEntryMenuTarget,
@@ -2515,6 +2539,8 @@ impl DesktopView {
             ProjectEntryMenuTarget::File(path)
             | ProjectEntryMenuTarget::SearchFile { path, .. } => {
                 let open = target.clone();
+                let log_path = path.clone();
+                let log_repo = repo.clone();
                 let p_hist = path.clone();
                 let blame = target.clone();
                 let p_new_file = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -2551,6 +2577,18 @@ impl DesktopView {
                     ));
                 }
                 items.push(menu_rule());
+                items.push(super::branches::menu_item_shortcut(
+                    "pf-log",
+                    tr!(WORKFLOW_HISTORY),
+                    FILE_LOG_SHORTCUT,
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        if view.active_worktree() == Some(&log_repo) {
+                            view.open_file_log(log_path.clone(), cx);
+                        }
+                    },
+                ));
                 items.push(menu_item(
                     "pf-history",
                     tr!(EDITOR_SHOW_FILE_HISTORY_EDITOR),

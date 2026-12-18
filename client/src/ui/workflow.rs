@@ -2,7 +2,14 @@ use super::commands::{Command, Invoke};
 use super::*;
 actions!(
     workflow,
-    [FocusDiffSearch, FindNext, NextFile, PreviousFile, FilePopup]
+    [
+        FocusDiffSearch,
+        FindNext,
+        NextFile,
+        PreviousFile,
+        FilePopup,
+        OpenProjectFileLog
+    ]
 );
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
@@ -27,6 +34,12 @@ fn bindings() -> Vec<KeyBinding> {
             original,
         ),
         KeyBinding::new(primary_keystroke!("l"), FocusSearch, original),
+        KeyBinding::new("ctrl-l", OpenProjectFileLog, Some("ProjectFileTree")),
+        KeyBinding::new(
+            "ctrl-l",
+            OpenProjectFileLog,
+            Some("ProjectSearch > TextField"),
+        ),
         KeyBinding::new(
             primary_keystroke!("d"),
             ShowSelectedDiff,

@@ -4,6 +4,8 @@ use githalo::staging::{ChangeKind, ChangesSnapshot, DiffSide, FileChange};
 use gpui::SharedString;
 use std::sync::Arc;
 
+pub(super) const FILE_LOG_SHORTCUT: &str = "Ctrl+L";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     Pull,
@@ -84,7 +86,7 @@ impl Command {
             SaveStash => (tr!(WORKFLOW_STASH), Icon::Shelve, ""),
             ApplyStash => (tr!(WORKFLOW_APPLY), Icon::Stack, ""),
             StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::Shelve, ""),
-            Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock, "Ctrl+L"),
+            Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock, FILE_LOG_SHORTCUT),
             Blame => (tr!(WORKFLOW_BLAME), Icon::ListTree, "Ctrl+Shift+L"),
             Investigate => (tr!(WORKFLOW_INVESTIGATE), Icon::Search, "Ctrl+Alt+Shift+L"),
             Flow => (tr!(WORKFLOW_FLOW), Icon::Branch, ""),
@@ -253,6 +255,24 @@ impl<'a> SelectedFile<'a> {
             _ => false,
         }
     }
+
+    fn log_path(&self) -> &std::path::Path {
+        let previous_path = |file: &'a FileChange| {
+            file.previous_path
+                .as_deref()
+                .filter(|_| file.kind == ChangeKind::Renamed)
+                .unwrap_or(&file.path)
+        };
+        let path = previous_path(self.file);
+        if self.side == DiffSide::Staged {
+            return path;
+        }
+        self.snapshot
+            .staged
+            .iter()
+            .find(|file| file.path == path && file.kind == ChangeKind::Renamed)
+            .map_or(path, previous_path)
+    }
 }
 
 struct Availability<'a> {
@@ -363,7 +383,7 @@ impl DesktopView {
             }
             Log => {
                 if let Some(f) = context.file.filter(|f| f.allows(Log, false)) {
-                    self.open_file_log(f.file.path.clone(), cx);
+                    self.open_file_log(f.log_path().to_path_buf(), cx);
                 } else {
                     self.open_log(cx);
                 }
@@ -704,6 +724,12 @@ impl Availability<'_> {
                         .as_ref()
                         .is_some_and(|(s, p)| s == side && p == path)
                 {
+                    return;
+                }
+                if command == Log {
+                    if let Some(file) = Availability::new(v).file.filter(|f| f.allows(Log, false)) {
+                        v.open_file_log(file.log_path().to_path_buf(), cx);
+                    }
                     return;
                 }
             }

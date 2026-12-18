@@ -14,6 +14,7 @@ pub(super) enum Item {
     SelectAll,
     Find,
     FindNext,
+    LogFile,
     Previous,
     Next,
     Split,
@@ -69,6 +70,7 @@ impl Item {
             SelectAll => (tr!(COMMON_SELECT_ALL), "Ctrl+A"),
             Find => (tr!(MENU_FIND_FILE_ACTION), "Ctrl+F"),
             FindNext => (tr!(WORKFLOW_NEXT), "F3"),
+            LogFile => (tr!(WORKFLOW_HISTORY), super::commands::FILE_LOG_SHORTCUT),
             Previous => (tr!(COMMON_PREVIOUS_DIFFERENCE), "Alt+Up"),
             Next => (tr!(COMMON_NEXT_DIFFERENCE), "Alt+Down"),
             Split => (tr!(ACTION_TOGGLE_SPLIT_UNIFIED_DIFF), ""),
@@ -139,6 +141,15 @@ impl Popup {
         }
     }
 
+    pub(super) fn for_log_file(position: Point<Pixels>) -> Self {
+        Self {
+            section: None,
+            position,
+            items: &[LogFile],
+            selected: Some(0),
+        }
+    }
+
     fn step(&mut self, forward: bool, availability: Availability) {
         let count = self.items.len();
         let mut i = self.selected.unwrap_or(if forward { count - 1 } else { 0 });
@@ -176,6 +187,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("f5", Run(Reload), Some("IndexWindow")),
         KeyBinding::new("f5", Run(Reload), Some("Inspector")),
         KeyBinding::new("f3", Run(FindNext), Some("Inspector > CodeEditor")),
+        KeyBinding::new("ctrl-l", Run(LogFile), Some("Inspector > InspectorFiles")),
         KeyBinding::new("alt-1", Run(Head), Some("IndexWindow")),
         KeyBinding::new("alt-2", Run(Index), Some("IndexWindow")),
         KeyBinding::new("alt-3", Run(Working), Some("IndexWindow")),

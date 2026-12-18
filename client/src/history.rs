@@ -13,6 +13,9 @@ use crate::git::{is_oid, os_string, read_command};
 use crate::i18n::CommitTimeFormat;
 use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
+mod file_log;
+pub use file_log::{FileLogEntry, file_log_at};
+
 pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
 /// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
@@ -1398,25 +1401,32 @@ pub(crate) fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, Strin
         if result.len() >= 200_000 {
             return Err(tr!(REVISION_CHANGE_LIST_TOO_LARGE).into());
         }
-        let status = std::str::from_utf8(code)
-            .map_err(|_| tr!(REVISION_INVALID_GIT_FILE_STATUS))?
-            .to_owned();
-        let mut next_path = || {
-            os_string(iter.next().ok_or(tr!(REVISION_MISSING_GIT_FILE_PATH))?).map(PathBuf::from)
-        };
-        let first = next_path()?;
-        let (path, previous_path) = if status.starts_with(['R', 'C']) {
-            (next_path()?, Some(first))
-        } else {
-            (first, None)
-        };
-        result.push(ChangedFile {
-            path,
-            status,
-            previous_path,
-        });
+        result.push(parse_name_status_record(code, &mut iter)?);
     }
     Ok(result)
+}
+
+fn parse_name_status_record<'a>(
+    code: &[u8],
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+) -> Result<ChangedFile, String> {
+    let status = std::str::from_utf8(code)
+        .map_err(|_| tr!(REVISION_INVALID_GIT_FILE_STATUS))?
+        .to_owned();
+    let mut next_path = || {
+        os_string(fields.next().ok_or(tr!(REVISION_MISSING_GIT_FILE_PATH))?).map(PathBuf::from)
+    };
+    let first = next_path()?;
+    let (path, previous_path) = if status.starts_with(['R', 'C']) {
+        (next_path()?, Some(first))
+    } else {
+        (first, None)
+    };
+    Ok(ChangedFile {
+        path,
+        status,
+        previous_path,
+    })
 }
 
 pub fn file_diff(root: &Path, oid: &str, file: &ChangedFile) -> Result<String, String> {
@@ -1596,24 +1606,32 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
     let mut iter = fields(&data);
     let mut commits = Vec::new();
     while let Some(oid) = iter.next() {
-        let mut next = || {
-            iter.next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned())
-        };
-        commits.push(Commit {
-            oid: String::from_utf8_lossy(oid).into_owned(),
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            refs: Vec::new(),
-            is_unpushed: false,
-        });
+        commits.push(file_history_commit(oid, &mut iter)?);
     }
     mark_unpushed(root, &mut commits);
     Ok(commits)
+}
+
+fn file_history_commit<'a>(
+    oid: &[u8],
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+) -> Result<Commit, String> {
+    let mut next = || {
+        fields
+            .next()
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned())
+    };
+    Ok(Commit {
+        oid: String::from_utf8_lossy(oid).into_owned(),
+        parents: next()?.split_whitespace().map(String::from).collect(),
+        author: next()?,
+        date: next()?,
+        timestamp: next()?.trim().parse::<i64>().ok(),
+        subject: next()?,
+        refs: Vec::new(),
+        is_unpushed: false,
+    })
 }
 
 /// Annotate (blame) a file at `revision` (e.g. a commit OID or `"HEAD"`).
