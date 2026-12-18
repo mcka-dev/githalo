@@ -1021,7 +1021,7 @@ pub(super) enum ButtonTone {
     Danger,
 }
 
-pub(super) trait ButtonFeedback: StatefulInteractiveElement + Sized {
+pub(super) trait ButtonFeedback: StatefulInteractiveElement + ParentElement + Sized {
     fn button_feedback(self) -> Self {
         self.button_feedback_for(ButtonTone::Neutral)
     }
@@ -1064,22 +1064,36 @@ pub(super) trait ButtonFeedback: StatefulInteractiveElement + Sized {
             ),
             ButtonTone::Danger => (t.danger_hover, t.error, t.danger_pressed, t.danger_border),
         };
-        self.hover(move |s| {
-            let s = s
-                .bg(rgb(hover_bg))
-                .border_color(rgb(hover_border))
-                .text_color(rgb(text));
-            if underline { s.underline() } else { s }
-        })
-        .active(move |s| {
-            s.bg(rgb(pressed_bg))
-                .border_color(rgb(pressed_border))
-                .text_color(rgb(text))
-        })
+        const PRESS_GROUP: &str = "button-press";
+        self.group(PRESS_GROUP)
+            .hover(move |s| {
+                let s = s
+                    .bg(rgb(hover_bg))
+                    .border_color(rgb(hover_border))
+                    .text_color(rgb(text));
+                if underline { s.underline() } else { s }
+            })
+            .child(
+                // GPUI keeps the active state until release. Show it only while the button is hovered.
+                div()
+                    .id("button-press-feedback")
+                    .absolute()
+                    .inset_0()
+                    .m(px(1.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .opacity(0.)
+                    .group_hover(PRESS_GROUP, |s| s.opacity(1.))
+                    .group_active(PRESS_GROUP, move |s| {
+                        s.bg(rgb(pressed_bg).opacity(0.35))
+                            .border_color(rgb(pressed_border))
+                    }),
+            )
     }
 }
 
-impl<T: StatefulInteractiveElement> ButtonFeedback for T {}
+impl<T: StatefulInteractiveElement + ParentElement> ButtonFeedback for T {}
 
 pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Stateful<Div> {
     command_icon_button(id, kind, label, true)

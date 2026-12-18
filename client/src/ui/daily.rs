@@ -1717,13 +1717,11 @@ impl DesktopView {
                     tr!(COMMIT_VIEW_OPTIONS),
                 )
                 .size(px(24.))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                        view.open_menu(MenuKind::CommitViewOptions, event.position, window, cx);
-                        cx.stop_propagation();
-                    }),
-                ),
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.open_menu(MenuKind::CommitViewOptions, event.position(), window, cx);
+                })),
             )
             .child(
                 div()
@@ -2211,13 +2209,11 @@ impl DesktopView {
                             tr!(COMMIT_MESSAGE_HISTORY),
                         )
                         .size(px(22.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                                view.open_menu(MenuKind::CommitHistory, event.position, window, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            view.open_menu(MenuKind::CommitHistory, event.position(), window, cx);
+                        })),
                     ),
             )
             .when(self.commit_show_conventional, |box_div| {
@@ -2301,13 +2297,11 @@ impl DesktopView {
                                 || self.commit_review_before,
                             |btn| btn.bg(rgb(theme().accent_bg)),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                                view.open_menu(MenuKind::CommitOptions, event.position, window, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            view.open_menu(MenuKind::CommitOptions, event.position(), window, cx);
+                        })),
                     ),
             );
 
