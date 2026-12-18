@@ -849,6 +849,10 @@ impl DesktopView {
                     .tab_index(0)
                     .aria_label(label.clone())
                     .aria_selected(log.selected == Some(index))
+                    .when(row.is_unpushed, |row| {
+                        row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
                     .flex()
                     .items_center()
                     .gap(px(8.))

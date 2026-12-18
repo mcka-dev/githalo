@@ -826,6 +826,7 @@ impl Checkout {
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs: Vec::new(),
+            is_unpushed: false,
         })
     }
 
@@ -874,6 +875,7 @@ impl Checkout {
                 timestamp: next()?.trim().parse::<i64>().ok(),
                 subject: next()?,
                 refs: Vec::new(),
+                is_unpushed: false,
             });
         }
         Ok(commits)

@@ -14,7 +14,7 @@ use gpui::{
     RenderImage, Size, Styled, SvgRenderer, SvgSize, Window, canvas, fill, point, px, rgb, size,
 };
 
-use super::components::{dot, theme};
+use super::components::{ThemePalette, dot, theme};
 
 const COLOR_COUNT: usize = 8;
 const SPACING: f32 = 12.;
@@ -27,16 +27,32 @@ pub(super) struct Graph {
 
 struct GraphRow {
     node: usize,
-    color_idx: usize,
+    color: LaneColor,
     is_head: bool,
-    incoming_node: bool,
-    through: Vec<(usize, usize)>,
-    parents: Vec<(usize, usize)>,
+    incoming: Option<LaneColor>,
+    through: Vec<(usize, LaneColor)>,
+    parents: Vec<(usize, LaneColor)>,
+}
+
+#[derive(Clone, Copy)]
+struct LaneColor {
+    index: usize,
+    is_unpushed: bool,
+}
+
+impl LaneColor {
+    fn resolve(self, palette: &ThemePalette) -> u32 {
+        if self.is_unpushed {
+            palette.warning
+        } else {
+            palette.graph_colors[self.index % palette.graph_colors.len()]
+        }
+    }
 }
 
 impl Graph {
     pub(super) fn from_commits(commits: &[Commit]) -> Self {
-        let mut lanes: Vec<Option<(&str, usize)>> = Vec::new();
+        let mut lanes: Vec<Option<(&str, LaneColor)>> = Vec::new();
         let mut sequence = (0..COLOR_COUNT).cycle();
         let mut width = 1;
         let rows = commits
@@ -47,9 +63,11 @@ impl Graph {
                     .iter()
                     .position(|lane| lane.is_some_and(|(oid, _)| oid == commit.oid));
                 let node = existing.unwrap_or_else(|| free_lane(&mut lanes));
-                let color_idx = lanes[node]
-                    .take()
-                    .map_or_else(|| sequence.next().unwrap(), |(_, idx)| idx);
+                let incoming = lanes[node].take().map(|(_, color)| color);
+                let color = LaneColor {
+                    index: incoming.map_or_else(|| sequence.next().unwrap(), |color| color.index),
+                    is_unpushed: commit.is_unpushed,
+                };
                 let through = lanes
                     .iter()
                     .enumerate()
@@ -60,21 +78,33 @@ impl Graph {
                     .iter()
                     .enumerate()
                     .map(|(index, parent)| {
-                        if let Some((lane, (_, idx))) =
+                        if let Some((lane, (_, parent_color))) =
                             lanes.iter().enumerate().find_map(|(index, lane)| {
                                 lane.filter(|(oid, _)| *oid == parent)
                                     .map(|lane| (index, lane))
                             })
                         {
-                            return (lane, idx);
+                            return (
+                                lane,
+                                LaneColor {
+                                    index: parent_color.index,
+                                    ..color
+                                },
+                            );
                         }
-                        let (lane, idx) = if index == 0 {
-                            (node, color_idx)
+                        let (lane, parent_color) = if index == 0 {
+                            (node, color)
                         } else {
-                            (free_lane(&mut lanes), sequence.next().unwrap())
+                            (
+                                free_lane(&mut lanes),
+                                LaneColor {
+                                    index: sequence.next().unwrap(),
+                                    ..color
+                                },
+                            )
                         };
-                        lanes[lane] = Some((parent.as_str(), idx));
-                        (lane, idx)
+                        lanes[lane] = Some((parent.as_str(), parent_color));
+                        (lane, parent_color)
                     })
                     .collect();
                 width = width.max(lanes.len());
@@ -83,9 +113,9 @@ impl Graph {
                 }
                 GraphRow {
                     node,
-                    color_idx,
+                    color,
                     is_head,
-                    incoming_node: existing.is_some(),
+                    incoming,
                     through,
                     parents,
                 }
@@ -341,16 +371,16 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
             let top = stroke.snap(bounds.top());
             let bottom = stroke.snap(bounds.bottom());
             let at = |lane| stroke.center(bounds.left() + px(INSET) + spacing * lane as f32);
-            let row_color = colors[row.color_idx % colors.len()];
-            for &(lane, idx) in &row.through {
-                stroke.paint_vertical(window, at(lane), top, bottom, colors[idx % colors.len()]);
+            let row_color = row.color.resolve(t);
+            for &(lane, color) in &row.through {
+                stroke.paint_vertical(window, at(lane), top, bottom, color.resolve(t));
             }
             let x = at(row.node);
-            if row.incoming_node {
-                stroke.paint_vertical(window, x, top, mid, row_color);
+            if let Some(color) = row.incoming {
+                stroke.paint_vertical(window, x, top, mid, color.resolve(t));
             }
-            for &(lane, idx) in &row.parents {
-                let color = colors[idx % colors.len()];
+            for &(lane, color) in &row.parents {
+                let color = color.resolve(t);
                 let parent_x = at(lane);
                 if parent_x == x {
                     stroke.paint_vertical(window, x, mid, bottom, color);
@@ -362,6 +392,9 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
                 dot(window, point(x, mid), px(10.5), rgb(row_color).into());
                 dot(window, point(x, mid), px(7.0), rgb(t.panel).into());
                 dot(window, point(x, mid), px(3.8), rgb(row_color).into());
+            } else if row.color.is_unpushed {
+                dot(window, point(x, mid), px(9.0), rgb(row_color).into());
+                dot(window, point(x, mid), px(5.5), rgb(t.panel).into());
             } else {
                 dot(window, point(x, mid), px(9.0), rgb(t.panel).into());
                 dot(window, point(x, mid), px(6.5), rgb(row_color).into());
@@ -376,6 +409,32 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpushed_edge_keeps_its_color_until_the_published_parent() {
+        let commits = [
+            ("local-tip", Some("local-parent"), true),
+            ("local-parent", Some("published-tip"), true),
+            ("published-tip", Some("published-parent"), false),
+            ("published-parent", None, false),
+        ]
+        .map(|(oid, parent, is_unpushed)| Commit {
+            oid: oid.into(),
+            parents: parent.into_iter().map(String::from).collect(),
+            subject: String::new(),
+            author: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+            is_unpushed,
+        });
+        let graph = Graph::from_commits(&commits);
+        assert!(graph.rows[1].color.is_unpushed);
+        let published = &graph.rows[2];
+        assert!(published.incoming.unwrap().is_unpushed);
+        assert!(!published.color.is_unpushed);
+        assert!(!published.parents[0].1.is_unpushed);
+    }
 
     #[test]
     fn branch_path_uses_a_pixel_aligned_join() {

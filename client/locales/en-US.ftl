@@ -1507,6 +1507,7 @@ log-missing-parent-detail = Restore the missing parent from a complete copy of t
 log-copy-deepen-command = Copy fetch command
 log-no-file-selected = No file selected
 log-no-matching-commits = No matching commits
+log-unpushed-commit = Not on a tracked remote branch
 log-no-net-file-changes-across-selected-commits = No net file changes across selected commits
 log-not-any-branch-or-tag = Not in any branch or tag
 log-only = Only
