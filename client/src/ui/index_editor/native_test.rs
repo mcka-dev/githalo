@@ -247,9 +247,11 @@ fn native_workflow_round_trip() {
                                                 if v.active_branch_snapshot().is_none() {
                                                     return false;
                                                 }
-                                                v.test_branch_click("ref:refs/heads/test", 1, w, cx);
-                                                assert_eq!(v.workspace.panel, Panel::Commit);
-                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
+                                                let local = "ref:refs/heads/test";
+                                                v.test_branch_click(local, 1, w, cx);
+                                                assert_eq!(v.branches_ui.selected_key.as_deref(), Some(local));
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/heads/test"));
                                                 assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
                                                 if v.selected_branch_menu().is_none() {
                                                     return false;
@@ -298,11 +300,23 @@ fn native_workflow_round_trip() {
                                                 }
                                             }
                                             6 => {
+                                                if v.workspace.history_loading {
+                                                    return false;
+                                                }
+                                                assert_eq!(v.workspace.commits.first().unwrap().oid, original);
+                                                v.show_repo_view(Panel::Commit, cx);
+                                                v.branches_click_mode = githalo::i18n::BranchClickMode::Navigate;
+                                                v.test_branch_click("ref:refs/heads/test", 1, w, cx);
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
+                                                assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
+                                                v.branches_click_mode = githalo::i18n::BranchClickMode::Filter;
+                                                v.show_repo_view(Panel::Commit, cx);
                                                 let remote = "ref:refs/remotes/sample/topic";
                                                 v.test_branch_click(remote, 1, w, cx);
                                                 assert!(v.overlay.is_none());
-                                                assert_eq!(v.workspace.panel, Panel::Commit);
-                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
+                                                assert_eq!(v.branches_ui.selected_key.as_deref(), Some(remote));
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/remotes/sample/topic"));
                                                 v.test_branch_click(remote, 2, w, cx);
                                                 let Some(Overlay::Dialog(Dialog::CheckoutRemote(form))) = &v.overlay else {
                                                     panic!("Expected remote checkout dialog");
@@ -314,7 +328,11 @@ fn native_workflow_round_trip() {
                                                 let local = "ref:refs/heads/test";
                                                 v.test_branch_click(local, 2, w, cx);
                                                 assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/heads/test"));
+                                                v.show_repo_view(Panel::Commit, cx);
                                                 v.test_branch_click(local, 1, w, cx);
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
+                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/heads/test"));
                                                 v.test_branch_click(local, 2, w, cx);
                                                 assert!(v.workspace.writing(v.active_worktree().unwrap().id));
                                             }
@@ -322,9 +340,8 @@ fn native_workflow_round_trip() {
                                                 if v.workspace.active_branch() != Some("test") {
                                                     return false;
                                                 }
-                                                assert_eq!(v.workspace.panel, Panel::Commit);
-                                                assert_eq!(v.workspace.branch_filter.as_deref(), Some("HEAD"));
                                                 assert!(!v.branch_command_available(Cmd::Checkout));
+                                                v.show_repo_view(Panel::Commit, cx);
                                                 v.working_focus.focus(w, cx);
                                             }
                                             _ => unreachable!(),
