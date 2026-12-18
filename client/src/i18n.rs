@@ -15,6 +15,7 @@ use crate::code_style::{
     normalize_code_font_size, normalize_tab_size,
 };
 use crate::theme::ThemePreference;
+use crate::window_placement::{WindowKind, WindowPlacement};
 
 // The build script supplies the supported tags and the matching table order.
 // English is always index zero, even if another tag sorts before it.
@@ -480,12 +481,16 @@ pub struct AppPreferences {
     pub commit_details_bottom_height: u16,
     /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
     pub commit_details_right_split: Option<u16>,
+    pub multi_commit_details_expanded: bool,
     pub multi_commit_details_height: u16,
     /// Share of the Log Graph content height in thousandths.
     pub commit_diff_preview_split: Option<u16>,
     pub diff_side_by_side: bool,
+    pub log_window_diff_side_by_side: Option<bool>,
+    pub compare_window_diff_side_by_side: Option<bool>,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
+    pub prefer_branches_column: Option<bool>,
     pub branches_group_by_dir: bool,
     pub branches_show_tags: bool,
     pub branches_only_favorites: bool,
@@ -502,6 +507,7 @@ pub struct AppPreferences {
     pub show_changes_to_parents: bool,
     /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
     pub markdown_view_mode: MarkdownViewMode,
+    pub markdown_editor_width: Option<u16>,
     /// Markdown 预览右侧目录大纲（TOC）展开状态。
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
@@ -518,7 +524,9 @@ pub struct AppPreferences {
     pub recent_repos: Vec<i64>,
     /// Only retained registrations, in visual order. Never persist draft contents here.
     pub open_tabs: Vec<i64>,
+    pub repo_sidebar_visible: bool,
     pub repo_sidebar_width: Option<u16>,
+    pub window_placements: BTreeMap<WindowKind, WindowPlacement>,
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
     pub reduce_motion: bool,
@@ -587,11 +595,15 @@ impl Default for AppPreferences {
             commit_details_position: CommitDetailsPosition::Right,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
             commit_details_right_split: None,
+            multi_commit_details_expanded: false,
             multi_commit_details_height: DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT,
             commit_diff_preview_split: None,
             diff_side_by_side: true,
+            log_window_diff_side_by_side: None,
+            compare_window_diff_side_by_side: None,
             show_branches_panel: false,
             show_branches_drawer: true,
+            prefer_branches_column: None,
             branches_group_by_dir: true,
             branches_show_tags: true,
             branches_only_favorites: false,
@@ -606,6 +618,7 @@ impl Default for AppPreferences {
             commit_show_conventional: false,
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
+            markdown_editor_width: None,
             markdown_show_toc: true,
             start_working_tree: false,
             workflow_keys: cfg!(windows),
@@ -620,7 +633,9 @@ impl Default for AppPreferences {
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
             open_tabs: Vec::new(),
+            repo_sidebar_visible: true,
             repo_sidebar_width: None,
+            window_placements: BTreeMap::new(),
             branch_pane_width: 260,
             branch_pane_height: 302,
             reduce_motion: false,
@@ -742,15 +757,25 @@ impl AppPreferences {
                         prefs.multi_commit_details_height = height.clamp(120, 520);
                     }
                 }
+                "multi_commit_details_expanded" => {
+                    prefs.multi_commit_details_expanded = parse_bool(value);
+                }
                 "commit_diff_preview_split" => {
                     prefs.commit_diff_preview_split = value.parse().ok();
                 }
                 "diff_side_by_side" => prefs.diff_side_by_side = parse_bool(value),
+                "log_window_diff_side_by_side" => {
+                    prefs.log_window_diff_side_by_side = Some(parse_bool(value));
+                }
+                "compare_window_diff_side_by_side" => {
+                    prefs.compare_window_diff_side_by_side = Some(parse_bool(value));
+                }
                 "show_branches_panel" => prefs.show_branches_panel = parse_bool(value),
                 "show_branches_drawer" => {
                     has_branches_drawer_key = true;
                     prefs.show_branches_drawer = parse_bool(value);
                 }
+                "prefer_branches_column" => prefs.prefer_branches_column = Some(parse_bool(value)),
                 "branches_group_by_dir" => prefs.branches_group_by_dir = parse_bool(value),
                 "branches_show_tags" => prefs.branches_show_tags = parse_bool(value),
                 "branches_only_favorites" => prefs.branches_only_favorites = parse_bool(value),
@@ -791,6 +816,9 @@ impl AppPreferences {
                 "markdown_view_mode" => {
                     prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
                 }
+                "markdown_editor_width" => {
+                    prefs.markdown_editor_width = value.parse().ok().filter(|&width| width > 0);
+                }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "start_working_tree" => prefs.start_working_tree = parse_bool(value),
                 "workflow_keys" => prefs.workflow_keys = parse_bool(value),
@@ -816,8 +844,17 @@ impl AppPreferences {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "repo_sidebar_visible" => prefs.repo_sidebar_visible = parse_bool(value),
                 "repo_sidebar_width" => {
                     prefs.repo_sidebar_width = value.parse().ok().filter(|&width| width > 0);
+                }
+                "window_placement" => {
+                    if let Some((kind, value)) = value.split_once('|')
+                        && let (Some(kind), Some(placement)) =
+                            (WindowKind::from_key(kind), WindowPlacement::parse(value))
+                    {
+                        prefs.window_placements.insert(kind, placement);
+                    }
                 }
                 "branch_pane_width" => {
                     prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).clamp(186, 400)
@@ -1016,9 +1053,24 @@ impl AppPreferences {
             content.push_str(&format!("working_journal_height={height}\n"));
         }
         content.push_str(&format!(
-            "commit_draft_height={}\nmulti_commit_details_height={}\n",
-            self.commit_draft_height, self.multi_commit_details_height,
+            "commit_draft_height={}\nmulti_commit_details_height={}\nmulti_commit_details_expanded={}\nrepo_sidebar_visible={}\n",
+            self.commit_draft_height,
+            self.multi_commit_details_height,
+            self.multi_commit_details_expanded,
+            self.repo_sidebar_visible,
         ));
+        if let Some(prefer_column) = self.prefer_branches_column {
+            content.push_str(&format!("prefer_branches_column={prefer_column}\n"));
+        }
+        if let Some(split) = self.log_window_diff_side_by_side {
+            content.push_str(&format!("log_window_diff_side_by_side={split}\n"));
+        }
+        if let Some(split) = self.compare_window_diff_side_by_side {
+            content.push_str(&format!("compare_window_diff_side_by_side={split}\n"));
+        }
+        if let Some(width) = self.markdown_editor_width {
+            content.push_str(&format!("markdown_editor_width={width}\n"));
+        }
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
@@ -1027,6 +1079,9 @@ impl AppPreferences {
         }
         if let Some(width) = self.repo_sidebar_width {
             content.push_str(&format!("repo_sidebar_width={width}\n"));
+        }
+        for (kind, placement) in &self.window_placements {
+            content.push_str(&format!("window_placement={}|{placement}\n", kind.key()));
         }
         for ((id, rev), names) in &self.repo_favorites {
             let values = names
@@ -1305,11 +1360,15 @@ mod tests {
             commit_details_position: CommitDetailsPosition::Bottom,
             commit_details_bottom_height: 412,
             commit_details_right_split: Some(580),
+            multi_commit_details_expanded: true,
             multi_commit_details_height: 280,
             commit_diff_preview_split: Some(460),
             diff_side_by_side: false,
+            log_window_diff_side_by_side: Some(true),
+            compare_window_diff_side_by_side: Some(false),
             show_branches_panel: true,
             show_branches_drawer: false,
+            prefer_branches_column: Some(true),
             branches_group_by_dir: false,
             branches_show_tags: false,
             branches_only_favorites: true,
@@ -1327,6 +1386,7 @@ mod tests {
             commit_show_conventional: true,
             show_changes_to_parents: true,
             markdown_view_mode: MarkdownViewMode::Preview,
+            markdown_editor_width: Some(540),
             markdown_show_toc: false,
             start_working_tree: true,
             workflow_keys: true,
@@ -1341,7 +1401,19 @@ mod tests {
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
             open_tabs: vec![8, 12],
+            repo_sidebar_visible: false,
             repo_sidebar_width: Some(350),
+            window_placements: BTreeMap::from([(
+                WindowKind::LogGraph,
+                WindowPlacement {
+                    mode: crate::window_placement::WindowMode::Maximized,
+                    display: Some(42),
+                    x: -1_000,
+                    y: 80,
+                    width: 900,
+                    height: 600,
+                },
+            )]),
             branch_pane_width: 262,
             branch_pane_height: 300,
             reduce_motion: true,

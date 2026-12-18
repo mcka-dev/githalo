@@ -1790,6 +1790,7 @@ impl DesktopView {
             )
             .on_click(cx.listener(|view, _, _, cx| {
                 view.multi_commit_details_expanded = !view.multi_commit_details_expanded;
+                view.save_preferences();
                 cx.notify();
             }));
 

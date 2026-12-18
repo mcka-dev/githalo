@@ -64,7 +64,7 @@ fn native_workflow_round_trip() {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx| {
             super::super::bind_keys(cx);
-            let options = super::super::detached::options("Workflow test".into(), cx);
+            let options = super::super::detached::options("Workflow test".into(), None, cx);
             let opened = cx.open_window(options, |w, cx| {
                 cx.new(|cx| {
                     DesktopView::new(

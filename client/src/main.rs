@@ -6,9 +6,9 @@ mod ui;
 use githalo::i18n::{self, AppPreferences};
 use githalo::theme::{self, ThemePreference};
 use githalo::tr;
+use githalo::window_placement::WindowKind;
 use gpui::{
-    AppContext as _, QuitMode, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions,
-    point, px, size,
+    AppContext as _, QuitMode, TitlebarOptions, WindowAppearance, WindowOptions, point, px, size,
 };
 
 use ui::DesktopView;
@@ -45,8 +45,14 @@ fn main() {
         .run(move |cx| {
             cx.set_window_appearance(initial_appearance);
             ui::bind_keys(cx);
+            let (bounds, display_id) = ui::window_placement::restore(
+                prefs.window_placements.get(&WindowKind::Main),
+                size(px(1320.), px(810.)),
+                cx,
+            );
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1320.), px(810.)), cx)),
+                window_bounds: Some(bounds),
+                display_id,
                 window_min_size: Some(size(px(740.), px(460.))),
                 #[cfg(target_os = "linux")]
                 app_id: Some("dev.githalo.app".into()),

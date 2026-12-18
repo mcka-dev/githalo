@@ -74,6 +74,7 @@ mod text_field;
 mod toolbar;
 mod updater_ui;
 mod window_menu;
+pub(crate) mod window_placement;
 mod workflow;
 mod worktrees;
 
@@ -99,6 +100,7 @@ use githalo::i18n::{
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
+use githalo::window_placement::{WindowKind, WindowPlacement};
 use githalo::workspace::{
     Action, AutoFetchConfig, DailyAction, GroupId, Panel, StashAction, Workspace, WorktreeId,
     database_path,
@@ -397,6 +399,8 @@ pub struct DesktopView {
     notice: Option<String>,
     path_prompt_open: bool,
     sidebar_visible: bool,
+    window_placements: BTreeMap<WindowKind, WindowPlacement>,
+    window_placement_save: Option<gpui::Task<()>>,
     task_workspace_active: bool,
     start_working_tree: bool,
     workflow_keys: bool,
@@ -457,6 +461,8 @@ pub struct DesktopView {
     commit_details_right_split: Option<u16>,
     commit_details_right_drag: Option<CommitDetailsSplitDrag>,
     pub(super) diff_side_by_side: bool,
+    log_window_diff_side_by_side: Option<bool>,
+    compare_window_diff_side_by_side: Option<bool>,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
     pub(super) branches_drawer_height: Pixels,
@@ -736,6 +742,15 @@ impl DesktopView {
             };
             view.update(cx, |view, cx| view.should_close_window(window, cx))
         });
+        window_placement::observe(WindowKind::Main, cx.weak_entity(), window, cx);
+        cx.on_app_quit(|view, _| {
+            let (saved, completion) = async_channel::bounded(1);
+            view.save_preferences_with_completion(Some(saved));
+            async move {
+                let _ = completion.recv().await;
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |view, window, cx| {
             let mode = theme_mode_from_appearance(window.appearance());
             app_theme::set_cached_system_theme(mode);
@@ -751,7 +766,10 @@ impl DesktopView {
         let mut daily_ui = DailyUi::default();
         daily_ui.draft_height = px(f32::from(prefs.commit_draft_height));
         let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
-        let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
+        let mut file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
+        file_viewer_ui.markdown_editor_width = prefs
+            .markdown_editor_width
+            .map(|width| px(f32::from(width)));
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -802,7 +820,9 @@ impl DesktopView {
             previous_focus: None,
             notice: None,
             path_prompt_open: false,
-            sidebar_visible: true,
+            sidebar_visible: prefs.repo_sidebar_visible,
+            window_placements: prefs.window_placements,
+            window_placement_save: None,
             task_workspace_active: prefs.start_working_tree,
             start_working_tree: prefs.start_working_tree,
             workflow_keys: prefs.workflow_keys,
@@ -867,6 +887,8 @@ impl DesktopView {
             commit_details_right_split: prefs.commit_details_right_split,
             commit_details_right_drag: None,
             diff_side_by_side: prefs.diff_side_by_side,
+            log_window_diff_side_by_side: prefs.log_window_diff_side_by_side,
+            compare_window_diff_side_by_side: prefs.compare_window_diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
             branches_drawer_height: px(prefs.branch_pane_height as f32),
@@ -893,7 +915,7 @@ impl DesktopView {
             fullscreen_pending_line: None,
             active_diff_patch: None,
             commit_refs_expanded: prefs.commit_refs_expanded,
-            multi_commit_details_expanded: false,
+            multi_commit_details_expanded: prefs.multi_commit_details_expanded,
             multi_commit_details_height: px(f32::from(prefs.multi_commit_details_height)),
             multi_commit_details_drag: None,
             pending_push_commit: None,
@@ -1005,6 +1027,28 @@ impl DesktopView {
         self.save_preferences_with_completion(None);
     }
 
+    fn record_window_placement(
+        &mut self,
+        kind: WindowKind,
+        placement: WindowPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window_placements.insert(kind, placement) == Some(placement)
+            || self.window_placement_save.is_some()
+        {
+            return;
+        }
+        self.window_placement_save = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = view.update(cx, |view, _| {
+                view.window_placement_save = None;
+                view.save_preferences();
+            });
+        }));
+    }
+
     fn save_preferences_with_completion(&self, completion: Option<PreferencesSaveCompletion>) {
         let prefs = AppPreferences {
             language: self.language_pref,
@@ -1029,11 +1073,15 @@ impl DesktopView {
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
             commit_details_right_split: self.commit_details_right_split,
+            multi_commit_details_expanded: self.multi_commit_details_expanded,
             multi_commit_details_height: f32::from(self.multi_commit_details_height).round() as u16,
             commit_diff_preview_split: self.history_details.preview.saved_split(),
             diff_side_by_side: self.diff_side_by_side,
+            log_window_diff_side_by_side: self.log_window_diff_side_by_side,
+            compare_window_diff_side_by_side: self.compare_window_diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
+            prefer_branches_column: Some(self.repo_tabs.prefer_column),
             branches_group_by_dir: self.branches_group_by_dir,
             branches_show_tags: self.branches_show_tags,
             branches_only_favorites: self.branches_only_favorites,
@@ -1048,6 +1096,10 @@ impl DesktopView {
             commit_show_conventional: self.commit_show_conventional,
             show_changes_to_parents: self.workspace.show_changes_to_parents,
             markdown_view_mode: self.markdown_view_mode,
+            markdown_editor_width: self
+                .file_viewer_ui
+                .markdown_editor_width
+                .map(|width| f32::from(width).round() as u16),
             markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
             start_working_tree: self.start_working_tree,
@@ -1064,9 +1116,11 @@ impl DesktopView {
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
             open_tabs: self.repo_tabs.pinned(),
+            repo_sidebar_visible: self.sidebar_visible,
             repo_sidebar_width: self
                 .sidebar_width
                 .map(|width| f32::from(width).round() as u16),
+            window_placements: self.window_placements.clone(),
             branch_pane_width: self
                 .branches_ui
                 .width
@@ -3504,12 +3558,12 @@ impl DesktopView {
             self.multi_commit_details_drag.take().is_some(),
             self.commit_details_bottom_drag.take().is_some(),
             self.history_details.preview.finish_drag(),
+            self.file_viewer_ui.markdown_split_drag.take().is_some(),
         ];
         if resized.contains(&true) {
             self.save_preferences();
         }
         self.finish_commit_details_split(cx);
-        self.file_viewer_ui.markdown_split_drag = None;
     }
 
     fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> Div {

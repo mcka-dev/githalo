@@ -175,6 +175,7 @@ impl DesktopView {
             self.repo_tabs.drawer = !self.repo_tabs.drawer;
         } else {
             self.sidebar_visible = !self.sidebar_visible;
+            self.save_preferences();
         }
         self.refresh_app_menus(cx);
         cx.notify();

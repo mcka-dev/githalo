@@ -214,7 +214,8 @@ impl RepoTabs {
             focus: cx.focus_handle(),
             reduce_motion: prefs.reduce_motion,
             system_reduce_motion: false,
-            prefer_column: prefs.show_branches_panel,
+            prefer_column: prefs.show_branches_panel
+                || !prefs.show_branches_drawer && prefs.prefer_branches_column.unwrap_or(false),
             pending_file: None,
             drawer: false,
             narrow: false,
