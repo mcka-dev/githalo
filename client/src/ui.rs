@@ -3823,7 +3823,7 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.search, window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
-                } else if view.history_details.right_preview_visible.get()
+                } else if view.history_details.docked_diff_visible.get()
                     && view.workspace.selected_file.is_some()
                 {
                     view.close_diff(cx);
