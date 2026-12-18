@@ -418,6 +418,7 @@ pub(super) struct FileInspectDialog {
     pub(super) path: PathBuf,
     pub(super) show_blame: bool,
     pub(super) filter_input: Entity<TextField>,
+    match_index: usize,
     pub(super) selected_oid: Option<String>,
     pub(super) blame_scroll: UniformListScrollHandle,
     pub(super) history_scroll: UniformListScrollHandle,
@@ -1484,7 +1485,12 @@ impl DesktopView {
                 cx,
             )
         });
-        cx.subscribe(&filter_input, |_, _, _: &text_field::Changed, cx| {
+        cx.subscribe(&filter_input, |v, _, _: &text_field::Changed, cx| {
+            if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
+                d.match_index = 0;
+                d.blame_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                d.history_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
             cx.notify()
         })
         .detach();
@@ -1495,6 +1501,7 @@ impl DesktopView {
                 path: path.clone(),
                 show_blame,
                 filter_input,
+                match_index: 0,
                 selected_oid: None,
                 blame_scroll: UniformListScrollHandle::new(),
                 history_scroll: UniformListScrollHandle::new(),
@@ -1737,6 +1744,17 @@ impl DesktopView {
         let history_total = data.map_or(0, |d| d.commits.len());
         let history_visible = filtered_history.as_ref().map_or(history_total, |v| v.len());
 
+        let filtering = if dialog.show_blame {
+            is_filtering_blame
+        } else {
+            is_filtering_history
+        };
+        let count = if dialog.show_blame {
+            blame_visible
+        } else {
+            history_visible
+        };
+        let current = dialog.match_index.min(count.saturating_sub(1));
         let selected_oid = dialog.selected_oid.clone();
         let selected_summary = selected_oid
             .as_deref()
@@ -1856,7 +1874,7 @@ impl DesktopView {
                                     let row = list_cache.rows.get(raw_idx)?;
                                     let is_selected_commit =
                                         list_selected.as_deref() == Some(row.oid.as_str());
-                                    let is_jumped = jumped_idx == Some(raw_idx);
+                                    let is_jumped = jumped_idx == Some(raw_idx) || (filtering && current == visible_idx);
                                     let show_meta =
                                         !row.same_as_prev || is_filtering_blame || visible_idx == 0;
                                     let show_group_rule =
@@ -2174,8 +2192,7 @@ impl DesktopView {
                                     };
                                     let c = commits_arc.commits.get(raw_idx)?;
                                     let short = c.oid.get(..8).unwrap_or(&c.oid).to_owned();
-                                    let is_selected =
-                                        list_selected.as_deref() == Some(c.oid.as_str());
+                                    let is_selected = (filtering && current == visible_idx) || list_selected.as_deref() == Some(c.oid.as_str());
                                     let avatar_bg = blame_avatar_color(&c.author);
                                     let initials = blame_author_initials(&c.author);
 
@@ -2581,6 +2598,8 @@ impl DesktopView {
                                             &mut view.overlay
                                         {
                                             d.show_blame = true;
+                                            d.match_index = 0;
+                                            d.blame_scroll.scroll_to_item(0, ScrollStrategy::Top);
                                             cx.notify();
                                         }
                                     },
@@ -2600,6 +2619,8 @@ impl DesktopView {
                                             &mut view.overlay
                                         {
                                             d.show_blame = false;
+                                            d.match_index = 0;
+                                            d.history_scroll.scroll_to_item(0, ScrollStrategy::Top);
                                             cx.notify();
                                         }
                                     },
@@ -2641,9 +2662,37 @@ impl DesktopView {
                     })
                     .child(
                         div()
-                            .w(px(270.))
-                            .flex_shrink_0()
-                            .child(dialog.filter_input.clone()),
+                            .w(px(if filtering { 364. } else { 270. }))
+                            .min_w(px(180.))
+                            .child(super::search_nav::filter_row(
+                                "inspect-nav",
+                                &dialog.filter_input,
+                                if filtering {
+                                    super::search_nav::Status::at(Some(current), count)
+                                } else {
+                                    super::search_nav::Status::Idle
+                                },
+                                move |view, forward, cx| {
+                                    if let Some(Overlay::Dialog(Dialog::FileInspect(d))) =
+                                        &mut view.overlay
+                                        && let Some(i) = super::search_nav::next(
+                                            Some(d.match_index),
+                                            count,
+                                            forward,
+                                        )
+                                    {
+                                        d.match_index = i;
+                                        let scroll = if d.show_blame {
+                                            &d.blame_scroll
+                                        } else {
+                                            &d.history_scroll
+                                        };
+                                        scroll.scroll_to_item(i, ScrollStrategy::Center);
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
                     ),
             )
             .child(body)

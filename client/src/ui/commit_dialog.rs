@@ -43,11 +43,27 @@ struct AmendDraft {
 
 struct MessageLog {
     filter: Entity<TextField>,
+    scroll: gpui::ScrollHandle,
     rows: Option<Vec<Commit>>,
     graph: Option<Rc<super::graph::Graph>>,
     selected: Option<usize>,
     message: Option<String>,
     error: Option<String>,
+}
+
+impl MessageLog {
+    fn matching(&self, filter: &str) -> impl Iterator<Item = (usize, &Commit)> {
+        self.rows
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(move |(_, row)| {
+                filter.is_empty()
+                    || row.oid.starts_with(filter)
+                    || row.subject.to_lowercase().contains(filter)
+                    || row.author.to_lowercase().contains(filter)
+            })
+    }
 }
 
 pub(super) struct CommitDialog {
@@ -313,6 +329,7 @@ impl DesktopView {
         filter.focus_handle(cx).focus(w, cx);
         form.log = Some(MessageLog {
             filter: filter.clone(),
+            scroll: Default::default(),
             rows: None,
             graph: None,
             selected: None,
@@ -342,6 +359,19 @@ impl DesktopView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn step_message_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(log) = self.commit_form_mut().and_then(|form| form.log.as_ref()) else {
+            return;
+        };
+        let filter = log.filter.read(cx).text().trim().to_lowercase();
+        let matches: Vec<_> = log.matching(&filter).map(|(i, _)| i).collect();
+        let current = log.selected.and_then(|i| matches.binary_search(&i).ok());
+        if let Some(i) = super::search_nav::next(current, matches.len(), forward) {
+            log.scroll.scroll_to_item(i);
+            self.select_commit_message(matches[i], cx);
+        }
     }
 
     pub(super) fn select_commit_message(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -875,18 +905,14 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let filter = log.filter.read(cx).text().trim().to_lowercase();
+        let mut current = None;
         let rows: Vec<AnyElement> = log
-            .rows
-            .iter()
-            .flatten()
+            .matching(&filter)
             .enumerate()
-            .filter(|(_, row)| {
-                filter.is_empty()
-                    || row.oid.starts_with(&filter)
-                    || row.subject.to_lowercase().contains(&filter)
-                    || row.author.to_lowercase().contains(&filter)
-            })
-            .map(|(index, row)| {
+            .map(|(position, (index, row))| {
+                if log.selected == Some(index) {
+                    current = Some(position);
+                }
                 let label = format!(
                     "{} · {} · {}",
                     row.oid.get(..8).unwrap_or(&row.oid),
@@ -939,10 +965,24 @@ impl DesktopView {
             .gap(px(8.))
             .min_h_0()
             .child(dialog_heading(tr!(COMMIT_FORM_SELECT_LOG)))
-            .child(log.filter.clone())
+            .child(
+                super::search_nav::filter_row(
+                    "message-nav",
+                    &log.filter,
+                    if filter.is_empty() {
+                        super::search_nav::Status::Idle
+                    } else {
+                        super::search_nav::Status::at(current, rows.len())
+                    },
+                    Self::step_message_match,
+                    cx,
+                )
+                .flex_none(),
+            )
             .child(
                 div()
                     .id("commit-log-files")
+                    .track_scroll(&log.scroll)
                     .h((height * 0.32).clamp(px(80.), px(360.)))
                     .overflow_y_scroll()
                     .border_1()

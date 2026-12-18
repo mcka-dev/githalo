@@ -191,8 +191,8 @@ impl Inspector {
         else {
             return;
         };
-        edit.active = dest;
         edit.clear_comparison();
+        self.set_search_side(dest, cx);
         to.focus_handle(cx).focus(w, cx);
         to.update(cx, |editor, cx| {
             editor.replace_byte_range(range, &text, w, cx)
@@ -332,20 +332,14 @@ impl Inspector {
                 .min_h_0()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(move |view, _, _, _| {
-                        if let Some(edit) = &mut view.edit {
-                            edit.active = side;
-                        }
-                    }),
+                    cx.listener(move |view, _, _, cx| view.set_search_side(side, cx)),
                 )
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, w, cx| {
-                        if let Some(edit) = &mut view.edit {
-                            edit.active = side;
-                            if let Some(editor) = edit.pane(side) {
-                                editor.focus_handle(cx).focus(w, cx);
-                            }
+                        view.set_search_side(side, cx);
+                        if let Some(editor) = view.edit.as_ref().and_then(|edit| edit.pane(side)) {
+                            editor.focus_handle(cx).focus(w, cx);
                         }
                         view.menu = Some(window_menu::Popup::for_compare_editor(event.position));
                         cx.stop_propagation();
@@ -461,7 +455,19 @@ impl Inspector {
                 let edit = self.edit.as_ref().unwrap();
                 let left = edit.index.as_ref().unwrap().clone();
                 let original = left.read(cx).text().to_owned();
-                let working = edit.editor.as_ref().unwrap().read(cx).text().to_owned();
+                let right = edit.editor.as_ref().unwrap().clone();
+                let working = right.read(cx).text().to_owned();
+                self.find.update(cx, |f, cx| f.set_text("WOR".into(), cx));
+                self.search(None, w, cx);
+                assert_eq!(right.read(cx).find_match_status(), (1, 1));
+                assert_eq!(right.read(cx).selected_text(), "wor");
+                self.set_search_side(0, cx);
+                assert_eq!(right.read(cx).find_match_status(), (0, 0));
+                assert_eq!(left.read(cx).find_match_status(), (0, 0));
+                self.set_search_side(1, cx);
+                assert_eq!(right.read(cx).find_match_status(), (1, 1));
+                self.find.update(cx, TextField::reset);
+                self.search(None, w, cx);
                 self.take_draft_block(1, w, cx);
                 assert_eq!(left.read(cx).text(), working);
                 left.update(cx, |ed, cx| ed.replace_draft(&original, w, cx));
@@ -566,9 +572,7 @@ impl Inspector {
                                             }
                                             _ => return,
                                         }
-                                        if let Some(edit) = &mut view.edit {
-                                            edit.active = side;
-                                        }
+                                        view.set_search_side(side, cx);
                                         view.find.focus_handle(cx).focus(w, cx);
                                     },
                                 )
@@ -579,6 +583,8 @@ impl Inspector {
                             edit.revision = Some(document.revision);
                             edit.index = Some(left);
                             edit.editor = Some(right);
+                            edit.active = 1;
+                            v.search(None, w, cx);
                             v.refresh_draft_blocks(cx);
                         }
                         Err(e) => edit.error = Some(e),

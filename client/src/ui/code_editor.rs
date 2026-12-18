@@ -186,7 +186,7 @@ const CODE_RIGHT_PADDING: f32 = 28.0;
 const BLAME_COL_WIDTH: f32 = 196.0;
 const MARKER_COL_WIDTH: f32 = 9.0;
 const INLINE_SEARCH_BYTES: usize = 64 * 1024;
-const MAX_FIND_RESULTS: usize = 100_000;
+pub(super) const MAX_FIND_RESULTS: usize = 100_000;
 const MAX_UNDO_STEPS: usize = 200;
 const MAX_UNDO_BYTES: usize = 24 * 1024 * 1024;
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
@@ -654,8 +654,8 @@ impl CodeEditor {
         cx.notify();
     }
 
-    pub(super) fn matches_query(&self, query: &str) -> bool {
-        self.find_query == query && !self.find_case_sensitive
+    pub(super) fn matches_query(&self, query: &str, case: bool) -> bool {
+        self.find_query == query && self.find_case_sensitive == case
     }
 
     pub(super) fn set_find_query(
@@ -665,11 +665,21 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.find_query != query || self.find_case_sensitive != case_sensitive;
+        self.update_find(query, case_sensitive, Some(window), cx);
+    }
+
+    pub(super) fn update_find(
+        &mut self,
+        query: String,
+        case_sensitive: bool,
+        jump: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = !self.matches_query(&query, case_sensitive);
         self.find_query = query;
         self.find_case_sensitive = case_sensitive;
         if changed {
-            self.recompute_find_matches(Some(window), cx);
+            self.recompute_find_matches(jump, cx);
         }
         cx.notify();
     }
@@ -720,10 +730,8 @@ impl CodeEditor {
             let center = (line_top - layout.code_bounds.size.height * 0.4).max(px(0.));
             let max_y = (layout.total_height - layout.code_bounds.size.height).max(px(0.));
             self.scroll_y = center.min(max_y);
-            self.follow_caret = false;
-        } else {
-            self.follow_caret = true;
         }
+        self.follow_caret = true;
         window.notify_text_selection_changed(&self.focus);
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
@@ -906,7 +914,8 @@ impl CodeEditor {
             && !self.find_matches.is_empty()
             && !self.find_overflow()
         {
-            let next = self.find_matches.partition_point(|r| r.start < self.caret);
+            let start = self.anchor.min(self.caret);
+            let next = self.find_matches.partition_point(|r| r.start < start);
             self.active_match = if next == self.find_matches.len() {
                 0
             } else {
@@ -3162,45 +3171,74 @@ fn char_word_class(c: char) -> WordClass {
 }
 
 fn find_all_ranges(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
-    if query.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
-    let (haystack, needle) = if case_sensitive {
-        (
-            std::borrow::Cow::Borrowed(text),
-            std::borrow::Cow::Borrowed(query),
-        )
-    } else {
-        (
-            std::borrow::Cow::Owned(text.to_lowercase()),
-            std::borrow::Cow::Owned(query.to_lowercase()),
-        )
-    };
     let mut out = Vec::new();
-    let direct = case_sensitive || text.is_ascii();
-    // Advance through the original string once. Lowercasing may expand or
-    // shrink individual scalars, even when total byte counts happen to agree.
-    let (mut src, mut folded) = (0, 0);
-    let mut boundary = |offset: usize| {
-        if direct {
-            return Some(offset);
+    let mut search = LiteralSearch::new(query, case_sensitive);
+    search.visit(text, |range| {
+        out.push(range);
+        out.len() <= MAX_FIND_RESULTS
+    });
+    out
+}
+
+/// Reuse the folded query and ASCII scratch space across diff rows.
+pub(super) struct LiteralSearch<'a> {
+    needle: std::borrow::Cow<'a, str>,
+    case: bool,
+    buffer: String,
+}
+
+impl<'a> LiteralSearch<'a> {
+    pub(super) fn new(query: &'a str, case: bool) -> Self {
+        Self {
+            needle: if case {
+                query.into()
+            } else {
+                query.to_lowercase().into()
+            },
+            case,
+            buffer: String::new(),
         }
-        while folded < offset {
-            let ch = text.get(src..)?.chars().next()?;
-            src += ch.len_utf8();
-            folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+
+    pub(super) fn visit(&mut self, text: &str, mut emit: impl FnMut(Range<usize>) -> bool) {
+        if self.needle.is_empty() || text.is_empty() {
+            return;
         }
-        (folded == offset).then_some(src)
-    };
-    for (pos, _) in haystack.match_indices(needle.as_ref()) {
-        if let (Some(start), Some(end)) = (boundary(pos), boundary(pos + needle.len())) {
-            out.push(start..end);
-            if out.len() > MAX_FIND_RESULTS {
+        let direct = self.case || text.is_ascii();
+        let haystack = if self.case {
+            text
+        } else if direct {
+            self.buffer.clear();
+            self.buffer.push_str(text);
+            self.buffer.make_ascii_lowercase();
+            &self.buffer
+        } else {
+            self.buffer = text.to_lowercase();
+            &self.buffer
+        };
+        let needle = &self.needle;
+        // Advance through the original string once. Lowercasing may expand or
+        // shrink individual scalars, even when total byte counts happen to agree.
+        let (mut src, mut folded) = (0, 0);
+        let mut boundary = |offset: usize| {
+            if direct {
+                return Some(offset);
+            }
+            while folded < offset {
+                let ch = text.get(src..)?.chars().next()?;
+                src += ch.len_utf8();
+                folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            }
+            (folded == offset).then_some(src)
+        };
+        for (pos, _) in haystack.match_indices(needle.as_ref()) {
+            if let (Some(start), Some(end)) = (boundary(pos), boundary(pos + needle.len()))
+                && !emit(start..end)
+            {
                 break;
             }
         }
     }
-    out
 }
 
 fn apply_block_indent(

@@ -313,7 +313,21 @@ impl DesktopView {
                     }),
             );
         }
-        panel = panel.child(picker.input.clone());
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().flex_1().min_w_0().child(picker.input.clone()))
+                .when(!query.is_empty(), |row| {
+                    row.child(super::search_nav::controls(
+                        "picker-nav",
+                        super::search_nav::Status::at(Some(selected), count),
+                        move |view, forward, _, cx| view.step_toolbar_selection(forward, count, cx),
+                        cx,
+                    ))
+                }),
+        );
 
         if !repositories && query.is_empty() {
             let mut menu = div()

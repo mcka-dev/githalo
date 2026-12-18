@@ -432,6 +432,26 @@ impl WorkingFilter {
         !self.path.is_empty() || self.kind.is_some()
     }
 
+    fn includes(
+        &self,
+        snapshot: &ChangesSnapshot,
+        side: DiffSide,
+        path: &Path,
+        split: bool,
+    ) -> bool {
+        let find = |files: &[FileChange]| files.iter().find(|f| f.path == path).cloned();
+        let entry = if split {
+            let files = match side {
+                DiffSide::Staged => &snapshot.staged,
+                DiffSide::Unstaged => &snapshot.unstaged,
+            };
+            find(files).map(|file| MergedChange::from_single(side, file))
+        } else {
+            MergedChange::from_pair(find(&snapshot.staged), find(&snapshot.unstaged), None)
+        };
+        entry.is_some_and(|entry| self.matches(&entry))
+    }
+
     fn matches(&self, entry: &MergedChange) -> bool {
         self.kind.as_ref().is_none_or(|k| {
             std::mem::discriminant(k) == std::mem::discriminant(&entry.display_kind)
@@ -618,6 +638,7 @@ struct CommitTreeCache {
     visible: Option<Rc<Vec<usize>>>,
     inclusion_version: u64,
     rows: Option<Rc<Vec<CommitTreeRow>>>,
+    matches: Option<Rc<Vec<usize>>>,
     stats: CommitTreeStats,
 }
 
@@ -1007,6 +1028,23 @@ impl DesktopView {
             {
                 draft.update(cx, |field, cx| field.set_text(head_msg, cx));
             }
+        }
+        // A refresh can change a file's status while its tab is inactive.
+        if self.daily_ui.filter.active()
+            && let Some(snapshot) = self.workspace.daily.changes.as_ref()
+            && self
+                .daily_ui
+                .last_pruned_snapshot
+                .as_ref()
+                .is_none_or(|old| !old.ptr_eq(&Arc::downgrade(snapshot)))
+            && let Some((side, path)) = &self.workspace.daily.selection
+            && !self
+                .daily_ui
+                .filter
+                .includes(snapshot, *side, path, self.commit_staging_view)
+        {
+            self.workspace
+                .dispatch(Action::Daily(DailyAction::CloseChange));
         }
         let request = self.workspace.daily.preview_request();
         let diff = self.workspace.daily.display_diff();
@@ -1830,7 +1868,20 @@ impl DesktopView {
                     .min_w(px(120.))
                     .max_w(px(360.))
                     .mx(px(4.))
-                    .child(self.working_filter.clone()),
+                    .child(super::search_nav::filter_row(
+                        "working-nav",
+                        &self.working_filter,
+                        if !self.daily_ui.filter.path.trim().is_empty()
+                            && let Some(snap) = &state.changes
+                        {
+                            let (matches, current) = self.working_matches(snap, cx);
+                            super::search_nav::Status::at(current, matches.len())
+                        } else {
+                            super::search_nav::Status::Idle
+                        },
+                        Self::step_working_match,
+                        cx,
+                    )),
             )
             .child(
                 text_button(
@@ -2610,6 +2661,7 @@ impl DesktopView {
             .inclusion_overrides
             .get(&draft_key(&snapshot.worktree));
         if !same || cache.staging_view != staging_view || cache.group_by_dir != group_by_dir {
+            cache.matches = None;
             cache.rows = None;
             cache.visible = None;
             cache.stats = CommitTreeStats::default();
@@ -2646,6 +2698,7 @@ impl DesktopView {
                     }
                     let cache = view.daily_ui.tree_cache.get_mut();
                     cache.visible = None;
+                    cache.matches = None;
                     cache.rows = Some(Rc::new(rows));
                     cache.stats = stats;
                     cache.build = None;
@@ -2661,6 +2714,7 @@ impl DesktopView {
                 &self.daily_ui.filter,
             );
             cache.visible = None;
+            cache.matches = None;
             cache.rows = Some(Rc::new(rows));
             cache.stats = stats;
         }
@@ -2753,6 +2807,79 @@ impl DesktopView {
         assert_eq!(self.working_lead(&rows), Some(root));
     }
 
+    fn working_matches(
+        &self,
+        snapshot: &Arc<ChangesSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> (Rc<Vec<usize>>, Option<usize>) {
+        let (rows, _) = self.cached_commit_tree(snapshot, cx);
+        let matches = self
+            .daily_ui
+            .tree_cache
+            .borrow_mut()
+            .matches
+            .get_or_insert_with(|| {
+                Rc::new(
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(|(i, row)| {
+                            matches!(row, CommitTreeRow::File { .. }).then_some(i)
+                        })
+                        .collect(),
+                )
+            })
+            .clone();
+        let current = self
+            .working_lead(&rows)
+            .and_then(|i| matches.binary_search(&i).ok());
+        (matches, current)
+    }
+
+    fn step_working_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || !self.files_ready() {
+            return;
+        }
+        let Some(snapshot) = self.workspace.daily.changes.clone() else {
+            return;
+        };
+        let (matches, current) = self.working_matches(&snapshot, cx);
+        let Some(next) = super::search_nav::next(current, matches.len(), forward) else {
+            return;
+        };
+        let index = matches[next];
+        let (rows, _) = self.cached_commit_tree(&snapshot, cx);
+        for row in &rows[..index] {
+            if let CommitTreeRow::Directory {
+                collapse_key, end, ..
+            }
+            | CommitTreeRow::Group {
+                collapse_key, end, ..
+            } = row
+                && *end > index
+                && self.daily_ui.collapsed.remove(collapse_key)
+            {
+                self.daily_ui.tree_cache.get_mut().visible = None;
+            }
+        }
+        let visible = self.visible_working_rows(&rows);
+        if let Ok(pos) = visible.binary_search(&index) {
+            self.reveal_working_file(pos, &visible_file_lists(&rows, &visible));
+            self.select_working_row(&snapshot, index, Gesture::Single, cx);
+        }
+    }
+
+    fn reveal_working_file(&self, pos: usize, lists: &[Range<usize>; 2]) {
+        if self.commit_staging_view {
+            let pane = usize::from(lists[1].contains(&pos));
+            self.daily_ui.split_files_scroll[pane]
+                .scroll_to_item(pos - lists[pane].start - 1, ScrollStrategy::Center);
+        } else {
+            self.daily_ui
+                .files_scroll
+                .scroll_to_item(pos, ScrollStrategy::Center);
+        }
+    }
+
     pub(super) fn move_working_selection(
         &mut self,
         forward: bool,
@@ -2796,15 +2923,7 @@ impl DesktopView {
             files.rfind(|(pos, _)| current.is_none_or(|cur| *pos < cur))
         };
         if let Some((pos, index)) = next {
-            if self.commit_staging_view {
-                let pane = usize::from(lists[1].contains(&pos));
-                self.daily_ui.split_files_scroll[pane]
-                    .scroll_to_item(pos - lists[pane].start - 1, ScrollStrategy::Center);
-            } else {
-                self.daily_ui
-                    .files_scroll
-                    .scroll_to_item(pos, ScrollStrategy::Center);
-            }
+            self.reveal_working_file(pos, &lists);
             self.select_working_row(
                 &snapshot,
                 index,
@@ -5807,6 +5926,27 @@ mod tests {
             effective_merged_check_state(true, true, Some(PathInclusion::Exclude)),
             CheckState::Unchecked
         );
+    }
+
+    #[test]
+    fn restored_selection_must_still_match_the_filtered_file_and_side() {
+        let (_dir, target) = init_test_repo();
+        let path = Path::new("Note.txt");
+        std::fs::write(target.root.join(path), "text\n").unwrap();
+        let filter = WorkingFilter {
+            path: "note".into(),
+            kind: Some(ChangeKind::Untracked),
+        };
+        let before = staging::changes(&target).unwrap();
+        assert!(filter.includes(&before, DiffSide::Unstaged, path, true));
+        assert!(!filter.includes(&before, DiffSide::Staged, path, true));
+        assert!(filter.includes(&before, DiffSide::Unstaged, path, false));
+        run_test_git(&target.root, &["add", "Note.txt"]);
+        std::fs::write(target.root.join(path), "more\n").unwrap();
+        let after = staging::changes(&target).unwrap();
+        for split in [true, false] {
+            assert!(!filter.includes(&after, DiffSide::Unstaged, path, split));
+        }
     }
 
     #[test]

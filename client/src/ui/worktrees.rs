@@ -41,6 +41,7 @@ pub(super) struct WorktreesUi {
     owner_id: Option<WorktreeId>,
     scroll: UniformListScrollHandle,
     filter_input: Entity<TextField>,
+    match_index: usize,
 }
 
 impl WorktreesUi {
@@ -48,6 +49,7 @@ impl WorktreesUi {
         let filter_input =
             cx.new(|cx| TextField::search(msg::WORKTREE_FILTER_BRANCH_OR_FOLDER_ACTION, cx));
         cx.subscribe(&filter_input, |view, _, _: &text_field::Changed, cx| {
+            view.worktrees_ui.match_index = 0;
             view.worktrees_ui
                 .scroll
                 .scroll_to_item(0, ScrollStrategy::Top);
@@ -59,6 +61,7 @@ impl WorktreesUi {
             rows: Default::default(),
             scroll: UniformListScrollHandle::new(),
             filter_input,
+            match_index: 0,
         }
     }
 }
@@ -170,6 +173,12 @@ impl DesktopView {
         };
         let main_branch_label = rows.main.clone();
         let filtered = rows.visible.clone();
+        let match_count = filtered.len();
+        let match_index = self
+            .worktrees_ui
+            .match_index
+            .min(match_count.saturating_sub(1));
+        let searching = !raw_query.is_empty();
         drop(rows);
 
         let list_view: AnyElement = match worktrees {
@@ -195,8 +204,11 @@ impl DesktopView {
                                     idx,
                                     wt,
                                     wt_metrics,
-                                    active_path.as_deref() == Some(wt.path.as_path()),
-                                    writable,
+                                    WorktreeRowState {
+                                        active: active_path.as_deref() == Some(wt.path.as_path()),
+                                        writable,
+                                        matched: searching && idx == match_index,
+                                    },
                                     &main_branch,
                                     cx,
                                 ))
@@ -396,7 +408,29 @@ impl DesktopView {
                         .py(px(5.))
                         .border_b_1()
                         .border_color(rgb(theme().border))
-                        .child(self.worktrees_ui.filter_input.clone()),
+                        .child(super::search_nav::filter_row(
+                            "worktrees-nav",
+                            &self.worktrees_ui.filter_input,
+                            if searching {
+                                super::search_nav::Status::at(Some(match_index), match_count)
+                            } else {
+                                super::search_nav::Status::Idle
+                            },
+                            |view, forward, cx| {
+                                let ui = &mut view.worktrees_ui;
+                                let count = ui.rows.borrow().visible.len();
+                                if let Some(i) = super::search_nav::next(
+                                    Some(ui.match_index.min(count.saturating_sub(1))),
+                                    count,
+                                    forward,
+                                ) {
+                                    ui.match_index = i;
+                                    ui.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )),
                 )
             })
             .child(list_view)
@@ -1819,15 +1853,25 @@ impl DesktopView {
     }
 }
 
+struct WorktreeRowState {
+    active: bool,
+    writable: bool,
+    matched: bool,
+}
+
 fn render_worktree_row(
     idx: usize,
     wt: &LinkedWorktreeInfo,
     metrics: Option<&WorktreeMetrics>,
-    is_active: bool,
-    writable: bool,
+    state: WorktreeRowState,
     main_branch: &str,
     cx: &mut Context<DesktopView>,
 ) -> AnyElement {
+    let WorktreeRowState {
+        active: is_active,
+        writable,
+        matched,
+    } = state;
     let branch_label = worktree_display_branch(wt);
     let dir_name = wt
         .path
@@ -1878,7 +1922,9 @@ fn render_worktree_row(
         .py(px(6.))
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(if is_active {
+        .border_color(rgb(if matched {
+            theme().brand
+        } else if is_active {
             theme().active_border
         } else {
             theme().border

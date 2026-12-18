@@ -15,6 +15,7 @@ pub(super) struct IndexWindow {
     menu_bounds: window_menu::MenuBounds,
     find: Entity<TextField>,
     search_pane: usize,
+    find_case: bool,
     owner: WeakEntity<DesktopView>,
     revision: IndexRevision,
     navigation: Navigation,
@@ -166,7 +167,15 @@ impl IndexWindow {
             editor(doc.working, true, cx),
         ];
         editors[1].focus_handle(cx).focus(window, cx);
+        let find = cx.new(|cx| TextField::search(githalo::i18n::msg::WORKFLOW_FIND, cx));
+        cx.subscribe_in(&find, window, |view, _, _: &text_field::Changed, w, cx| {
+            view.search(None, w, cx);
+        })
+        .detach();
         for (i, editor) in editors.iter().enumerate() {
+            if i != 1 {
+                cx.observe(editor, |_, _, cx| cx.notify()).detach();
+            }
             cx.subscribe_in(
                 editor,
                 window,
@@ -183,7 +192,7 @@ impl IndexWindow {
                             .update(cx, |field, cx| field.set_text(":".into(), cx)),
                         _ => return,
                     }
-                    view.search_pane = i;
+                    view.set_search_pane(i, cx);
                     view.find.focus_handle(cx).focus(w, cx);
                 },
             )
@@ -203,7 +212,8 @@ impl IndexWindow {
         Self {
             menu: None,
             menu_bounds: Default::default(),
-            find: cx.new(|cx| TextField::search(githalo::i18n::msg::WORKFLOW_FIND, cx)),
+            find,
+            find_case: false,
             search_pane: 1,
             owner,
             revision: doc.revision,
@@ -213,6 +223,37 @@ impl IndexWindow {
             confirm_close: false,
             message: None,
         }
+    }
+
+    fn search(&mut self, step: Option<bool>, w: &Window, cx: &mut Context<Self>) {
+        let field = self.find.read(cx);
+        if field.is_composing() {
+            return;
+        }
+        search_nav::editor_search(
+            &self.editors[self.search_pane],
+            &self.find,
+            self.find_case,
+            step,
+            w,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_search_pane(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.search_pane == index {
+            return;
+        }
+        search_nav::switch_editor(
+            &self.editors[self.search_pane],
+            &self.editors[index],
+            &self.find,
+            self.find_case,
+            cx,
+        );
+        self.search_pane = index;
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -335,10 +376,14 @@ impl IndexWindow {
     fn pane(&self, index: usize, title: &'static str, cx: &mut Context<Self>) -> Div {
         div()
             .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, cx| v.set_search_pane(index, cx)),
+            )
+            .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
                     v.editors[index].focus_handle(cx).focus(w, cx);
-                    v.search_pane = index;
+                    v.set_search_pane(index, cx);
                     v.menu = Some(window_menu::Popup::for_editor(index, event.position));
                     cx.stop_propagation();
                     cx.notify();
@@ -405,14 +450,15 @@ impl MenuHost for IndexWindow {
                 }
             }
             Item::Head | Item::Index | Item::Working => {
-                self.search_pane = if item == Item::Head {
+                let pane = if item == Item::Head {
                     0
                 } else if item == Item::Index {
                     1
                 } else {
                     2
                 };
-                self.editors[self.search_pane].focus_handle(cx).focus(w, cx);
+                self.set_search_pane(pane, cx);
+                self.editors[pane].focus_handle(cx).focus(w, cx);
             }
             Item::TakeHead | Item::TakeWorking | Item::Restore => {
                 let source = self.editors[if item == Item::TakeWorking { 2 } else { 0 }].read(cx);
@@ -440,25 +486,12 @@ impl MenuHost for IndexWindow {
                 }
             }
             Item::Find => {
-                self.search_pane = active;
+                self.set_search_pane(active, cx);
                 self.find.focus_handle(cx).focus(w, cx);
             }
-            Item::FindNext => {
-                let query = self.find.read(cx).text().to_owned();
-                self.editors[self.search_pane].update(cx, |ed, cx| {
-                    if let Some(line) = query
-                        .strip_prefix(':')
-                        .and_then(|s| s.parse::<usize>().ok())
-                    {
-                        ed.goto_line(line, w, cx);
-                    } else if !query.is_empty() {
-                        if ed.matches_query(&query) {
-                            ed.step_find_match(1, w, cx);
-                        } else {
-                            ed.set_find_query(query, false, w, cx);
-                        }
-                    }
-                });
+            Item::FindNext | Item::FindPrevious => {
+                self.set_search_pane(active, cx);
+                self.search(Some(item == Item::FindNext), w, cx);
             }
             Item::Undo | Item::Redo | Item::Cut | Item::Copy | Item::Paste | Item::SelectAll => {
                 let target = if matches!(item, Item::Copy | Item::SelectAll) {
@@ -477,6 +510,12 @@ impl MenuHost for IndexWindow {
 impl Render for IndexWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.editors[1].read(cx).is_dirty();
+        let query = self.find.read(cx).text();
+        let status = if query.is_empty() || search_nav::line_number(query).is_some() {
+            search_nav::Status::Idle
+        } else {
+            search_nav::Status::editor(self.editors[self.search_pane].read(cx))
+        };
         let root = div()
             .key_context("IndexWindow")
             .flex()
@@ -491,6 +530,12 @@ impl Render for IndexWindow {
                     view.editors[view.search_pane].focus_handle(cx).focus(w, cx);
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &workflow::FocusDiffSearch, w, cx| {
+                view.execute(Item::Find, w, cx)
+            }))
+            .on_action(cx.listener(|view, _: &workflow::FindPrevious, w, cx| {
+                view.execute(Item::FindPrevious, w, cx)
             }))
             .on_action(cx.listener(|view, _: &workflow::FindNext, w, cx| {
                 view.execute(Item::FindNext, w, cx)
@@ -569,9 +614,17 @@ impl Render for IndexWindow {
                         .child(self.find.clone()),
                 )
                 .child(
-                    icon_button("index-next", Icon::Search, tr!(WORKFLOW_NEXT))
-                        .on_click(cx.listener(|v, _, w, cx| v.execute(Item::FindNext, w, cx))),
-                ),
+                    search_nav::case_button(self.find_case).on_click(cx.listener(|v, _, w, cx| {
+                        v.find_case = !v.find_case;
+                        v.search(None, w, cx);
+                    })),
+                )
+                .child(search_nav::controls(
+                    "index-nav",
+                    status,
+                    |v, forward, w, cx| v.search(Some(forward), w, cx),
+                    cx,
+                )),
         )
         .child(
             div()
