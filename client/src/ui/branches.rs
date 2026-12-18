@@ -1985,16 +1985,12 @@ impl DesktopView {
 
     /// Context menu for the Branches Settings gear button.
     pub(super) fn branch_tree_settings_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mark = |on: bool| if on { "✓  " } else { "    " };
         let filter_mode = self.branches_click_mode == BranchClickMode::Filter;
         let mut items = vec![
-            menu_item(
+            super::overlay::marked_menu_item(
                 "bt-setting-group",
-                format!(
-                    "{}{}",
-                    mark(self.branches_group_by_dir),
-                    tr!(BRANCH_MENU_GROUP_DIRECTORY)
-                ),
+                tr!(BRANCH_MENU_GROUP_DIRECTORY),
+                self.branches_group_by_dir,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -2003,13 +1999,10 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "bt-setting-tags",
-                format!(
-                    "{}{}",
-                    mark(self.branches_show_tags),
-                    tr!(BRANCH_MENU_SHOW_TAGS)
-                ),
+                tr!(BRANCH_MENU_SHOW_TAGS),
+                self.branches_show_tags,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -2018,13 +2011,10 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "bt-setting-favs",
-                format!(
-                    "{}{}",
-                    mark(self.branches_only_favorites),
-                    tr!(BRANCH_MENU_SHOW_ONLY_FAVORITES)
-                ),
+                tr!(BRANCH_MENU_SHOW_ONLY_FAVORITES),
+                self.branches_only_favorites,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -2034,13 +2024,10 @@ impl DesktopView {
                 },
             ),
             menu_rule(),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "bt-setting-mode-filter",
-                format!(
-                    "{}{}",
-                    mark(filter_mode),
-                    tr!(BRANCH_MENU_FILTER_LOG_BRANCH_SELECTION)
-                ),
+                tr!(BRANCH_MENU_FILTER_LOG_BRANCH_SELECTION),
+                filter_mode,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -2049,13 +2036,10 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            super::overlay::marked_menu_item(
                 "bt-setting-mode-navigate",
-                format!(
-                    "{}{}",
-                    mark(!filter_mode),
-                    tr!(BRANCH_MENU_NAVIGATE_LOG_BRANCH_SELECTION)
-                ),
+                tr!(BRANCH_MENU_NAVIGATE_LOG_BRANCH_SELECTION),
+                !filter_mode,
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -3275,8 +3259,20 @@ pub(super) fn menu_item_shortcut(
     on_click: impl Fn(&mut DesktopView, &gpui::ClickEvent, &mut Window, &mut Context<DesktopView>)
     + 'static,
 ) -> AnyElement {
+    marked_menu_item_shortcut(id, label, shortcut, false, cx, on_click)
+}
+
+pub(super) fn marked_menu_item_shortcut(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: &'static str,
+    checked: bool,
+    cx: &mut Context<DesktopView>,
+    on_click: impl Fn(&mut DesktopView, &gpui::ClickEvent, &mut Window, &mut Context<DesktopView>)
+    + 'static,
+) -> AnyElement {
     let on_click = std::rc::Rc::new(on_click);
-    super::window_menu::shortcut_row(id, label.into(), shortcut)
+    super::window_menu::shortcut_row(id, label.into(), shortcut, checked)
         .on_click(cx.listener(move |view, event, window, cx| {
             cx.stop_propagation();
             view.run_menu_action(event, window, cx, std::rc::Rc::clone(&on_click));

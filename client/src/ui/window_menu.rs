@@ -79,13 +79,14 @@ pub(super) fn shortcut_row(
     id: impl Into<gpui::ElementId>,
     label: gpui::SharedString,
     shortcut: &'static str,
+    checked: bool,
 ) -> gpui::Stateful<Div> {
-    div()
+    overlay::menu_row(checked)
         .id(id)
         .role(Role::MenuItem)
+        .when(checked, |row| row.aria_toggled(gpui::Toggled::True))
         .aria_label(label.clone())
         .tab_index(0)
-        .px(px(8.))
         .py(px(4.))
         .min_h(px(27.))
         .rounded(px(4.))
@@ -95,7 +96,7 @@ pub(super) fn shortcut_row(
         .gap(px(14.))
         .button_feedback()
         .focus_visible(|s| s.bg(rgb(theme().active)))
-        .child(div().text_color(rgb(theme().text)).child(label))
+        .child(elide(label).flex_1().text_color(rgb(theme().text)))
         .child(
             div()
                 .flex_shrink_0()
@@ -686,7 +687,7 @@ pub(super) fn with_menu<T: MenuHost>(
     };
     let mut menu = overlay::menu_panel(
         "window-popup",
-        px(width).min((viewport.width - px(16.)).max(px(1.))),
+        px(width + overlay::MENU_GUTTER).min((viewport.width - px(16.)).max(px(1.))),
         (viewport.height - top - px(16.)).max(px(1.)),
     )
     .track_scroll(&popup.scroll);
@@ -712,7 +713,7 @@ pub(super) fn with_menu<T: MenuHost>(
             continue;
         }
         menu = menu.child(
-            shortcut_row(id, name, hint)
+            shortcut_row(id, name, hint, false)
                 .when(popup.selected == Some(offset), |s| {
                     s.bg(rgb(theme().active))
                 })

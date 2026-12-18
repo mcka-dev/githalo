@@ -1799,24 +1799,24 @@ impl Render for Inspector {
         .when_some(self.popup.as_ref(), |root, (point, _)| {
             root.child(
                 super::overlay::cursor_menu(*point).child(
-                    div()
-                        .id("inspect-copy-popup")
-                        .occlude()
-                        .bg(rgb(theme().popup))
-                        .p(px(4.))
+                    super::overlay::menu_panel("inspect-copy-popup", px(160.), px(64.))
                         .on_mouse_down_out(cx.listener(|v, _, _, cx| {
                             v.popup = None;
                             cx.notify();
                         }))
                         .child(
-                            text_button("inspect-copy", tr!(COMMON_COPY), false).on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    if let Some((_, text)) = v.popup.take() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
+                            super::window_menu::shortcut_row(
+                                "inspect-copy",
+                                tr!(COMMON_COPY).into(),
+                                "",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some((_, text)) = v.popup.take() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    cx.notify();
+                                }
+                            })),
                         ),
                 ),
             )

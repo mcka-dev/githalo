@@ -202,10 +202,8 @@ impl DesktopView {
                     format!("{}  {}", tr!(COMMON_UPSTREAM), upstream.to_string_lossy())
                 })
             };
-            let primary = if is_current {
-                menu_label(format!("✓  {label}"), subtitle)
-            } else if occupied || !enabled {
-                menu_label(label.clone(), subtitle)
+            let primary = if is_current || occupied || !enabled {
+                marked_menu_label(label.clone(), subtitle, is_current)
             } else {
                 let snapshot = snapshot.clone();
                 let reference = branch.reference.clone();
@@ -1899,13 +1897,20 @@ impl DesktopView {
 }
 
 fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
+    marked_menu_label(label, subtitle, false)
+}
+
+fn marked_menu_label(
+    label: impl Into<SharedString>,
+    subtitle: Option<String>,
+    checked: bool,
+) -> AnyElement {
     let label = label.into();
-    div()
+    super::overlay::menu_row(checked)
         .flex()
         .flex_col()
         .min_h(px(27.))
         .justify_center()
-        .px(px(8.))
         .py(px(3.))
         .text_color(rgb(theme().muted))
         .child(elide(label))

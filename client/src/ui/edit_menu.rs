@@ -1,5 +1,5 @@
 use super::components::{ButtonFeedback, theme};
-use super::overlay::{cursor_menu, menu_panel, menu_rule};
+use super::overlay::{MENU_GUTTER, cursor_menu, menu_panel, menu_row, menu_rule};
 use githalo::tr;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Focusable, KeyBinding, Pixels, Point, Role, Stateful,
@@ -246,7 +246,7 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
         let menu = self.edit_menu()?;
         let mut panel = menu_panel(
             "edit-menu",
-            px(224.),
+            px(224. + MENU_GUTTER),
             window.viewport_size().height - px(16.),
         )
         .cursor(CursorStyle::Arrow)
@@ -258,7 +258,7 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
             let (label, shortcut) = command.caption();
             let enabled = self.can_run_menu_command(command, menu);
             panel = panel.child(
-                div()
+                menu_row(false)
                     .id(("edit-menu-command", index))
                     .role(Role::MenuItem)
                     .aria_label(label)
@@ -266,7 +266,6 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
                     .aria_disabled(!enabled)
                     .rounded(px(4.))
                     .min_h(px(27.))
-                    .px(px(8.))
                     .flex()
                     .items_center()
                     .justify_between()

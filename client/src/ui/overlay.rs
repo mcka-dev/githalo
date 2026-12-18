@@ -271,7 +271,7 @@ impl MenuKind {
 }
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
-    match kind {
+    let width = match kind {
         #[cfg(windows)]
         MenuKind::Application { .. } => super::window_menu::MENU_WIDTH,
         MenuKind::Branches => 360.,
@@ -291,7 +291,8 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::WorktreeItem(_) => 280.,
         MenuKind::DiffText { .. } => 228.,
         _ => 242.,
-    }
+    };
+    width + MENU_GUTTER
 }
 
 fn menu_offset() -> Point<Pixels> {
@@ -1661,7 +1662,7 @@ impl DesktopView {
             .anchor
             .left()
             .max(viewport.width - submenu.anchor.right());
-        let width = px(280. * scale).min((available_width - px(16.)).max(px(120.)));
+        let width = px((280. + MENU_GUTTER) * scale).min((available_width - px(16.)).max(px(120.)));
         Some(
             anchored()
                 .attach(submenu.anchor, gpui::Anchor::TopRight)
@@ -2288,14 +2289,10 @@ impl DesktopView {
                             return None;
                         }
                         let is_member = row.members.contains(&id);
-                        let label = if is_member {
-                            format!("✓   {}", row.name)
-                        } else {
-                            row.name.clone()
-                        };
-                        Some(menu_item(
+                        Some(marked_menu_item(
                             ("membership-group", group.get() as usize),
-                            label,
+                            row.name.clone(),
+                            is_member,
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -3289,6 +3286,35 @@ pub(super) fn menu_panel(
         .shadow(popup_shadow())
 }
 
+// Reserve the same icon column even in menus without marked commands.
+pub(super) const MENU_GUTTER: f32 = 20.;
+
+pub(super) fn menu_indicator() -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(8.))
+        .top_0()
+        .bottom_0()
+        .w(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+pub(super) fn menu_row(checked: bool) -> gpui::Div {
+    div()
+        .relative()
+        .pl(px(8. + MENU_GUTTER))
+        .pr(px(8.))
+        .when(checked, |row| {
+            row.child(
+                menu_indicator()
+                    .text_color(rgb(theme().brand_text))
+                    .child("✓"),
+            )
+        })
+}
+
 pub(super) fn menu_item(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -3296,18 +3322,29 @@ pub(super) fn menu_item(
     cx: &mut Context<DesktopView>,
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
 ) -> AnyElement {
+    marked_menu_item(id, label, false, subtitle, cx, run)
+}
+
+pub(super) fn marked_menu_item(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    subtitle: Option<String>,
+    cx: &mut Context<DesktopView>,
+    run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
+) -> AnyElement {
     let label = label.into();
     let run = Rc::new(run);
-    div()
+    menu_row(checked)
         .id(id)
         .role(Role::MenuItem)
+        .when(checked, |row| row.aria_toggled(gpui::Toggled::True))
         .aria_label(label.clone())
         .tab_index(0)
         .flex()
         .flex_col()
         .justify_center()
         .min_h(px(27.))
-        .px(px(8.))
         .py(px(3.))
         .rounded(px(4.))
         .button_feedback()
