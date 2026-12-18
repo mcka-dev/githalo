@@ -103,7 +103,6 @@ pub(super) fn missing_parent_panel<V: 'static>(
 enum SummaryMode {
     Compact,
     Right { split: Option<u16> },
-    Preview,
     Fill,
 }
 
@@ -180,6 +179,11 @@ impl DesktopView {
             && !shelf_diff
             && !commit_diff
             && !project_file_active;
+        let docked_diff = self
+            .workspace
+            .selected_file
+            .as_deref()
+            .filter(|_| log_active);
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
@@ -191,8 +195,6 @@ impl DesktopView {
         let log_and_details_width = (available - branches_occupied).max(px(280.));
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
             || (show_branch_column && log_and_details_width < px(804. * scale));
-        // Opening a preview never shifts the log. Only an explicit drag borrows
-        // space from it, and the normal dock returns as soon as the file closes.
         let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         let details_visible = if compact_history {
@@ -201,8 +203,8 @@ impl DesktopView {
             self.show_commit_details
         };
         self.history_details
-            .right_preview_visible
-            .set(log_active && details_visible && !details_bottom && has_commit_file);
+            .docked_diff_visible
+            .set(docked_diff.is_some());
         let log_tab_title = tr!(LOG_HISTORY);
         let has_documents = !log_active
             || !self.workspace.open_project_files.is_empty()
@@ -494,7 +496,8 @@ impl DesktopView {
                                 .child(
                                     text_button(
                                         "toggle-commit-details",
-                                        if compact_history && details_shown {
+                                        if compact_history && details_shown && docked_diff.is_none()
+                                        {
                                             tr!(LOG_BACK_HISTORY)
                                         } else {
                                             tr!(LOG_DETAILS)
@@ -622,9 +625,9 @@ impl DesktopView {
                 if show_branch_column {
                     row = row.child(self.branches_panel(branches_panel_width, cx));
                 }
-                if compact_history && details_visible {
-                    row.child(self.details(log_and_details_width, viewport_height, cx))
-                } else if details_visible && details_bottom {
+                let upper = if compact_history && details_visible && docked_diff.is_none() {
+                    self.details(log_and_details_width, cx)
+                } else if details_visible && (details_bottom || compact_history) {
                     let max_bottom_h =
                         (viewport_height - px(268. * scale)).clamp(px(134.), px(640.));
                     let bottom_h = self
@@ -655,37 +658,35 @@ impl DesktopView {
                                 cx.stop_propagation();
                             }),
                         );
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.log(log_and_details_width, cx))
-                            .child(resize_handle)
-                            .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
-                    )
-                } else if details_visible {
-                    let (width, grip) = if has_commit_file {
-                        (
-                            self.history_details.preview.width(
-                                log_and_details_width,
-                                details_width,
-                                scale,
-                            ),
-                            preview::SASH_WIDTH,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(self.log(log_and_details_width, cx))
+                        .child(resize_handle)
+                        .child(
+                            self.details_bottom(log_and_details_width, bottom_h, cx)
+                                .when(docked_diff.is_some(), |details| {
+                                    details.max_h(relative(0.52)).overflow_hidden()
+                                }),
                         )
-                    } else {
-                        (details_width, px(0.))
-                    };
-                    row.child(self.log((log_and_details_width - width).max(px(220.)), cx))
-                        .when(has_commit_file, |row| {
-                            row.child(self.preview_sash(width, cx))
-                        })
-                        .child(self.details(width - grip, viewport_height, cx))
+                } else if details_visible {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(self.log((log_and_details_width - details_width).max(px(220.)), cx))
+                        .child(self.details(details_width, cx))
                 } else {
-                    row.child(self.log(log_and_details_width, cx))
+                    self.log(log_and_details_width, cx)
+                };
+                if let Some(path) = docked_diff {
+                    row.child(self.with_commit_diff_preview(upper, path, log_and_details_width, cx))
+                } else {
+                    row.child(upper)
                 }
             })
     }
@@ -1331,13 +1332,7 @@ impl DesktopView {
             .collect()
     }
 
-    fn build_changes_header(
-        &self,
-        width: Pixels,
-        multi_commit: bool,
-        file_count: usize,
-        patch_open: bool,
-    ) -> Div {
+    fn build_changes_header(&self, width: Pixels, multi_commit: bool, file_count: usize) -> Div {
         let file_count_label = (self.workspace.missing_changes_parent.is_none()
             && (!self.history_details.selection.changes_loading || self.history_details.holding))
             .then(|| super::daily::commit_file_count_suffix(file_count));
@@ -1369,7 +1364,7 @@ impl DesktopView {
             }))
             .child(div().flex_1())
             .when(
-                !patch_open
+                self.workspace.selected_file.is_none()
                     && file_count > 0
                     && width >= px(if is_zh() { 260. } else { 310. } * self.ui_scale as f32 / 100.),
                 |h| {
@@ -1384,7 +1379,7 @@ impl DesktopView {
             )
     }
 
-    fn details(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .w(width)
             .h_full()
@@ -1395,9 +1390,6 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border));
-        if let Some(path) = self.workspace.selected_file.as_deref() {
-            return panel.child(self.right_diff_preview(path, width - px(1.), height, cx));
-        }
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
             return panel.child(pending_rows(7));
@@ -1410,7 +1402,7 @@ impl DesktopView {
 
         let file_count = self.history_details.frame.files.len();
         let changes_header =
-            self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
+            self.build_changes_header(width, selected_commits.len() > 1, file_count);
 
         if selected_commits.len() == 1 {
             let geometry = Rc::new(Cell::new(None));
@@ -1521,7 +1513,7 @@ impl DesktopView {
         }
     }
 
-    /// 底部停靠模式下的提交详情：宽屏左侧展示完整虚拟化变更文件树、右侧平铺元信息/多选列表或全幅内联 Diff，窄屏自动退回单栏。
+    /// Dock commit details and the changed files below the log in the bottom layout.
     fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
@@ -1544,20 +1536,9 @@ impl DesktopView {
 
         let scale = self.ui_scale as f32 / 100.;
         if width < px(560. * scale) {
-            if let Some(path) = self.workspace.selected_file.as_deref() {
-                return div()
-                    .w(width)
-                    .h(height)
-                    .min_h_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(theme().panel))
-                    .child(self.patch(path, false, width, cx));
-            }
             let file_count = self.history_details.frame.files.len();
             let changes_header =
-                self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
+                self.build_changes_header(width, selected_commits.len() > 1, file_count);
             return div()
                 .w(width)
                 .h(height)
@@ -1585,48 +1566,9 @@ impl DesktopView {
         }
 
         let left_w = (width * 0.34).clamp(px(250.), px(420.));
-        let patch_open = self.workspace.selected_file.is_some();
         let file_count = self.history_details.frame.files.len();
         let changes_header =
-            self.build_changes_header(left_w, selected_commits.len() > 1, file_count, patch_open);
-
-        let context_strip = patch_open.then(|| {
-            let summary_title = if selected_commits.len() == 1 {
-                let commit = selected_commits[0];
-                format!("{} · {}", short_oid(&commit.oid), subject(commit))
-            } else {
-                tr_format!(LogCommitsSelected, count = selected_commits.len())
-            };
-            div()
-                .h(px(32.))
-                .px(px(10.))
-                .gap(px(6.))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .bg(rgb(theme().sidebar_bg))
-                .border_b_1()
-                .border_color(rgb(theme().border))
-                .child(elide(summary_title).flex_1().min_w_0().text_size(px(11.5)))
-                .child(
-                    text_button(
-                        "bottom-details-back-summary",
-                        if selected_commits.len() == 1 {
-                            tr!(LOG_SUMMARY)
-                        } else {
-                            tr!(LOG_COMMITS)
-                        },
-                        false,
-                    )
-                    .h(px(22.))
-                    .px(px(7.))
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.commit_diff_expanded = false;
-                        view.dispatch(Action::CloseDiff, cx);
-                    })),
-                )
-        });
+            self.build_changes_header(left_w, selected_commits.len() > 1, file_count);
 
         let left_pane = div()
             .w(left_w)
@@ -1636,7 +1578,6 @@ impl DesktopView {
             .flex()
             .flex_col()
             .bg(rgb(theme().panel))
-            .children(context_strip)
             .child(changes_header)
             .child(
                 div()
@@ -1656,33 +1597,28 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border))
-            .child(
-                if let Some(path) = self.workspace.selected_file.as_deref() {
-                    self.patch(path, false, width - left_w - px(1.), cx)
-                        .into_any_element()
-                } else if selected_commits.len() == 1 {
-                    self.commit_summary(
-                        selected_commits[0],
-                        SummaryMode::Fill,
-                        width - left_w - px(1.),
+            .child(if selected_commits.len() == 1 {
+                self.commit_summary(
+                    selected_commits[0],
+                    SummaryMode::Fill,
+                    width - left_w - px(1.),
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.multi_commit_header(&selected_commits, cx))
+                    .child(self.multi_commit_scroll_list(
+                        "bottom-multi-commit-scroll",
+                        &selected_commits,
                         cx,
-                    )
+                    ))
                     .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.multi_commit_header(&selected_commits, cx))
-                        .child(self.multi_commit_scroll_list(
-                            "bottom-multi-commit-scroll",
-                            &selected_commits,
-                            cx,
-                        ))
-                        .into_any_element()
-                },
-            );
+            });
 
         div()
             .w(width)
@@ -2501,7 +2437,6 @@ impl DesktopView {
                     // or the asynchronous containing-branch badges arrive.
                     pane.h(rems(17.)).max_h(relative(0.50))
                 }),
-            SummaryMode::Preview => pane.flex_shrink_0().max_h(relative(0.38)),
             SummaryMode::Fill => pane.flex_1().min_h_0(),
         };
         pane.bg(rgb(theme().sidebar_bg))
@@ -3123,9 +3058,7 @@ impl DesktopView {
                     ) as ExpandOmittedFn
                 });
             if !side_by_side {
-                let gutter = if place == DiffPlace::Inline
-                    && self.commit_details_position == CommitDetailsPosition::Right
-                {
+                let gutter = if place == DiffPlace::Inline && narrow_preview(width) {
                     UnifiedGutter::Compact
                 } else {
                     UnifiedGutter::Both
@@ -3248,19 +3181,16 @@ impl DesktopView {
             ))
     }
 
-    fn patch(&self, path: &Path, top_border: bool, width: Pixels, cx: &mut Context<Self>) -> Div {
+    fn docked_commit_patch(&self, path: &Path, width: Pixels, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .when(top_border, |d| {
-                d.border_t_1().border_color(rgb(theme().border))
-            })
             .child(self.commit_diff_toolbar(path, width, DiffPlace::Inline, cx))
             .child(self.render_commit_patch_body(
-                if self.uses_preview_layout(width) {
+                if narrow_preview(width) {
                     self.history_details.narrow_preview_split
                 } else {
                     self.diff_side_by_side
@@ -3330,7 +3260,7 @@ impl DesktopView {
             || (!self.workspace.changes_contiguous && githalo::image_diff::supported(path));
         let layout = CommitTools::for_width(place, width, self.ui_scale as f32 / 100.);
         let inline = place == DiffPlace::Inline;
-        let narrow = inline && self.uses_preview_layout(width);
+        let narrow = inline && narrow_preview(width);
         let compact_tools = inline && width < px(280.);
         let fullscreen = place == DiffPlace::Fullscreen;
         let (order, files) = self.commit_file_order();
@@ -3458,7 +3388,7 @@ impl DesktopView {
                 })
                 .child(
                     elide(if inline {
-                        file_name(path)
+                        tr_format!(LogChangesOfFile, file = file_name(path))
                     } else {
                         path_label.clone()
                     })
@@ -3638,20 +3568,12 @@ impl DesktopView {
                     })),
                 )
                 .child(
-                    icon_button(
-                        "close-commit-diff",
-                        Icon::Close,
-                        if inline && self.commit_details_position == CommitDetailsPosition::Right {
-                            tr!(LOG_BACK_CHANGED_FILES_ESC)
-                        } else {
-                            tr!(LOG_CLOSE_DIFF)
-                        },
-                    )
-                    .size(px(22.))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.close_diff(cx);
-                        view.log_focus.focus(window, cx);
-                    })),
+                    icon_button("close-commit-diff", Icon::Close, tr!(LOG_CLOSE_DIFF))
+                        .size(px(22.))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.close_diff(cx);
+                            view.log_focus.focus(window, cx);
+                        })),
                 );
         }
         bar
@@ -4338,7 +4260,7 @@ pub(super) struct HistoryDetails {
     delay: LoadingDelay,
     selection: DetailSelection,
     pub(super) preview: preview::PreviewState,
-    pub(super) right_preview_visible: Cell<bool>,
+    pub(super) docked_diff_visible: Cell<bool>,
     file_click: Option<Point<Pixels>>,
     body_expanded: bool,
     // A narrow preview has its own temporary layout, independent of the
@@ -4586,7 +4508,7 @@ impl HistoryDetails {
                 diff = None;
             }
         }
-        let result = self.update_details_inner(
+        self.update_details_inner(
             DetailSelection {
                 worktree,
                 commits,
@@ -4607,11 +4529,7 @@ impl HistoryDetails {
             },
             diff,
             true,
-        );
-        if result.0.file && self.selection.file.is_some() {
-            self.preview.select(workspace, &self.changes);
-        }
-        result
+        )
     }
 
     #[cfg(test)]
@@ -4640,9 +4558,7 @@ impl HistoryDetails {
             || self.selection.file_parent != selection.file_parent;
         if file {
             self.file_click = None;
-            if commit || self.selection.file.is_none() || selection.file.is_none() {
-                self.preview = preview::PreviewState::default();
-            }
+            self.preview.end_drag();
         }
         if commit {
             self.body_expanded = false;

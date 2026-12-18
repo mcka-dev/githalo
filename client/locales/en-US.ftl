@@ -1435,6 +1435,7 @@ log-cannot-display-commits-repository = Unable to display commits for this repos
 log-changed-files = Changed Files
 log-changed-files-selected-commit = Changed files in selected commit
 log-changes = Changes
+log-changes-of-file = Changes in { $file }
 log-changes-parent = Changes to parent #{ $parent-index } ({ $short }) · { $file-count }
 log-checking-containing-branches-action = Checking containing branches…
 log-clear-multi-selection = Clear multi-selection
