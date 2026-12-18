@@ -94,6 +94,8 @@ fn native_workflow_round_trip() {
                 let mut phase = 0;
                 let mut undo_step = 0;
                 let mut branch_step = 0;
+                let mut menu_scales = [90, 100, 110, 130].into_iter();
+                let mut check_menu_at: Option<(gpui::Point<gpui::Pixels>, u16, u16)> = None;
                 let mut staged = false;
                 let mut unstaged = false;
                 let mut opened_menu = false;
@@ -209,6 +211,34 @@ fn native_workflow_round_trip() {
                                     }
                                     if branch_step < 9 {
                                         if v.workspace.daily.branches_loading || !v.can_start_repo_op() {
+                                            return false;
+                                        }
+                                        if let Some((cursor, scale, original_scale)) = check_menu_at.take() {
+                                            let bounds = v.test_menu_scroll.bounds();
+                                            if bounds.size.height == px(0.) {
+                                                check_menu_at = Some((cursor, scale, original_scale));
+                                                return false;
+                                            }
+                                            eprintln!("menu at {scale}%: cursor={cursor:?}, panel={bounds:?}");
+                                            assert!((bounds.bottom() - (cursor.y - px(4.))).abs() <= px(1.));
+                                            assert!((bounds.left() - (cursor.x + px(2.))).abs() <= px(1.));
+                                            v.close_overlay(w, cx);
+                                            v.ui_scale = original_scale;
+                                            w.set_rem_size(px(16. * original_scale as f32 / 100.));
+                                        }
+                                        if let Some(scale) = menu_scales.next() {
+                                            let cursor = gpui::point(px(60.), w.viewport_size().height - px(24.));
+                                            check_menu_at = Some((cursor, scale, v.ui_scale));
+                                            v.ui_scale = scale;
+                                            w.set_rem_size(px(16. * scale as f32 / 100.));
+                                            v.test_menu_scroll = gpui::ScrollHandle::new();
+                                            // Keep the test independent of the monitor's available desktop space.
+                                            v.overlay = Some(Overlay::Menu {
+                                                kind: MenuKind::BranchTreeSettings,
+                                                anchor: cursor,
+                                                allow_native: false,
+                                            });
+                                            cx.notify();
                                             return false;
                                         }
                                         match branch_step {

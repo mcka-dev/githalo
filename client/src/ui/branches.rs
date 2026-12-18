@@ -3192,7 +3192,6 @@ pub(super) fn menu_item_shortcut(
     + 'static,
 ) -> AnyElement {
     let label = label.into();
-    super::overlay::record_menu_height(27.0);
     let on_click = std::rc::Rc::new(on_click);
     div()
         .id(id)

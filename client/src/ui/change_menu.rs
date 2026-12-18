@@ -27,7 +27,7 @@ use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, ExpandOmittedFn, ParsedPatch,
     render_patch_view_with_options,
 };
-use super::overlay::{Dialog, Overlay, dialog_heading, menu_rule, record_menu_height};
+use super::overlay::{Dialog, Overlay, dialog_heading, menu_rule};
 use super::{Confirm, DesktopView, FullscreenDiffSource, TextField};
 
 const MAX_LOCAL_DIFF_UNDO_STEPS: usize = 20;
@@ -330,7 +330,6 @@ fn ctx_item(
     + 'static,
 ) -> AnyElement {
     let label = label.into();
-    record_menu_height(if subtitle.is_some() { 40.0 } else { 26.0 });
     let title_row = div()
         .flex()
         .items_center()

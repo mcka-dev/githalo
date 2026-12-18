@@ -937,7 +937,6 @@ pub(super) fn disabled_item(
     hint: &'static str,
     unsupported: bool,
 ) -> AnyElement {
-    overlay::record_menu_height(27.);
     div()
         .id(id)
         .role(Role::MenuItem)

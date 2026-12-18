@@ -1900,7 +1900,6 @@ impl DesktopView {
 
 fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
     let label = label.into();
-    super::overlay::record_menu_height(if subtitle.is_some() { 42.0 } else { 27.0 });
     div()
         .flex()
         .flex_col()

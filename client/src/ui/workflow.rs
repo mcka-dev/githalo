@@ -685,7 +685,6 @@ fn application_submenu_item(
     expanded: bool,
     cx: &mut Context<DesktopView>,
 ) -> AnyElement {
-    overlay::record_menu_height(27.);
     let bounds = Rc::new(std::cell::Cell::new(None));
     let open = Rc::new({
         let bounds = bounds.clone();
