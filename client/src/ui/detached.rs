@@ -1169,6 +1169,7 @@ impl Inspector {
                             })
                             .child(super::history::commit_subject(commit))
                             .children(commit.refs.first().map(history::ref_pill_compact))
+                            .child(super::history::author_avatar(commit, 17.))
                             .child(elide(commit.author.clone()).w(gpui::relative(0.20)))
                             .on_click(cx.listener(move |v, event: &gpui::ClickEvent, w, cx| {
                                 let m = event.modifiers();
@@ -1342,8 +1343,18 @@ impl Inspector {
                                     .min_w_0()
                                     .child(elide(commit.subject.clone()))
                                     .child(
-                                        elide(format!("{} · {}", commit.author, commit.date))
-                                            .text_color(rgb(theme().muted)),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(super::history::author_avatar(commit, 18.))
+                                            .child(
+                                                elide(format!(
+                                                    "{} · {}",
+                                                    commit.author, commit.date
+                                                ))
+                                                .text_color(rgb(theme().muted)),
+                                            ),
                                     ),
                             )
                         },

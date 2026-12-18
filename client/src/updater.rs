@@ -951,6 +951,35 @@ struct CurlOutput {
     stderr: String,
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn fetch_small_image(url: &str, cancel: &Arc<AtomicBool>) -> Option<Vec<u8>> {
+    const LIMIT: usize = 256 * 1024;
+    let proxy = crate::proxy::network_proxy_for(None).ok()?.policy;
+    let attempt = resolve_updater_proxy_attempts_from(Some(proxy), url, 1).pop()?;
+    let output = run_curl_capture(
+        &[
+            "--disable",
+            "--silent",
+            "--fail",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            &LIMIT.to_string(),
+            url,
+        ],
+        &[],
+        &attempt,
+        Some(cancel),
+        LIMIT + 1,
+    )
+    .ok()?;
+    (output.exit_code == Some(0) && output.stdout.len() <= LIMIT).then_some(output.stdout)
+}
+
 fn run_curl_capture(
     args: &[&str],
     extra_args: &[String],

@@ -16,6 +16,7 @@ pub mod cross_history;
 pub mod diff_apply;
 pub mod git;
 pub mod git_env;
+pub mod gravatar;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;

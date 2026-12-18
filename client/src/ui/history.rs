@@ -1941,7 +1941,7 @@ impl DesktopView {
                                     .gap(px(6.))
                                     .min_w_0()
                                     .text_size(rems(0.71))
-                                    .child(author_avatar(&commit.author, 15.))
+                                    .child(author_avatar(commit, 15.))
                                     .child(
                                         elide(commit.author.clone())
                                             .flex_1()
@@ -2579,7 +2579,7 @@ impl DesktopView {
                     .items_center()
                     .min_w_0()
                     .gap(px(6.))
-                    .child(author_avatar(&commit.author, 18.))
+                    .child(author_avatar(commit, 18.))
                     .child(elide(commit.author.clone()))
                     .into_any_element(),
             ))
@@ -3831,7 +3831,7 @@ fn commit_columns(
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
-                    .child(author_avatar(&commit.author, 17.))
+                    .child(author_avatar(commit, 17.))
                     .child(
                         elide(commit.author.clone())
                             .flex_1()
@@ -3901,7 +3901,8 @@ fn render_styled_subject(raw: &str) -> Div {
     elide(raw.to_owned()).flex_1()
 }
 
-fn author_avatar(author: &str, size_px: f32) -> Div {
+pub(super) fn author_avatar(commit: &Commit, size_px: f32) -> impl IntoElement {
+    let author = &commit.author;
     let t = theme();
     let mut hash: usize = 5381;
     for b in author.bytes() {
@@ -3909,7 +3910,7 @@ fn author_avatar(author: &str, size_px: f32) -> Div {
     }
     let bg = t.avatar_palette[hash % t.avatar_palette.len()];
     let initials = extract_initials(author);
-    div()
+    let fallback = div()
         .size(px(size_px))
         .flex_shrink_0()
         .rounded(px(999.))
@@ -3920,7 +3921,12 @@ fn author_avatar(author: &str, size_px: f32) -> Div {
         .text_size(px((size_px * 0.52).max(9.)))
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(t.avatar_fg))
-        .child(initials)
+        .child(initials);
+    super::avatars::Avatar {
+        id: commit.gravatar,
+        size: size_px,
+        fallback,
+    }
 }
 
 fn extract_initials(author: &str) -> String {

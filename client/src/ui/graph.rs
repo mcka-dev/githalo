@@ -442,6 +442,7 @@ mod tests {
             parents: parent.into_iter().map(String::from).collect(),
             subject: String::new(),
             author: String::new(),
+            gravatar: None,
             date: String::new(),
             timestamp: None,
             refs: Vec::new(),

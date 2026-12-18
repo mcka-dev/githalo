@@ -1013,6 +1013,7 @@ impl Checkout {
             parents,
             subject,
             author,
+            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
             date,
             timestamp,
             refs: Vec::new(),

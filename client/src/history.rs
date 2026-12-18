@@ -20,8 +20,8 @@ pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
 /// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
 pub const FULL_FILE_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
-/// 统一 `git log` 输出格式：OID / 父节点 / 作者 / 短日期（搜索兼容） / 作者 Unix 时间戳 / 标题。
-pub const COMMIT_LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%s";
+/// OID, parents, author, short date, timestamp, subject and author email.
+pub const COMMIT_LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%s%x00%ae";
 
 /// Diff 查询参数（完整上下文与忽略空白变更）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -50,6 +50,7 @@ pub struct Commit {
     pub parents: Vec<String>,
     pub subject: String,
     pub author: String,
+    pub gravatar: Option<crate::gravatar::GravatarId>,
     pub date: String,
     /// 提交作者 Unix 时间戳（秒，来自 Git `%at`；缺省时回退到 `date`）。
     pub timestamp: Option<i64>,
@@ -509,6 +510,7 @@ pub fn recent_for_branch(
             date: next()?,
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
+            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
             refs,
             is_unpushed: false,
         });
@@ -1677,6 +1679,7 @@ fn file_history_commit<'a>(
         date: next()?,
         timestamp: next()?.trim().parse::<i64>().ok(),
         subject: next()?,
+        gravatar: crate::gravatar::GravatarId::from_email(&next()?),
         refs: Vec::new(),
         is_unpushed: false,
     })
@@ -2725,6 +2728,7 @@ mod tests {
             parents: vec![],
             subject: String::new(),
             author: String::new(),
+            gravatar: None,
             date: authored.format("%Y-%m-%d").to_string(),
             timestamp: Some(authored.timestamp()),
             refs: vec![],
