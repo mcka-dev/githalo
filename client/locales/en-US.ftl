@@ -3739,6 +3739,7 @@ cross-date = Date
 nav-history = History
 nav-files = Files
 nav-preview-tip = Click to preview, double-click to keep open
+nav-pinned-tip = Pinned tab
 nav-keep = Keep tab open
 nav-close = Close repository tab
 nav-draft = Draft saved in this window

@@ -116,6 +116,10 @@ struct Rail {
     recency: Vec<WorktreeId>,
 }
 impl Rail {
+    fn is_pinned(&self, id: WorktreeId) -> bool {
+        self.preview != Some(id)
+    }
+
     fn rebuild(&mut self) {
         self.positions = self
             .ids
@@ -242,7 +246,7 @@ impl RepoTabs {
             .as_ref()
             .unwrap_or(&self.rail.ids)
             .iter()
-            .filter(|&&id| Some(id) != self.rail.preview)
+            .filter(|&&id| self.rail.is_pinned(id))
             .map(|id| id.get())
             .collect()
     }
@@ -831,19 +835,20 @@ impl DesktopView {
                 continue;
             };
             let active = Some(idx) == selected;
-            let temp = self.repo_tabs.rail.preview == Some(id);
+            let pinned = self.repo_tabs.rail.is_pinned(id);
+            let tab_state = if pinned {
+                tr!(NAV_PINNED_TIP)
+            } else {
+                tr!(NAV_PREVIEW_TIP)
+            };
             let draft = self.has_repo_draft(&repo.target, cx);
             let name = repo.name.clone();
             let tip = format!(
-                "{}\n{} · {}{}{}",
+                "{}\n{} · {}\n{}{}",
                 repo.target.root.display(),
                 name,
                 repo.branch,
-                if temp {
-                    format!("\n{}", tr!(NAV_PREVIEW_TIP))
-                } else {
-                    String::new()
-                },
+                tab_state,
                 if draft {
                     format!("\n{}", tr!(NAV_DRAFT))
                 } else {
@@ -869,6 +874,7 @@ impl DesktopView {
                     .id(("repo-tab", id.get() as usize))
                     .role(Role::Tab)
                     .aria_label(name.clone())
+                    .aria_description(tab_state)
                     .aria_selected(active)
                     .tab_index(0)
                     .pl(px(if layout.width < 175. { 6. } else { 11. }))
@@ -882,7 +888,7 @@ impl DesktopView {
                     .when(layout.width >= 175., |row| {
                         row.child(icon(Icon::RepoBook, if active { t.brand } else { t.muted }))
                     })
-                    .child(elide(name).flex_1().when(temp, |l| l.italic()))
+                    .child(elide(name).flex_1().when(!pinned, |l| l.italic()))
                     .when(draft, |row| {
                         row.child(
                             div()
@@ -891,6 +897,9 @@ impl DesktopView {
                                 .rounded_full()
                                 .bg(rgb(t.link)),
                         )
+                    })
+                    .when(pinned, |row| {
+                        row.child(icon(Icon::Lock, if active { t.brand } else { t.muted }))
                     })
                     .child(
                         icon_button(
@@ -1133,8 +1142,13 @@ mod tests {
         assert_eq!(r.open(id(3), false), Some(id(2)));
         r.open(id(1), false);
         assert_eq!(r.preview, Some(id(3)));
+        assert!(r.is_pinned(id(1)));
+        assert!(!r.is_pinned(id(3)));
         r.open(id(3), true);
+        assert!(r.is_pinned(id(3)));
         r.open(id(4), false);
+        assert!(r.is_pinned(id(3)));
+        assert!(!r.is_pinned(id(4)));
         r.open(id(1), false);
         assert_eq!(r.last_other(id(1)), Some(id(4)));
         r.remove(id(4));

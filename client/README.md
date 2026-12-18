@@ -21,7 +21,7 @@ The Windows build finds `rc.exe` in the Windows SDK. If you need to select it ex
 
 ## Everyday workflows
 
-Use the **+** menu in **Repos** to add an existing worktree, clone a repository, initialize a repository, or create a group. GitHalo can discover nested repositories and lets you choose which ones to track. Double-click a repository or its preview tab to keep the tab open across restarts.
+Use the **+** menu in **Repos** to add an existing worktree, clone a repository, initialize a repository, or create a group. GitHalo can discover nested repositories and lets you choose which ones to track. Double-click a repository or its preview tab to keep the tab open across restarts. A lock next to the close button marks a pinned tab. You can still close it normally.
 
 | View or command | What you can do |
 | --- | --- |
