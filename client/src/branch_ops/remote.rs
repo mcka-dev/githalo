@@ -71,6 +71,7 @@ pub struct PushOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemotePreview {
     kind: RemoteOperation,
+    explicit_destination: bool,
     state: WorktreeState,
     branch_ref: OsString,
     branch_oid: String,
@@ -86,6 +87,10 @@ pub struct RemotePreview {
 }
 
 impl RemotePreview {
+    pub fn explicit_destination(&self) -> bool {
+        self.explicit_destination
+    }
+
     /// Up to seven local commits compared with the actual push target's tracking ref.
     pub fn outgoing(&self) -> Option<&[(String, String)]> {
         self.outgoing.as_deref()
@@ -234,6 +239,7 @@ fn preview_pull_for_branch(
     };
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
+        explicit_destination: false,
         state,
         branch_ref,
         branch_oid,
@@ -249,19 +255,34 @@ fn preview_pull_for_branch(
 }
 
 pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
-    preview_push_for_branch(target, None)
+    preview_push_for_branch(target, None, None)
 }
 
 pub fn preview_push_branch(
     target: &WorktreeTarget,
     branch_ref: &OsStr,
 ) -> Result<RemotePreview, String> {
-    preview_push_for_branch(target, Some(branch_ref))
+    preview_push_for_branch(target, Some(branch_ref), None)
+}
+
+pub fn preview_push_to(
+    target: &WorktreeTarget,
+    branch_ref: &OsStr,
+    remote: &str,
+    branch: &str,
+) -> Result<RemotePreview, String> {
+    let destination = OsString::from(format!("refs/heads/{branch}"));
+    preview_push_for_branch(
+        target,
+        Some(branch_ref),
+        Some((OsStr::new(remote), &destination)),
+    )
 }
 
 fn preview_push_for_branch(
     target: &WorktreeTarget,
     requested_branch: Option<&OsStr>,
+    destination: Option<(&OsStr, &OsStr)>,
 ) -> Result<RemotePreview, String> {
     let state = WorktreeState::read(target)?;
     let (branch_ref, branch_oid, is_current_branch) =
@@ -269,28 +290,41 @@ fn preview_push_for_branch(
     let root = &target.root;
     let name = branch_name(&branch_ref)?;
     let non_current_label = (!is_current_branch).then(|| name.to_string_lossy().into_owned());
-    let fetch_remote = fetch_remote(root, &name)?;
-    let remote = preferred_config(root, &branch_key(&name, ".pushremote"))?
-        .or(preferred_config(root, OsStr::new("remote.pushdefault"))?)
-        .unwrap_or_else(|| fetch_remote.clone());
-    if remote == "." {
-        return Err(tr!(REMOTE_PUSH_TARGET_LOCAL_BRANCH_REPOSITORY_CONFIGURE_PUSH_REMOTE).into());
-    }
+    let (remote, remote_ref) = if let Some((remote, reference)) = destination {
+        if !super::configured_remotes(&state)
+            .iter()
+            .any(|r| OsStr::new(r) == remote)
+        {
+            return Err(tr!(WORKFLOW_INVALID_DESTINATION).into());
+        }
+        (remote.to_owned(), reference.to_owned())
+    } else {
+        let fetch_remote = fetch_remote(root, &name)?;
+        let remote = preferred_config(root, &branch_key(&name, ".pushremote"))?
+            .or(preferred_config(root, OsStr::new("remote.pushdefault"))?)
+            .unwrap_or_else(|| fetch_remote.clone());
+        if remote == "." {
+            return Err(
+                tr!(REMOTE_PUSH_TARGET_LOCAL_BRANCH_REPOSITORY_CONFIGURE_PUSH_REMOTE).into(),
+            );
+        }
+        let explicit = config_values(root, &remote_key(&remote, ".push"))?;
+        let remote_ref = if explicit.is_empty() {
+            default_push_ref(
+                root,
+                &branch_ref,
+                &name,
+                remote == fetch_remote,
+                non_current_label.as_deref(),
+            )?
+        } else {
+            configured_push_ref(&branch_ref, &name, &explicit, is_current_branch)?
+        };
+        (remote, remote_ref)
+    };
     if config_bool(root, &remote_key(&remote, ".mirror"))? {
         return Err(tr!(REMOTE_MIRRORS_PUSHES_CANNOT_DETERMINE_SINGLE_BRANCH_PUSH).into());
     }
-    let explicit = config_values(root, &remote_key(&remote, ".push"))?;
-    let remote_ref = if explicit.is_empty() {
-        default_push_ref(
-            root,
-            &branch_ref,
-            &name,
-            remote == fetch_remote,
-            non_current_label.as_deref(),
-        )?
-    } else {
-        configured_push_ref(&branch_ref, &name, &explicit, is_current_branch)?
-    };
     if !remote_ref.as_encoded_bytes().starts_with(HEADS) {
         return Err(tr!(REMOTE_NORMAL_PUSH_REQUIRES_REMOTE_BRANCH_ITS_TARGET).into());
     }
@@ -329,6 +363,7 @@ fn preview_push_for_branch(
     });
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
+        explicit_destination: destination.is_some(),
         state,
         branch_ref,
         branch_oid,
@@ -797,6 +832,11 @@ fn verify_preview(preview: &RemotePreview) -> Result<(), String> {
         (RemoteOperation::Pull, false) => {
             preview_pull_branch(preview.worktree(), preview.branch_ref())
         }
+        (RemoteOperation::Push, _) if preview.explicit_destination => preview_push_for_branch(
+            preview.worktree(),
+            Some(preview.branch_ref()),
+            Some((preview.remote(), preview.remote_ref())),
+        ),
         (RemoteOperation::Push, true) => preview_push(preview.worktree()),
         (RemoteOperation::Push, false) => {
             preview_push_branch(preview.worktree(), preview.branch_ref())
@@ -823,7 +863,13 @@ fn integrate_pull(
         if strategy != PullStrategy::FastForwardOnly {
             return Err(tr!(REMOTE_ONLY_FAST_FORWARD_UPDATES_FF_ONLY_ARE).into());
         }
-        return fast_forward_non_current(preview, oid).map(PullIntegration::Updated);
+        return fast_forward_non_current(
+            &preview.state,
+            &preview.branch_ref,
+            preview.head_oid(),
+            oid,
+        )
+        .map(PullIntegration::Updated);
     }
     match strategy {
         PullStrategy::FastForwardOnly => fast_forward(preview, oid).map(PullIntegration::Updated),
@@ -832,12 +878,16 @@ fn integrate_pull(
     }
 }
 
-fn fast_forward_non_current(preview: &RemotePreview, oid: &str) -> Result<String, String> {
-    let state = &preview.state;
+pub(super) fn fast_forward_non_current(
+    state: &WorktreeState,
+    reference: &OsStr,
+    old: &str,
+    oid: &str,
+) -> Result<String, String> {
     state.verify()?;
-    if let Some(path) = checked_out_worktree_for_branch(state, &preview.branch_ref)? {
-        let short = preview
-            .branch_ref
+    direct_ref(state, reference)?;
+    if let Some(path) = checked_out_worktree_for_branch(state, reference)? {
+        let short = reference
             .to_string_lossy()
             .trim_start_matches("refs/heads/")
             .to_owned();
@@ -847,8 +897,7 @@ fn fast_forward_non_current(preview: &RemotePreview, oid: &str) -> Result<String
             path = crate::platform::display_path(&path).display()
         ));
     }
-    let old = preview.head_oid();
-    if exact_ref_oid(state, &preview.branch_ref)? != old {
+    if exact_ref_oid(state, reference)? != old {
         return Err(STALE.get().into());
     }
     if old == oid {
@@ -858,7 +907,7 @@ fn fast_forward_non_current(preview: &RemotePreview, oid: &str) -> Result<String
         let output = run(state
             .command()
             .args(["update-ref", "--no-deref", "-m", "pull: fast-forward", "--"])
-            .arg(&preview.branch_ref)
+            .arg(reference)
             .arg(oid)
             .arg(old))?;
         if !output.status.success() {
@@ -872,8 +921,7 @@ fn fast_forward_non_current(preview: &RemotePreview, oid: &str) -> Result<String
     if is_ancestor(state, oid, old)? {
         return Ok(old.to_owned());
     }
-    let short = preview
-        .branch_ref
+    let short = reference
         .to_string_lossy()
         .trim_start_matches("refs/heads/")
         .to_owned();

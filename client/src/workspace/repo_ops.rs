@@ -309,6 +309,10 @@ pub enum RepoOpAction {
     LoadRemoteBranches {
         target: WorktreeTarget,
     },
+    FastForwardTracked {
+        snapshot: Arc<BranchSnapshot>,
+        reference: OsString,
+    },
     SetBranchUpstream {
         snapshot: Arc<BranchSnapshot>,
         reference: OsString,
@@ -2043,6 +2047,29 @@ impl Workspace {
                 self.runtime.detail.run(move || {
                     let result = branch_ops::list_remote_branches(&target);
                     event(RepoOpEvent::RemoteBranches(request, target, result))
+                });
+            }
+            RepoOpAction::FastForwardTracked {
+                snapshot,
+                reference,
+            } => {
+                if self
+                    .daily
+                    .branches
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
+                {
+                    self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
+                    return;
+                }
+                self.write(snapshot.worktree().clone(), move || {
+                    let oid = branch_ops::fast_forward_tracked(&snapshot, &reference)?;
+                    let branch = reference.to_string_lossy();
+                    Ok(Effect::Changed(tr_format!(
+                        WorkflowFfDone,
+                        branch = branch.trim_start_matches("refs/heads/"),
+                        oid = &oid[..8]
+                    )))
                 });
             }
             RepoOpAction::SetBranchUpstream {

@@ -61,6 +61,14 @@ pub(super) enum Command {
     CopyBranch,
     BranchLog,
     BranchPush,
+    BranchPushTo,
+    BranchRename,
+    BranchDelete,
+    ResetAdvanced,
+    SetTracked,
+    StopTracking,
+    FormatPatch,
+    FastForward,
     RepoLog,
     HistoryLog,
     ResetCommit,
@@ -136,17 +144,47 @@ impl Command {
             RepoSettings => (tr!(WORKFLOW_REPO_SETTINGS), Icon::Settings, "Alt+Enter"),
             RepoLog => (tr!(WORKFLOW_LOG), Icon::HistoryClock, ""),
             BranchPush => Push.descriptor(),
+            BranchPushTo => PushTo.descriptor(),
+            BranchRename => (tr!(COMMON_RENAME_ACTION), Icon::File, "F2"),
+            BranchDelete => (tr!(WORKFLOW_DELETE), Icon::Rollback, "Delete"),
+            ResetAdvanced => (tr!(WORKFLOW_RESET_ADVANCED), Icon::Rollback, "Ctrl+Shift+R"),
+            SetTracked => (tr!(WORKFLOW_SET_TRACKED), Icon::Branch, ""),
+            StopTracking => (tr!(WORKFLOW_STOP_TRACKING), Icon::Branch, ""),
+            FormatPatch => (tr!(WORKFLOW_FORMAT_PATCH), Icon::File, ""),
+            FastForward => (tr!(WORKFLOW_FAST_FORWARD), Icon::Branch, ""),
         }
     }
 
     pub(super) fn label(self) -> &'static str {
         self.descriptor().0
     }
+    fn branch_action(self) -> bool {
+        matches!(
+            self,
+            Merge
+                | Rebase
+                | Checkout
+                | Reset
+                | CopyBranch
+                | BranchLog
+                | BranchPush
+                | BranchPushTo
+                | BranchRename
+                | BranchDelete
+                | ResetAdvanced
+                | SetTracked
+                | StopTracking
+                | FormatPatch
+                | FastForward
+        )
+    }
+
     pub(super) fn hint(self, profile: bool) -> &'static str {
         if profile || matches!(self, Show | Commit | Refresh | Index | UndoLastCommit) {
             return self.descriptor().2;
         }
         match self {
+            BranchRename | BranchDelete => self.descriptor().2,
             Pull => "Ctrl+T",
             Fetch => "Ctrl+Shift+T",
             Push => "Ctrl+Shift+K",
@@ -156,8 +194,7 @@ impl Command {
     fn unsupported(self) -> bool {
         matches!(
             self,
-            Sync | PushTo
-                | StashSelection
+            Sync | StashSelection
                 | Investigate
                 | Flow
                 | SetExec
@@ -181,10 +218,21 @@ pub(super) const FILE_MENU: &[&[Command]] = &[
     &[Directory, Root],
 ];
 
+pub(super) const LOCAL_BRANCH_MENU: &[&[Command]] = &[
+    &[Checkout],
+    &[Merge, Rebase],
+    &[BranchPush, BranchPushTo],
+    &[BranchLog, BranchRename],
+    &[Reset, ResetAdvanced, BranchDelete],
+    &[SetTracked, StopTracking],
+    &[CopyBranch],
+    &[FormatPatch, FastForward],
+];
+
 pub(super) const BRANCH_MENU: &[&[Command]] = &[
     &[Checkout],
     &[Merge, Rebase],
-    &[BranchPush, PushTo],
+    &[BranchPush, BranchPushTo],
     &[BranchLog, Reset, CopyBranch],
 ];
 
@@ -320,15 +368,14 @@ impl<'a> Availability<'a> {
             && v.workspace.selected_commits.len() <= 1;
         match c {
             Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,
+            PushTo => self.writable && v.can_push_current_to(),
             Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
                 v.active_worktree().is_some()
             }
             Pick => history && v.can_start_cherry_pick(),
             Revert | ResetCommit => history && v.can_start_repo_op(),
             UndoLastCommit => v.active_worktree().is_some() && v.can_start_repo_op(),
-            Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush => {
-                v.branch_command_available(c)
-            }
+            _ if c.branch_action() => v.branch_command_available(c),
             Show if !v.working_patch_available() => {
                 v.workspace.panel == Panel::Repositories
                     && v.workspace.diff.is_some()
@@ -472,6 +519,7 @@ impl DesktopView {
         match c {
             Pull => w.dispatch_action(Box::new(TriggerPull), cx),
             Push => w.dispatch_action(Box::new(TriggerPush), cx),
+            PushTo => self.push_current_to(w, cx),
             Fetch => w.dispatch_action(Box::new(app_menu::TriggerFetch), cx),
             Commit => w.dispatch_action(Box::new(OpenCommit), cx),
             NewBranch => w.dispatch_action(Box::new(app_menu::MenuNewBranch), cx),
@@ -481,9 +529,7 @@ impl DesktopView {
             ApplyStash => self.choose_stash_to_apply(w, cx),
             Refresh => self.dispatch(Action::RefreshActive, cx),
             Switch => self.open_branches(gpui::point(px(24.), px(80.)), w, cx),
-            Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush => {
-                self.run_selected_branch(c, w, cx)
-            }
+            _ if c.branch_action() => self.run_selected_branch(c, w, cx),
             RepoLog => self.open_log(cx),
             RepoSettings => {
                 if let Some(id) = self.workspace.selected {
@@ -794,7 +840,13 @@ impl DesktopView {
                 } else {
                     context.allows(command)
                 };
-                items.push(context.item(command.label().into(), command, enabled, cx));
+                let label = match command {
+                    Checkout => tr!(WORKFLOW_BRANCH_CHECKOUT),
+                    Merge => tr!(WORKFLOW_BRANCH_MERGE),
+                    Rebase => tr!(WORKFLOW_BRANCH_REBASE),
+                    _ => command.label(),
+                };
+                items.push(context.item(label.into(), command, enabled, cx));
             }
         }
         items
@@ -830,6 +882,10 @@ impl Availability<'_> {
         let selection = self.view.working_group().map(Rc::downgrade);
         let repo = self.view.active_worktree().cloned();
         let branch = self.view.branches_ui.selected_key.clone();
+        let snapshot = command
+            .branch_action()
+            .then(|| self.view.active_branch_snapshot())
+            .flatten();
         let commit = self.view.workspace.selected_commit.clone();
         branches::menu_item_shortcut(id, label, shortcut, cx, move |v, _, w, cx| {
             v.close_overlay(w, cx);
@@ -840,10 +896,12 @@ impl Availability<'_> {
             };
             if !same_selection
                 || v.active_worktree() != repo.as_ref()
-                || (matches!(
-                    command,
-                    Merge | Rebase | Checkout | Reset | CopyBranch | BranchLog | BranchPush
-                ) && branch != v.branches_ui.selected_key)
+                || (command.branch_action()
+                    && (branch != v.branches_ui.selected_key
+                        || !snapshot
+                            .as_ref()
+                            .zip(v.active_branch_snapshot())
+                            .is_some_and(|(a, b)| Arc::ptr_eq(a, &b))))
                 || (matches!(command, Pick | Revert) && commit != v.workspace.selected_commit)
             {
                 return;
@@ -911,6 +969,37 @@ mod tests {
     use std::{fs, path::Path};
 
     #[test]
+    fn local_branch_menu_has_unique_supported_commands_in_order() {
+        let expected = [
+            (Checkout, "Ctrl+G"),
+            (Merge, "Ctrl+M"),
+            (Rebase, "Ctrl+D"),
+            (BranchPush, "Alt+PgUp"),
+            (BranchPushTo, "Alt+Shift+PgUp"),
+            (BranchLog, FILE_LOG_SHORTCUT),
+            (BranchRename, "F2"),
+            (Reset, "Ctrl+R"),
+            (ResetAdvanced, "Ctrl+Shift+R"),
+            (BranchDelete, "Delete"),
+            (SetTracked, ""),
+            (StopTracking, ""),
+            (CopyBranch, "Ctrl+C"),
+            (FormatPatch, ""),
+            (FastForward, ""),
+        ];
+        let actual = LOCAL_BRANCH_MENU
+            .iter()
+            .copied()
+            .flatten()
+            .map(|&cmd| {
+                assert!(cmd.branch_action() && !cmd.unsupported());
+                (cmd, cmd.hint(true))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn toolbar_order_depends_on_working_tree_or_history() {
         let list = |history| {
             groups(history)
@@ -966,7 +1055,6 @@ mod tests {
         assert_eq!(FILE_MENU.iter().copied().flatten().count(), 29);
         for c in [
             Sync,
-            PushTo,
             Investigate,
             Flow,
             StashSelection,

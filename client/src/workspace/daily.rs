@@ -80,6 +80,11 @@ pub enum DailyAction {
         name: String,
         checkout: bool,
     },
+    PreparePushTo {
+        snapshot: Arc<BranchSnapshot>,
+        reference: OsString,
+        destination: String,
+    },
     PrepareRemote {
         target: WorktreeTarget,
         kind: RemoteOperation,
@@ -921,6 +926,34 @@ impl Workspace {
                         message,
                         scope: label,
                     })
+                });
+            }
+            DailyAction::PreparePushTo {
+                snapshot,
+                reference,
+                destination,
+            } => {
+                if !self.valid_target(snapshot.worktree()) {
+                    return;
+                }
+                self.prepare_review(move || {
+                    let (remote, branch) = snapshot
+                        .push_destination(&destination)
+                        .ok_or(tr!(WORKFLOW_INVALID_DESTINATION))?;
+                    let preview = branch_ops::preview_push_to(
+                        snapshot.worktree(),
+                        &reference,
+                        remote,
+                        branch,
+                    )?;
+                    if !snapshot
+                        .branches()
+                        .iter()
+                        .any(|b| b.reference == reference && b.oid == preview.head_oid())
+                    {
+                        return Err(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN).into());
+                    }
+                    Ok(ReviewKind::Remote(Arc::new(preview)))
                 });
             }
             DailyAction::PrepareRemote {
