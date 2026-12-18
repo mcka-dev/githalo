@@ -46,7 +46,7 @@ struct LaneColor {
 impl LaneColor {
     fn resolve(self, palette: &ThemePalette) -> u32 {
         if self.is_unpushed {
-            palette.warning
+            palette.graph_unpushed
         } else {
             palette.graph_colors[self.index % palette.graph_colors.len()]
         }
@@ -429,6 +429,8 @@ mod tests {
 
     #[test]
     fn unpushed_edge_keeps_its_color_until_the_published_parent() {
+        use super::super::components::{DARK_PALETTE, LIGHT_PALETTE};
+
         let commits = [
             ("local-tip", Some("local-parent"), true),
             ("local-parent", Some("published-tip"), true),
@@ -451,6 +453,14 @@ mod tests {
         assert!(published.incoming.unwrap().is_unpushed);
         assert!(!published.color.is_unpushed);
         assert!(!published.parents[0].1.is_unpushed);
+        for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
+            let gray = graph.rows[0].color.resolve(palette);
+            let [_, r, g, b] = gray.to_be_bytes();
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+            assert_eq!(published.incoming.unwrap().resolve(palette), gray);
+            assert_ne!(published.color.resolve(palette), gray);
+        }
     }
 
     #[test]

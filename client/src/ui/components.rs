@@ -125,6 +125,7 @@ pub(super) struct ThemePalette {
 
     // 提交图谱与作者头像
     pub graph_colors: [u32; 8],
+    pub graph_unpushed: u32,
     pub avatar_palette: [u32; 8],
     pub avatar_fg: u32,
 
@@ -261,6 +262,7 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     code_whitespace_rgba: 0x8c95a848,
     code_trailing_ws_rgba: 0xe89b5238,
 
+    graph_unpushed: 0xaaaaaa,
     graph_colors: [
         0x5ed6be, // 品牌青绿（主干）
         0xc49bff, // 柔紫
@@ -407,6 +409,7 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     code_whitespace_rgba: 0x5a647848,
     code_trailing_ws_rgba: 0xd96b272e,
 
+    graph_unpushed: 0x666666,
     graph_colors: [
         0x0f9d88, // 翡翠青绿（主干）
         0x7c4dff, // 宝石紫
