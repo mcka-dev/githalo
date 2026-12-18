@@ -2502,7 +2502,6 @@ impl DesktopView {
         }
     }
 
-    /// Context menu for files and folders in the Project Files sidebar.
     pub(super) fn open_selected_project_file_log(&mut self, cx: &mut Context<Self>) {
         if self.workspace.panel != Panel::ProjectFiles || self.overlay.is_some() {
             return;
@@ -2526,6 +2525,7 @@ impl DesktopView {
         }
     }
 
+    /// Context menu for files and folders in the Project Files sidebar.
     pub(super) fn project_entry_menu_items(
         &self,
         target: &ProjectEntryMenuTarget,
@@ -2540,6 +2540,10 @@ impl DesktopView {
             | ProjectEntryMenuTarget::SearchFile { path, .. } => {
                 let open = target.clone();
                 let log_path = path.clone();
+                let search = match target {
+                    ProjectEntryMenuTarget::SearchFile { results, .. } => Some(results.clone()),
+                    _ => None,
+                };
                 let log_repo = repo.clone();
                 let p_hist = path.clone();
                 let blame = target.clone();
@@ -2584,7 +2588,11 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if view.active_worktree() == Some(&log_repo) {
+                        if view.active_worktree() == Some(&log_repo)
+                            && search.as_ref().is_none_or(|rows| {
+                                rows.upgrade().is_some_and(|rows| view.accepts_file_row(&rows))
+                            })
+                        {
                             view.open_file_log(log_path.clone(), cx);
                         }
                     },

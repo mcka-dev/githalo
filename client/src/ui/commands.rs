@@ -100,7 +100,7 @@ impl Command {
             Open => (tr!(WORKFLOW_OPEN), Icon::File, "Enter"),
             OpenFile => (tr!(WORKFLOW_OPEN_FILE), Icon::File, ""),
             Reveal => (tr!(WORKFLOW_EXPLORER), Icon::Folder, ""),
-            Edit => (tr!(COMMON_EDIT), Icon::File, ""),
+            Edit => (tr!(COMMON_EDIT), Icon::File, "Ctrl+E"),
             SetExec => (tr!(WORKFLOW_SET_EXEC), Icon::File, ""),
             UnsetExec => (tr!(WORKFLOW_UNSET_EXEC), Icon::File, ""),
             Rename => (tr!(COMMON_RENAME_ACTION), Icon::File, "F2"),
@@ -322,9 +322,9 @@ impl<'a> Availability<'a> {
                     && v.workspace.active_project_file.is_none()
                     && v.custom_tabs.active().is_none()
             }
-            Blame | HistoryLog if history => {
-                v.workspace.selected_file.is_some() && !v.workspace.changes_loading
-            }
+            Blame | HistoryLog if history => v
+                .selected_history_file()
+                .is_some_and(|file| c == HistoryLog || !file.status.starts_with('D')),
             CopyName | CopyPath | CopyRelative if v.workspace.panel == Panel::Repositories => {
                 v.workspace.selected_file.is_some() && !v.workspace.changes_loading
             }
@@ -337,6 +337,62 @@ impl<'a> Availability<'a> {
 }
 
 impl DesktopView {
+    pub(super) fn working_file_side(&self, path: &std::path::Path) -> Option<DiffSide> {
+        let daily = &self.workspace.daily;
+        let snapshot = daily.changes.as_ref()?;
+        if self.active_worktree() != Some(&snapshot.worktree)
+            || daily.changes_loading
+            || daily.awaiting_validation()
+        {
+            return None;
+        }
+        let mut positions = self.file_positions.borrow_mut();
+        positions.lookup(snapshot, path);
+        if positions.unstaged.is_some() {
+            Some(DiffSide::Unstaged)
+        } else {
+            positions.staged.map(|_| DiffSide::Staged)
+        }
+    }
+
+    pub(super) fn open_working_file_menu(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(side) = self.working_file_side(&path) else {
+            return;
+        };
+        let Some(snapshot) = self.workspace.daily.changes.clone() else {
+            return;
+        };
+        if !self.working_patch_available() {
+            self.show_repo_view(Panel::Commit, cx);
+        }
+        self.dispatch_daily(
+            githalo::workspace::DailyAction::OpenChange {
+                snapshot: snapshot.clone(),
+                side,
+                path: path.clone(),
+            },
+            cx,
+        );
+        self.show_working_patch(true, cx);
+        self.working_focus.focus(w, cx);
+        self.open_menu(
+            MenuKind::WorkingChange(daily::WorkingChangeMenuTarget::File {
+                snapshot,
+                side,
+                path,
+                check_state: None,
+            }),
+            gpui::point(px(300.), px(180.)),
+            w,
+            cx,
+        );
+    }
+
     pub(super) fn run_workflow(&mut self, c: Command, w: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             return;
@@ -433,12 +489,7 @@ impl DesktopView {
                     Conflict | Resolve => self.open_resolve_conflict_dialog(path, w, cx),
                     Blame => {
                         if let Some(oid) = snapshot.head.oid.clone() {
-                            self.open_file_inspect_dialog(
-                                oid,
-                                file.previous_path.unwrap_or(path),
-                                w,
-                                cx,
-                            );
+                            self.open_file_inspect_dialog(oid, f.log_path().to_path_buf(), w, cx);
                         }
                     }
                     Rename => self.open_project_entry_form(
@@ -476,7 +527,7 @@ impl DesktopView {
     }
 }
 
-fn copy_path(c: Command, root: &std::path::Path, path: &std::path::Path, cx: &App) {
+pub(super) fn copy_path(c: Command, root: &std::path::Path, path: &std::path::Path, cx: &App) {
     let text = match c {
         CopyName => path
             .file_name()
@@ -867,8 +918,11 @@ mod tests {
         git(&["init", "-q"]);
         fs::write(root.join("tracked.txt"), "base\n").unwrap();
         fs::write(root.join("missing.txt"), "base\n").unwrap();
+        fs::write(root.join("old.txt"), "original\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "initial"]);
+        git(&["mv", "old.txt", "renamed.txt"]);
+        fs::write(root.join("renamed.txt"), "original\nunstaged\n").unwrap();
         fs::write(root.join("tracked.txt"), "staged\n").unwrap();
         git(&["add", "tracked.txt"]);
         fs::write(root.join("tracked.txt"), "working\n").unwrap();
@@ -881,6 +935,12 @@ mod tests {
         };
         let snapshot = Arc::new(githalo::staging::changes(&target).unwrap());
         let mut positions = FilePositions::default();
+        for side in [DiffSide::Staged, DiffSide::Unstaged] {
+            let renamed =
+                SelectedFile::find(&snapshot, side, Path::new("renamed.txt"), &mut positions)
+                    .unwrap();
+            assert_eq!(renamed.log_path(), Path::new("old.txt"));
+        }
         let tracked = Path::new("tracked.txt");
         for side in [DiffSide::Staged, DiffSide::Unstaged] {
             let f = SelectedFile::find(&snapshot, side, tracked, &mut positions).unwrap();

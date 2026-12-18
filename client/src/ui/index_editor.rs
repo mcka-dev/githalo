@@ -473,7 +473,7 @@ impl MenuHost for IndexWindow {
 }
 
 impl Render for IndexWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.editors[1].read(cx).is_dirty();
         let root = div()
             .key_context("IndexWindow")
@@ -500,9 +500,11 @@ impl Render for IndexWindow {
             }));
         window_menu::with_menu(
             root,
-            self.menu,
+            self.menu.clone(),
+            window.viewport_size().height,
             true,
             window_menu::Availability {
+                file: None,
                 save: dirty && !self.saving,
                 reload: !dirty && !self.saving,
                 take_block: false,

@@ -223,6 +223,42 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn log_for_changed_file_tracks_literal_names_renames_deletion_and_selected_revision() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    let old = "old [1].txt";
+    let new = "new [1].txt";
+    fs::write(root.join(old), "base\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "add"]);
+    let add = run_git(root, &["rev-parse", "HEAD"]);
+    fs::write(root.join("new 1.txt"), "unrelated\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "other"]);
+    let other = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["mv", old, new]);
+    run_git(root, &["commit", "-m", "rename"]);
+    let rename = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["--literal-pathspecs", "rm", new]);
+    run_git(root, &["commit", "-m", "delete"]);
+    let log = history::file_log_at(root, "HEAD", Path::new(new)).unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0].change.status, "D");
+    assert_eq!(log[0].graph_parents, std::slice::from_ref(&rename));
+    assert_eq!(log[1].commit.parents, [other]);
+    assert_eq!(log[1].graph_parents, std::slice::from_ref(&add));
+    assert_eq!(log[1].change.previous_path.as_deref(), Some(Path::new(old)));
+    assert_eq!(log[2].change.path, Path::new(old));
+    assert_eq!(log[2].commit.oid, add);
+    let at = history::file_log_at(root, &rename, Path::new(new)).unwrap();
+    assert_eq!(at.len(), 2);
+    assert_eq!(at[0].commit.oid, rename);
+    assert!(history::file_log_at(root, "--all", Path::new(new)).is_err());
+    assert!(history::file_log_at(root, "HEAD", Path::new("../foo")).is_err());
+}
+
+#[test]
 fn multi_commit_selection_computes_contiguous_net_diff_and_non_contiguous_combined_diff() {
     let directory = tempdir().unwrap();
     let root = directory.path().join("multi-repo");
