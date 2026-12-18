@@ -85,7 +85,11 @@ impl DesktopView {
                             doc.revision.path().display(),
                             tr!(WORKFLOW_INDEX)
                         );
-                        let options = super::detached::options(title, cx);
+                        let options = super::detached::options(
+                            title,
+                            view.window_placements.get(&WindowKind::Index),
+                            cx,
+                        );
                         let parent = cx.weak_entity();
                         Some(cx.open_window(options, move |window, cx| {
                             cx.new(|cx| IndexWindow::new(parent, doc, navigation, window, cx))
@@ -191,6 +195,7 @@ impl IndexWindow {
         })
         .detach();
         let weak = cx.weak_entity();
+        window_placement::observe(WindowKind::Index, owner.clone(), window, cx);
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
         });

@@ -29,6 +29,7 @@ pub mod stash;
 pub mod syntax;
 pub mod theme;
 pub mod updater;
+pub mod window_placement;
 pub mod workspace;
 pub mod worktree;
 pub mod wsl;

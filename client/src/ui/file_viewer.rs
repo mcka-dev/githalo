@@ -1731,8 +1731,10 @@ impl DesktopView {
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                             if event.click_count >= 2 {
-                                view.file_viewer_ui.markdown_editor_width = None;
                                 view.file_viewer_ui.markdown_split_drag = None;
+                                if view.file_viewer_ui.markdown_editor_width.take().is_some() {
+                                    view.save_preferences();
+                                }
                                 cx.notify();
                                 cx.stop_propagation();
                                 return;

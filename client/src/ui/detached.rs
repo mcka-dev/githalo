@@ -2,18 +2,24 @@ use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit};
 use githalo::staging::DiffSide;
-use gpui::{TitlebarOptions, WindowBounds, WindowOptions, size, uniform_list};
+use gpui::{TitlebarOptions, WindowOptions, size, uniform_list};
 use std::sync::Arc;
 mod edit;
 mod find;
 
-pub(super) fn options(title: String, cx: &App) -> WindowOptions {
+pub(super) fn options(
+    title: String,
+    placement: Option<&WindowPlacement>,
+    cx: &App,
+) -> WindowOptions {
+    let (bounds, display_id) = window_placement::restore(placement, size(px(1160.), px(760.)), cx);
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             ..Default::default()
         }),
-        window_bounds: Some(WindowBounds::centered(None, size(px(1160.), px(760.)), cx)),
+        window_bounds: Some(bounds),
+        display_id,
         window_min_size: Some(size(px(680.), px(420.))),
         ..Default::default()
     }
@@ -129,8 +135,11 @@ impl DesktopView {
             format!("{} ({})", path.display(), labels.0),
             format!("{} ({})", path.display(), labels.1),
         );
-        let split = self.diff_side_by_side;
-        let options = options(title, cx);
+        let split = self
+            .compare_window_diff_side_by_side
+            .unwrap_or(self.diff_side_by_side);
+        let options = options(title, self.window_placements.get(&WindowKind::Compare), cx);
+        let owner = cx.weak_entity();
         let editing = match &source {
             Source::Working(diff)
                 if diff.side == DiffSide::Unstaged
@@ -142,7 +151,7 @@ impl DesktopView {
         };
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut view = Inspector::new(None, split, window, cx);
+                let mut view = Inspector::new(owner, None, split, window, cx);
                 view.edit = editing;
                 view.load_patch(path, labels, move || Ok(source), cx);
                 view
@@ -269,11 +278,14 @@ impl DesktopView {
             .as_deref()
             .and_then(|oid| log.commits.iter().position(|c| c.oid == oid))
             .unwrap_or(0);
-        let split = self.diff_side_by_side;
-        let options = options(title, cx);
+        let split = self
+            .log_window_diff_side_by_side
+            .unwrap_or(self.diff_side_by_side);
+        let options = options(title, self.window_placements.get(&WindowKind::LogGraph), cx);
+        let owner = cx.weak_entity();
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut view = Inspector::new(Some(log), split, window, cx);
+                let mut view = Inspector::new(owner, Some(log), split, window, cx);
                 if path.is_some() || branch.is_some() {
                     view.load_history(path, branch, cx);
                 } else {
@@ -313,6 +325,7 @@ struct Log {
 }
 
 pub(super) struct Inspector {
+    owner: gpui::WeakEntity<DesktopView>,
     menu: Option<window_menu::Popup>,
     find: Entity<TextField>,
     no_match: bool,
@@ -332,7 +345,19 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
-    fn new(log: Option<Log>, split: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        owner: gpui::WeakEntity<DesktopView>,
+        log: Option<Log>,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let kind = if log.is_some() {
+            WindowKind::LogGraph
+        } else {
+            WindowKind::Compare
+        };
+        window_placement::observe(kind, owner.clone(), window, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let weak = cx.weak_entity();
@@ -345,6 +370,7 @@ impl Inspector {
         })
         .detach();
         Self {
+            owner,
             menu: None,
             find: cx.new(|cx| TextField::search(msg::WORKFLOW_FIND, cx)),
             no_match: false,
@@ -733,6 +759,15 @@ impl MenuHost for Inspector {
             }
             Item::Split => {
                 self.split = !self.split;
+                let _ = self.owner.update(cx, |view, _| {
+                    let preference = if self.log.is_some() {
+                        &mut view.log_window_diff_side_by_side
+                    } else {
+                        &mut view.compare_window_diff_side_by_side
+                    };
+                    *preference = Some(self.split);
+                    view.save_preferences();
+                });
                 self.block = None;
                 if let Some(patch) = &self.patch {
                     patch.selection.clear();
