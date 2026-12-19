@@ -3717,16 +3717,6 @@ impl DesktopView {
             div()
         };
 
-        #[cfg(windows)]
-        let probe_banner = probe_banner.when_some(
-            dialog
-                .probe_result
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .filter(|_| wsl_distro.is_none())
-                .and_then(|info| self.git_version_hint(info)),
-            |banner, hint| banner.child(div().text_size(px(11.)).child(hint)),
-        );
         let return_to_settings = dialog.return_to_settings;
         let has_initial_override = match &dialog.repo {
             Some((_, _, root)) => self.lookup_repo_git_override(root).is_some(),
@@ -6471,10 +6461,6 @@ impl DesktopView {
                 ),
         );
 
-        #[cfg(windows)]
-        {
-            card = card.child(self.git_update_row(false, cx));
-        }
         for (idx, (repo_id, name, root_path, root_str, git_path)) in
             override_rows.into_iter().enumerate()
         {
@@ -6893,7 +6879,7 @@ impl DesktopView {
                     ),
             );
         #[cfg(windows)]
-        let card = card.child(self.git_update_row(false, cx));
+        let card = card.child(self.git_update_row(cx));
         div()
             .flex()
             .flex_col()

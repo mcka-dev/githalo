@@ -1,8 +1,4 @@
-use super::{
-    DesktopView,
-    components::*,
-    overlay::{Dialog, dialog_heading},
-};
+use super::{DesktopView, admin::SettingsSection, components::*};
 use githalo::{
     git_env::{GitProbeResult, probe_git_executable},
     tr, tr_format,
@@ -184,7 +180,7 @@ impl DesktopView {
         .detach();
     }
 
-    pub(super) fn git_version_hint(&self, info: &GitProbeResult) -> Option<String> {
+    fn git_version_hint(&self, info: &GitProbeResult) -> Option<String> {
         let installed = Version::installed(info)?;
         let latest = self.git_update.latest?;
         Some(if installed < latest {
@@ -228,7 +224,8 @@ impl DesktopView {
                         .child(icon_sized(Icon::DownloadTray, theme().brand_text, 12.))
                         .child(label)
                         .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_confirmation(Dialog::GitWindowsUpdate, window, cx);
+                            view.settings_section = SettingsSection::Updates;
+                            view.open_settings_dialog(window, cx);
                         })),
                 )
                 .when(!self.git_update.installing, |row| {
@@ -244,7 +241,7 @@ impl DesktopView {
         )
     }
 
-    pub(super) fn git_update_row(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn git_update_row(&self, cx: &mut Context<Self>) -> Div {
         let available = self.available_git().is_some();
         let supported = self
             .default_git()
@@ -284,7 +281,6 @@ impl DesktopView {
             .gap(px(12.))
             .px(px(16.))
             .py(px(12.))
-            .when(compact, |row| row.flex_col().items_start().px(px(0.)))
             .border_t_1()
             .border_color(rgb(theme().border))
             .child(
@@ -293,14 +289,13 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .when(!compact, |col| {
-                        col.flex_1().child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(tr!(GFW_TITLE)),
-                        )
-                    })
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(GFW_TITLE)),
+                    )
                     .when_some(
                         self.default_git().and_then(Version::installed),
                         |col, installed| {
@@ -365,33 +360,6 @@ impl DesktopView {
                                 .on_click(|_, _, cx| cx.open_url(git_windows::RELEASES)),
                         )
                     }),
-            )
-    }
-
-    pub(super) fn git_update_dialog(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(dialog_heading(tr!(GFW_TITLE)))
-            .when_some(self.default_git(), |col, info| {
-                col.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme().muted))
-                        .child(
-                            githalo::platform::display_path(&info.executable)
-                                .display()
-                                .to_string(),
-                        ),
-                )
-            })
-            .child(self.git_update_row(true, cx))
-            .child(
-                div().flex().justify_end().child(
-                    text_button("close-git-update", tr!(COMMON_CLOSE), false)
-                        .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
-                ),
             )
     }
 }
