@@ -251,7 +251,10 @@ pub(super) enum Dialog {
     About,
     Shortcuts,
     AppUpdate,
-    CloseRepoTab(githalo::worktree::WorktreeTarget),
+    CloseRepoTabs {
+        tabs: Arc<[WorktreeTarget]>,
+        anchor: Option<WorktreeId>,
+    },
     UnsavedChanges(PendingDirtyAction),
     ErrorDetail {
         title: String,
@@ -2066,7 +2069,7 @@ impl DesktopView {
                         cx,
                         move |v, _, w, cx| {
                             v.close_overlay(w, cx);
-                            v.close_repo_tab(id, false, w, cx);
+                            v.close_repo_tab(id, w, cx);
                         },
                     ));
                 }
@@ -3248,18 +3251,36 @@ impl DesktopView {
                     .h((viewport_height - px(38.)).min(px(715. * scale)))
                     .child(self.cross_dialog(viewport_size, cx));
             }
-            Dialog::CloseRepoTab(target) => {
-                let target = target.clone();
-                let name = self
-                    .workspace
-                    .repo(target.id)
-                    .map(|r| r.name.clone())
-                    .unwrap_or_default();
-                let label = tr_format!(NavDraftClose, name);
+            Dialog::CloseRepoTabs { tabs, anchor } => {
+                let tabs = tabs.clone();
+                let anchor = *anchor;
+                let has_draft = tabs.iter().any(|t| self.has_repo_draft(t, cx));
+                let label = if let [target] = tabs.as_ref() {
+                    let name = self
+                        .workspace
+                        .repo(target.id)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or_default();
+                    if has_draft {
+                        tr_format!(NavDraftClose, name)
+                    } else {
+                        tr_format!(NavPinnedClose, name)
+                    }
+                } else {
+                    tr_format!(NavCloseMany, count = tabs.len())
+                };
+                let (confirm, button_width) = if has_draft && tabs.len() == 1 {
+                    (tr!(NAV_CONFIRM_CLOSE), rems(10.))
+                } else {
+                    (tr!(COMMON_CLOSE), rems(6.))
+                };
                 container = container
                     .aria_label(label.clone())
-                    .w(px(410.))
+                    .w(rems(26.))
                     .child(dialog_heading(label))
+                    .when(has_draft && tabs.len() > 1, |b| {
+                        b.child(tr!(NAV_KEEP_DRAFTS))
+                    })
                     .child(
                         div()
                             .flex()
@@ -3267,20 +3288,16 @@ impl DesktopView {
                             .gap(px(8.))
                             .child(
                                 text_button("close-tab-cancel", tr!(COMMON_CANCEL), false)
+                                    .w(button_width)
                                     .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
                             )
                             .child(
-                                text_button("close-tab-ok", tr!(NAV_CONFIRM_CLOSE), true).on_click(
-                                    cx.listener(move |v, _, w, cx| {
+                                text_button("close-tab-ok", confirm, true)
+                                    .w(button_width)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
                                         v.close_overlay(w, cx);
-                                        if v.workspace
-                                            .repo(target.id)
-                                            .is_some_and(|r| r.target == target)
-                                        {
-                                            v.close_repo_tab(target.id, true, w, cx);
-                                        }
-                                    }),
-                                ),
+                                        v.confirm_close_tabs(tabs.clone(), anchor, w, cx);
+                                    })),
                             ),
                     );
             }

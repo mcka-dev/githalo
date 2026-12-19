@@ -8,13 +8,14 @@ use gpui::{
     Bounds, ScrollEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(super) struct Switch {
     pub target: Option<WorktreeTarget>,
     pub group: Option<Option<GroupId>>,
     pub keep: bool,
-    pub closing: Option<WorktreeTarget>,
+    pub closing: Arc<[WorktreeTarget]>,
     pub locate: Option<String>,
     pub panel: Option<Panel>,
 }
@@ -113,6 +114,14 @@ impl PendingTabFile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseScope {
+    This,
+    Others,
+    Left,
+    Right,
+}
+
 #[derive(Default)]
 struct Rail {
     ids: Vec<WorktreeId>,
@@ -123,6 +132,28 @@ struct Rail {
 impl Rail {
     fn is_pinned(&self, id: WorktreeId) -> bool {
         self.preview != Some(id)
+    }
+
+    fn needs_close_confirmation(&self, id: WorktreeId, has_draft: bool) -> bool {
+        self.is_pinned(id) || has_draft
+    }
+
+    fn close_ids(
+        &self,
+        anchor: WorktreeId,
+        scope: CloseScope,
+    ) -> impl Iterator<Item = WorktreeId> + '_ {
+        let position = self.positions.get(&anchor).copied();
+        self.ids.iter().enumerate().filter_map(move |(index, id)| {
+            let at = position?;
+            let close = match scope {
+                CloseScope::This => index == at,
+                CloseScope::Others => index != at,
+                CloseScope::Left => index < at,
+                CloseScope::Right => index > at,
+            };
+            close.then_some(*id)
+        })
     }
 
     fn rebuild(&mut self) {
@@ -158,8 +189,11 @@ impl Rail {
         self.recency.push(id);
         old
     }
-    fn remove(&mut self, id: WorktreeId) {
-        self.ids.retain(|v| v != &id);
+    fn remove(&mut self, ids: impl IntoIterator<Item = WorktreeId>) {
+        for id in ids {
+            self.positions.remove(&id);
+        }
+        self.ids.retain(|id| self.positions.contains_key(id));
         self.rebuild();
     }
     fn last_other(&self, id: WorktreeId) -> Option<WorktreeId> {
@@ -261,10 +295,13 @@ impl RepoTabs {
     fn location(&self, id: WorktreeId) -> Option<&Bookmark> {
         self.views.get(&id)
     }
-    fn remove(&mut self, id: WorktreeId) {
-        self.rail.remove(id);
-        self.views.remove(&id);
-        self.slide = None
+    fn remove(&mut self, tabs: &[WorktreeTarget]) {
+        self.rail.remove(tabs.iter().map(|t| t.id));
+        for tab in tabs {
+            self.views.remove(&tab.id);
+        }
+        self.slide = None;
+        self.reveal = true;
     }
     fn activate(&mut self, old: Option<WorktreeId>, id: WorktreeId, keep: bool) {
         self.reveal = true;
@@ -501,7 +538,7 @@ impl DesktopView {
                     target: Some(target),
                     group: Some(group),
                     keep: false,
-                    closing: None,
+                    closing: Arc::default(),
                     locate: None,
                     panel: Some(panel),
                 },
@@ -528,7 +565,7 @@ impl DesktopView {
             keep,
             locate,
             panel: None,
-            closing: None,
+            closing: Arc::default(),
         };
         self.guard_tab_switch(request, window, cx);
     }
@@ -548,37 +585,78 @@ impl DesktopView {
     pub(super) fn close_repo_tab(
         &mut self,
         id: WorktreeId,
-        confirmed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = self.workspace.repo(id).map(|r| r.target.clone()) else {
+        self.request_close_tabs(id, CloseScope::This, window, cx);
+    }
+
+    fn request_close_tabs(
+        &mut self,
+        id: WorktreeId,
+        scope: CloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rail = &self.repo_tabs.rail;
+        let Some(tabs): Option<Arc<[_]>> = rail
+            .close_ids(id, scope)
+            .map(|tab| self.workspace.repo(tab).map(|r| r.target.clone()))
+            .collect()
+        else {
             return;
         };
-        if !self.repo_tabs.contains(id) {
+        if tabs.is_empty() {
             return;
         }
-        if !confirmed && self.has_repo_draft(&target, cx) {
-            self.open_confirmation(Dialog::CloseRepoTab(target), window, cx);
-            return;
+        let anchor = (scope != CloseScope::This).then_some(id);
+        if tabs
+            .iter()
+            .any(|t| rail.needs_close_confirmation(t.id, self.has_repo_draft(t, cx)))
+        {
+            self.open_confirmation(Dialog::CloseRepoTabs { tabs, anchor }, window, cx);
+        } else {
+            self.confirm_close_tabs(tabs, anchor, window, cx);
         }
-        if self.workspace.selected != Some(id) {
-            self.repo_tabs.remove(id);
-            self.save_preferences();
+    }
+
+    pub(super) fn confirm_close_tabs(
+        &mut self,
+        tabs: Arc<[WorktreeTarget]>,
+        anchor: Option<WorktreeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if anchor.is_some_and(|id| !self.repo_tabs.contains(id))
+            || tabs.iter().any(|t| {
+                !self.repo_tabs.contains(t.id)
+                    || self.workspace.repo(t.id).is_none_or(|r| r.target != *t)
+            })
+        {
+            self.notice = Some(tr!(CROSS_STALE).into());
             cx.notify();
             return;
         }
-        let next = self
-            .repo_tabs
-            .rail
-            .last_other(id)
+        let Some(active) = self
+            .workspace
+            .selected
+            .filter(|id| tabs.iter().any(|t| t.id == *id))
+        else {
+            self.repo_tabs.remove(&tabs);
+            self.save_preferences();
+            cx.notify();
+            return;
+        };
+        let next = anchor
+            .or_else(|| self.repo_tabs.rail.last_other(active))
             .and_then(|v| self.workspace.repo(v))
             .map(|r| r.target.clone());
+        // Keep the entire batch intact until the editor's unsaved-changes guard succeeds.
         self.guard_tab_switch(
             Switch {
                 target: next,
                 group: None,
-                closing: Some(target),
+                closing: tabs,
                 keep: false,
                 locate: None,
                 panel: None,
@@ -611,7 +689,7 @@ impl DesktopView {
             return;
         }
         let old = self.workspace.selected;
-        if closing.as_ref().is_some_and(|t| old != Some(t.id)) {
+        if !closing.is_empty() && !closing.iter().any(|t| old == Some(t.id)) {
             return;
         }
         self.repo_tabs.pending_file = None;
@@ -633,8 +711,8 @@ impl DesktopView {
             };
             self.repo_tabs.views.insert(previous, bookmark);
         }
-        if let Some(t) = closing {
-            self.repo_tabs.remove(t.id);
+        if !closing.is_empty() {
+            self.repo_tabs.remove(&closing);
         }
         if let Some(id) = id {
             self.repo_tabs.activate(
@@ -925,7 +1003,7 @@ impl DesktopView {
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
                                 cx.stop_propagation();
-                                view.close_repo_tab(id, false, window, cx)
+                                view.close_repo_tab(id, window, cx)
                             },
                         )),
                     )
@@ -940,7 +1018,7 @@ impl DesktopView {
                     .on_aux_click(cx.listener(
                         move |view, event: &gpui::ClickEvent, window, cx| {
                             if event.is_middle_click() {
-                                view.close_repo_tab(id, false, window, cx)
+                                view.close_repo_tab(id, window, cx)
                             } else if event.is_right_click() {
                                 view.open_menu(MenuKind::RepoTab(id), event.position(), window, cx)
                             }
@@ -1057,6 +1135,9 @@ impl DesktopView {
     }
 
     pub(super) fn repo_tab_menu(&self, id: WorktreeId, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(repo) = self.workspace.repo(id) else {
+            return Vec::new();
+        };
         let mut items = Vec::new();
         if self.repo_tabs.rail.preview == Some(id) {
             items.push(overlay::menu_item(
@@ -1074,16 +1155,39 @@ impl DesktopView {
                 },
             ));
         }
+        let path = repo.target.root.to_string_lossy().into_owned();
         items.push(overlay::menu_item(
-            "close-repo",
-            tr!(NAV_CLOSE),
+            "copy-repo-tab-path",
+            tr!(COMMON_COPY_REPOSITORY_PATH),
             None,
             cx,
             move |v, _, w, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
                 v.close_overlay(w, cx);
-                v.close_repo_tab(id, false, w, cx);
             },
         ));
+        items.push(overlay::menu_rule());
+        for (key, label, scope) in [
+            ("close-repo", tr!(NAV_CLOSE), CloseScope::This),
+            ("close-others", tr!(NAV_CLOSE_OTHERS), CloseScope::Others),
+            ("close-left", tr!(NAV_CLOSE_LEFT), CloseScope::Left),
+            ("close-right", tr!(NAV_CLOSE_RIGHT), CloseScope::Right),
+        ] {
+            if self.repo_tabs.rail.close_ids(id, scope).next().is_none() {
+                items.push(commands::disabled_item(key, label.into(), "", false));
+            } else {
+                items.push(overlay::menu_item(
+                    key,
+                    label,
+                    None,
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        v.request_close_tabs(id, scope, w, cx);
+                    },
+                ));
+            }
+        }
         items
     }
 }
@@ -1148,6 +1252,62 @@ mod tests {
     }
 
     #[test]
+    fn tab_close_scopes_follow_the_clicked_tab_and_ignore_missing_targets() {
+        let mut rail = Rail::default();
+        for n in [5, 2, 4, 1, 3] {
+            rail.open(id(n), n != 1);
+        }
+        let close = |n, scope| rail.close_ids(id(n), scope).collect::<Vec<_>>();
+        assert_eq!(close(4, CloseScope::This), [id(4)]);
+        assert_eq!(close(4, CloseScope::Others), [id(5), id(2), id(1), id(3)]);
+        assert_eq!(close(4, CloseScope::Left), [id(5), id(2)]);
+        assert_eq!(close(4, CloseScope::Right), [id(1), id(3)]);
+        assert!(close(5, CloseScope::Left).is_empty());
+        assert!(close(3, CloseScope::Right).is_empty());
+        assert!(close(9, CloseScope::Others).is_empty());
+        // Opening and canceling a menu leaves both order and preview unchanged.
+        assert_eq!(rail.ids, [id(5), id(2), id(4), id(1), id(3)]);
+        assert_eq!(rail.preview, Some(id(1)));
+    }
+
+    #[test]
+    fn batch_close_keeps_the_anchor_and_rebuilds_tab_navigation() {
+        let mut rail = Rail::default();
+        for n in 1..=4 {
+            rail.open(id(n), n != 2);
+        }
+        let right = rail.close_ids(id(2), CloseScope::Right).collect::<Vec<_>>();
+        rail.remove(right);
+        assert_eq!(rail.ids, [id(1), id(2)]);
+        assert_eq!(rail.last_other(id(2)), Some(id(1)));
+        assert_eq!(rail.preview, Some(id(2)));
+
+        let others = rail
+            .close_ids(id(1), CloseScope::Others)
+            .collect::<Vec<_>>();
+        rail.remove(others);
+        assert_eq!(rail.ids, [id(1)]);
+        assert_eq!(rail.last_other(id(1)), None);
+        assert_eq!(rail.preview, None);
+        assert!(rail.close_ids(id(1), CloseScope::Others).next().is_none());
+    }
+
+    #[test]
+    fn closing_a_pinned_tab_or_a_tab_with_a_draft_requires_confirmation() {
+        let mut rail = Rail::default();
+        rail.open(id(1), true);
+        rail.open(id(2), false);
+        assert!(rail.needs_close_confirmation(id(1), false));
+        assert!(rail.needs_close_confirmation(id(1), true));
+        assert!(!rail.needs_close_confirmation(id(2), false));
+        assert!(rail.needs_close_confirmation(id(2), true));
+
+        rail.open(id(2), true);
+        assert!(rail.needs_close_confirmation(id(2), false));
+        assert_eq!(rail.ids, [id(1), id(2)]);
+    }
+
+    #[test]
     fn preview_is_unique_and_permanent_tabs_never_demote() {
         let mut r = Rail::default();
         r.open(id(1), true);
@@ -1164,7 +1324,7 @@ mod tests {
         assert!(!r.is_pinned(id(4)));
         r.open(id(1), false);
         assert_eq!(r.last_other(id(1)), Some(id(4)));
-        r.remove(id(4));
+        r.remove([id(4)]);
         assert_eq!(r.preview, None);
         assert_eq!(r.ids, vec![id(1), id(3)]);
     }

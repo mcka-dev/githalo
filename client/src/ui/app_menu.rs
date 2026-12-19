@@ -705,7 +705,7 @@ impl DesktopView {
                 && !view.popup_menu_visible
                 && let Some(id) = view.workspace.selected
             {
-                view.close_repo_tab(id, false, window, cx);
+                view.close_repo_tab(id, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &RevealActiveRepo, _, cx| {
