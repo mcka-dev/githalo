@@ -328,7 +328,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
         .stderr(Stdio::piped());
     let mut child = command
         .git_spawn()
-        .map_err(|err| tr_format!(GitFailedRunGit, err))?;
+        .map_err(|err| crate::git_env::launch_error(&command, err))?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
 
@@ -1581,7 +1581,7 @@ pub(crate) fn is_oid(bytes: &[u8]) -> bool {
 pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
     let mut output = command
         .git_output()
-        .map_err(|err| tr_format!(GitFailedRunGit, err))?;
+        .map_err(|err| crate::git_env::launch_error(command, err))?;
     if crate::wsl::is_wsl_command(command) {
         crate::wsl::normalize_failure_output(&mut output);
     }

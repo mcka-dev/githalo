@@ -582,6 +582,125 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     assert_eq!(read_sync(&tree).status.counts(), counts(0, 1));
 }
 
+#[cfg(windows)]
+#[test]
+fn missing_default_git_reports_the_problem_and_allows_a_repository_override() {
+    use githalo::git_env::{ScopedGit, probe_git_executable, set_test_repo_override};
+    const CHILD: &str = "GITHALO_TEST_OVERRIDE_EXE";
+    if let Some(exe) = std::env::var_os(CHILD) {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let error = probe_git_executable("").unwrap_err();
+        assert!(
+            error.contains("PATH") && error.contains("git.exe"),
+            "{error}"
+        );
+        assert_eq!(discover(&root).unwrap_err(), error);
+        let tree = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: root.clone(),
+            path_revision: 0,
+        };
+        assert!(
+            matches!(read_sync(&tree).status, SyncStatus::WorktreeUnavailable { reason } if reason == error)
+        );
+        let missing = root.join("missing/git.exe");
+        let configured_error = probe_git_executable(missing.to_str().unwrap()).unwrap_err();
+        assert_ne!(configured_error, error);
+        assert!(configured_error.contains("git.exe"));
+
+        assert!(ScopedGit::for_repo(&root).is_none());
+        set_test_repo_override(&root, Some(Path::new(&exe)));
+        let parent = ScopedGit::for_repo(&root).unwrap();
+        assert!(parent.probe().is_ok());
+        let nested = root.join("child");
+        assert_eq!(ScopedGit::for_repo(&nested).as_ref(), Some(&parent));
+        set_test_repo_override(&nested, Some(&missing));
+        let broken = ScopedGit::for_repo(&nested).unwrap();
+        assert_ne!(broken, parent);
+        assert!(broken.probe().is_err());
+        assert!(ScopedGit::for_repo(&root).unwrap().probe().is_ok());
+        set_test_repo_override(&nested, None);
+        assert_eq!(ScopedGit::for_repo(&nested).as_ref(), Some(&parent));
+        assert_eq!(discover(&root).unwrap(), root);
+        assert!(probe_git_executable("").is_err());
+
+        // Simulate Setup making Git visible to Windows while the running process
+        // still has its original empty PATH. No installer or registry writes.
+        use githalo::git_env::{
+            GitBinarySettings, apply_settings, probe_desktop_git, use_probed_default,
+        };
+        set_test_repo_override(&root, None);
+        assert!(discover(&root).is_err());
+        let mut installed = probe_desktop_git(None, exe.to_str().unwrap()).unwrap();
+        installed.is_system_default = true;
+        set_test_repo_override(&nested, Some(&missing));
+        assert!(use_probed_default(&installed));
+        assert!(!use_probed_default(&installed));
+        assert_eq!(discover(&root).unwrap(), root);
+        assert_eq!(ScopedGit::for_repo(&nested), Some(broken));
+        assert!(probe_git_executable("").is_err());
+
+        // Saving a corrected custom path must also recover without a restart.
+        let mut settings = GitBinarySettings {
+            default_git_path: missing.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        apply_settings(&settings);
+        assert!(probe_desktop_git(None, &settings.default_git_path).is_err());
+        assert!(discover(&root).is_err());
+        settings.default_git_path = exe.to_string_lossy().into_owned();
+        apply_settings(&settings);
+        let configured = probe_desktop_git(None, &settings.default_git_path).unwrap();
+        assert!(!configured.is_system_default);
+        assert_eq!(discover(&root).unwrap(), root);
+        assert!(!matches!(
+            read_sync(&tree).status,
+            SyncStatus::WorktreeUnavailable { .. }
+        ));
+        // Changing a healthy configuration must not reuse the previous default
+        // or silently substitute it for an unavailable repository override.
+        settings.repo_git_paths.insert(
+            root.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        );
+        apply_settings(&settings);
+        assert!(probe_desktop_git(None, &settings.default_git_path).is_ok());
+        assert!(ScopedGit::for_repo(&nested).unwrap().probe().is_err());
+        assert!(discover(&root).is_err());
+        settings.repo_git_paths.clear();
+        settings.default_git_path = missing.to_string_lossy().into_owned();
+        apply_settings(&settings);
+        assert!(probe_desktop_git(None, &settings.default_git_path).is_err());
+        assert!(discover(&root).is_err());
+        assert!(matches!(
+            read_sync(&tree).status,
+            SyncStatus::WorktreeUnavailable { .. }
+        ));
+        return;
+    }
+    // Keep the system Git hidden only from this test, even when the suite runs in parallel.
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    let exe = probe_git_executable("").unwrap().executable;
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "git_sync::missing_default_git_reports_the_problem_and_allows_a_repository_override",
+            "--nocapture",
+        ])
+        .current_dir(repo.path())
+        .env(CHILD, exe)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn inherited_repository_environment_does_not_retarget_commands() {
     const CHILD_ROOT: &str = "GIT_CLIENT_SYNC_TEST_CHILD_ROOT";

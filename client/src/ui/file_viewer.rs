@@ -1030,6 +1030,9 @@ impl DesktopView {
             return;
         };
         let next = !editor.read(cx).show_inline_blame();
+        if next && !self.active_git_ready() {
+            return;
+        }
         editor.update(cx, |ed, cx| ed.set_show_inline_blame(next, cx));
         self.record_editor_default_inline_blame(next);
         if next {
@@ -1353,10 +1356,16 @@ impl DesktopView {
                 )
             })
             .child(
-                text_button("file-viewer-history", tr!(EDITOR_HISTORY), false)
-                    .h(px(23.))
-                    .text_size(px(11.5))
-                    .on_click(cx.listener(move |view, _, window, cx| {
+                command_button(
+                    "file-viewer-history",
+                    tr!(EDITOR_HISTORY),
+                    false,
+                    self.active_git_ready(),
+                )
+                .h(px(23.))
+                .text_size(px(11.5))
+                .when(self.active_git_ready(), |b| {
+                    b.on_click(cx.listener(move |view, _, window, cx| {
                         view.open_file_inspect_dialog_mode(
                             "HEAD".to_owned(),
                             p_history.clone(),
@@ -1364,7 +1373,8 @@ impl DesktopView {
                             window,
                             cx,
                         );
-                    })),
+                    }))
+                }),
             )
             .child(
                 icon_button("editor-tools", Icon::More, tr!(COMMON_MORE_FILE_ACTIONS)).on_click(
@@ -2013,15 +2023,17 @@ impl DesktopView {
         let mut items = Vec::new();
         if let Some(ed) = self.active_editor() {
             let p = path.clone();
-            let label = if ed.read(cx).show_inline_blame() {
+            let blame_on = ed.read(cx).show_inline_blame();
+            let label = if blame_on {
                 tr!(EDITOR_HIDE_INLINE_BLAME)
             } else {
                 tr!(EDITOR_SHOW_INLINE_BLAME)
             };
-            items.push(menu_item(
+            items.push(self.git_menu_item(
                 "editor-blame",
                 label,
-                None,
+                "",
+                move |view| blame_on || view.active_git_ready(),
                 cx,
                 move |v, _, w, cx| {
                     v.close_overlay(w, cx);
@@ -2089,17 +2101,26 @@ impl DesktopView {
         let p_markers = path.to_path_buf();
 
         let mut items = vec![
-            super::overlay::marked_menu_item(
-                "gutter-blame",
-                tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR),
-                blame_on,
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.toggle_inline_blame_for_path(&p_blame, cx);
-                },
-            ),
+            if !blame_on && !self.active_git_ready() {
+                super::commands::disabled_item(
+                    "gutter-blame",
+                    tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR).into(),
+                    "",
+                    false,
+                )
+            } else {
+                super::overlay::marked_menu_item(
+                    "gutter-blame",
+                    tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR),
+                    blame_on,
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.toggle_inline_blame_for_path(&p_blame, cx);
+                    },
+                )
+            },
             menu_item(
                 "gutter-bookmark",
                 if has_bookmark {
@@ -2250,7 +2271,7 @@ impl DesktopView {
         let p_hist = path.to_path_buf();
         let line_ref = format!("{}:{}", path.display(), line_idx + 1);
         vec![
-            menu_item(
+            self.active_git_menu_item(
                 "blame-locate-log",
                 tr!(EDITOR_LOCATE_COMMIT_LOG),
                 Some(short_hash),
@@ -2276,7 +2297,7 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-            menu_item(
+            self.active_git_menu_item(
                 "blame-file-history",
                 tr!(EDITOR_SHOW_FILE_HISTORY),
                 Some(line_ref),
@@ -2552,10 +2573,11 @@ impl DesktopView {
                     ));
                 }
                 items.push(menu_rule());
-                items.push(super::branches::menu_item_shortcut(
+                items.push(self.git_menu_item(
                     "pf-log",
                     tr!(WORKFLOW_HISTORY),
                     FILE_LOG_SHORTCUT,
+                    Self::active_git_ready,
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
@@ -2569,7 +2591,7 @@ impl DesktopView {
                         }
                     },
                 ));
-                items.push(menu_item(
+                items.push(self.active_git_menu_item(
                     "pf-history",
                     tr!(EDITOR_SHOW_FILE_HISTORY_EDITOR),
                     None,
@@ -2584,7 +2606,7 @@ impl DesktopView {
                         );
                     },
                 ));
-                items.push(menu_item(
+                items.push(self.active_git_menu_item(
                     "pf-blame",
                     tr!(EDITOR_ANNOTATE_GIT_BLAME_DETAIL),
                     None,
@@ -2597,7 +2619,7 @@ impl DesktopView {
                 {
                     let diff_repo = repo.clone();
                     let diff_path = path.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "pf-diff-head",
                         tr!(EDITOR_SHOW_DIFF_HEAD),
                         None,

@@ -163,6 +163,9 @@ impl DesktopView {
     }
 
     pub(super) fn open_commit_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_git_ready() {
+            return;
+        }
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
@@ -237,6 +240,7 @@ impl DesktopView {
     }
 
     pub(super) fn toggle_commit_amend(&mut self, cx: &mut Context<Self>) {
+        let git_ready = self.active_git_ready();
         let target = self.active_worktree().cloned();
         let Some(draft) = self.draft().cloned() else {
             return;
@@ -263,7 +267,9 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        let Some(oid) = oid else { return };
+        let Some(oid) = oid.filter(|_| git_ready) else {
+            return;
+        };
         let root = form.target.root.clone();
         let request = Rc::new(());
         form.amend = Some(AmendDraft {
@@ -312,6 +318,9 @@ impl DesktopView {
     }
 
     pub(super) fn open_commit_message_log(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_git_ready() {
+            return;
+        }
         let Some(form) = self.commit_form_mut() else {
             return;
         };
@@ -375,6 +384,9 @@ impl DesktopView {
     }
 
     pub(super) fn select_commit_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.active_git_ready() {
+            return;
+        }
         let Some(form) = self.commit_form_mut() else {
             return;
         };
@@ -555,12 +567,15 @@ impl DesktopView {
         });
         let amend = form.amend.is_some();
         let amend_ready = snapshot.is_some_and(|snapshot| form.amend_oid(snapshot).is_some());
-        let can_amend = snapshot.is_some_and(|snapshot| snapshot.head.oid.is_some());
+        let git_ready = self.active_git_ready();
+        let can_amend = git_ready && snapshot.is_some_and(|snapshot| snapshot.head.oid.is_some());
         let enabled = snapshot.is_some()
             && self.commit_request_ready(cx)
             && if amend { amend_ready } else { count > 0 };
         let published = form.amend.as_ref().is_some_and(|amend| amend.published);
-        let status = if published && !form.allow_published_amend {
+        let status = if let Some(problem) = self.active_git_problem() {
+            problem
+        } else if published && !form.allow_published_amend {
             tr!(COMMIT_FORM_PUBLISHED)
         } else if amend && !amend_ready {
             if form
@@ -760,10 +775,19 @@ impl DesktopView {
                             }
                         })
                         .child(
-                            text_button("select-from-log", tr!(COMMIT_FORM_SELECT_LOG), false)
-                                .on_click(cx.listener(|view, _, w, cx| {
-                                    view.open_commit_message_log(w, cx)
-                                })),
+                            command_button(
+                                "select-from-log",
+                                tr!(COMMIT_FORM_SELECT_LOG),
+                                false,
+                                git_ready,
+                            )
+                            .when(git_ready, |button| {
+                                button.on_click(
+                                    cx.listener(|view, _, w, cx| {
+                                        view.open_commit_message_log(w, cx)
+                                    }),
+                                )
+                            }),
                         ),
                 )
                 .children(self.draft().cloned())
@@ -905,6 +929,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let filter = log.filter.read(cx).text().trim().to_lowercase();
+        let git_ready = self.active_git_ready();
         let mut current = None;
         let rows: Vec<AnyElement> = log
             .matching(&filter)
@@ -940,14 +965,18 @@ impl DesktopView {
                     .when(log.selected == Some(index), |row| {
                         row.bg(rgb(theme().active))
                     })
-                    .selectable_button_feedback(log.selected == Some(index))
+                    .aria_disabled(!git_ready)
+                    .when(git_ready, |item| {
+                        item.selectable_button_feedback(log.selected == Some(index))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.select_commit_message(index, cx)
+                            }))
+                    })
+                    .when(!git_ready, |item| item.opacity(0.52))
                     .when(filter.is_empty(), |row| {
                         row.child(super::graph::cell(log.graph.clone(), index, graph_width))
                     })
                     .child(elide(label).flex_1().min_w_0())
-                    .on_click(
-                        cx.listener(move |view, _, _, cx| view.select_commit_message(index, cx)),
-                    )
                     .into_any_element()
             })
             .collect();
@@ -969,7 +998,7 @@ impl DesktopView {
                 super::search_nav::filter_row(
                     "message-nav",
                     &log.filter,
-                    if filter.is_empty() {
+                    if filter.is_empty() || !git_ready {
                         super::search_nav::Status::Idle
                     } else {
                         super::search_nav::Status::at(current, rows.len())

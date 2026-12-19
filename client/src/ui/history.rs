@@ -1098,13 +1098,19 @@ impl DesktopView {
             )
             .when(can_load_more, |row| {
                 row.child(
-                    text_button("load-more-history", tr!(LOG_LOAD_EARLIER), false).on_click(
-                        cx.listener(|view, _, _, cx| {
+                    command_button(
+                        "load-more-history",
+                        tr!(LOG_LOAD_EARLIER),
+                        false,
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(cx.listener(|view, _, _, cx| {
                             if !view.workspace.history_loading {
                                 view.dispatch(Action::LoadMoreHistory, cx);
                             }
-                        }),
-                    ),
+                        }))
+                    }),
                 )
             })
             .when(selected_count > 1, |row| {

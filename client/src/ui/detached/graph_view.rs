@@ -481,6 +481,7 @@ impl Inspector {
         };
         if let Some(owner) = self.owner.upgrade() {
             let view = owner.read(cx);
+            state.git_unavailable = !view.git_ready_for(&log.target.root);
             if view.overlay.is_none() && view.active_worktree() == Some(&log.target) {
                 state.active = true;
                 state.write = view.daily_can_write();

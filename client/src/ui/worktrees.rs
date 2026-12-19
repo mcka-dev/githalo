@@ -300,19 +300,25 @@ impl DesktopView {
                             }),
                     )
                     .child(
-                        icon_button(
+                        command_icon_button(
                             "reload-worktrees",
                             Icon::Reload,
                             tr!(WORKTREE_RELOAD_WORKTREES),
+                            self.git_ready_for(&reload_target.root),
                         )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.dispatch_repo_op(
-                                RepoOpAction::LoadWorktrees {
-                                    target: reload_target.clone(),
-                                },
-                                cx,
-                            );
-                        })),
+                        .when(
+                            self.git_ready_for(&reload_target.root),
+                            |b| {
+                                b.on_click(cx.listener(move |v, _, _, cx| {
+                                    v.dispatch_repo_op(
+                                        RepoOpAction::LoadWorktrees {
+                                            target: reload_target.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            },
+                        ),
                     )
                     .child(
                         command_button(

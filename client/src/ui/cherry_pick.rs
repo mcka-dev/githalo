@@ -158,10 +158,11 @@ impl DesktopView {
     }
 
     fn log_context_item(&self, cx: &mut Context<Self>) -> AnyElement {
-        super::branches::menu_item_shortcut(
+        self.git_menu_item(
             "context-open-commit-log",
             tr!(WORKFLOW_HISTORY),
             if self.workflow_keys { "Ctrl+L" } else { "" },
+            Self::active_git_ready,
             cx,
             |view, _, window, cx| {
                 view.close_overlay(window, cx);

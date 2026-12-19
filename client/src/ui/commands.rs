@@ -81,6 +81,21 @@ pub(super) enum Command {
 pub(super) struct Invoke(pub(super) Command);
 
 impl Command {
+    fn requires_git(self) -> bool {
+        !matches!(
+            self,
+            Edit | OpenFile
+                | Reveal
+                | CopyName
+                | CopyPath
+                | CopyRelative
+                | Directory
+                | Root
+                | CopyBranch
+                | RepoSettings
+        )
+    }
+
     fn descriptor(self) -> (&'static str, Icon, &'static str) {
         match self {
             Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray, "Alt+PgDn"),
@@ -330,6 +345,7 @@ struct Availability<'a> {
     view: &'a DesktopView,
     file: Option<SelectedFile<'a>>,
     writable: bool,
+    git_ready: bool,
 }
 impl<'a> Availability<'a> {
     fn new(view: &'a DesktopView) -> Self {
@@ -346,9 +362,13 @@ impl<'a> Availability<'a> {
             view,
             file,
             writable: view.daily_can_write(),
+            git_ready: view.active_git_ready(),
         }
     }
     fn allows(&self, c: Command) -> bool {
+        if c.requires_git() && !self.git_ready {
+            return false;
+        }
         let v = self.view;
         if let Some(group) = v.working_group() {
             let ready = v.files_ready();
@@ -734,6 +754,11 @@ impl DesktopView {
                 let shortcut = command.hint(self.workflow_keys);
                 let info = if enabled {
                     shortcut
+                } else if command.requires_git()
+                    && !context.git_ready
+                    && let Some(problem) = self.active_git_problem()
+                {
+                    problem
                 } else if command.unsupported() {
                     tr!(WORKFLOW_UNSUPPORTED_ACTION)
                 } else {
@@ -779,27 +804,32 @@ impl DesktopView {
                         .focus_visible(|s| s.bg(rgb(theme().active)))
                         .on_click(cx.listener(move |v, _, w, cx| v.run_workflow(command, w, cx)));
                 } else {
-                    button = button.opacity(0.52);
+                    button = button.aria_disabled(true).opacity(0.52);
                 }
                 row = row.child(button);
                 if let Some(items) = dropdown(command) {
+                    let available = items.iter().any(|&cmd| context.allows(cmd));
                     row = row.child(
                         div()
                             .id(("workflow-dropdown", command as usize))
                             .role(Role::Button)
                             .aria_label(format!("{} · {}", name, tr!(WORKFLOW_MORE)))
-                            .tab_index(0)
+                            .aria_disabled(!available)
                             .flex_shrink_0()
                             .flex()
                             .h_full()
                             .items_center()
                             .rounded(px(4.))
-                            .button_feedback()
-                            .focus_visible(|s| s.bg(rgb(theme().active)))
                             .child(icon_sized(Icon::ChevronDown, theme().subtle, 12.))
-                            .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                                v.open_menu(MenuKind::Workflow(items), e.position(), w, cx);
-                            })),
+                            .when(!available, |b| b.opacity(0.52))
+                            .when(available, |b| {
+                                b.tab_index(0)
+                                    .button_feedback()
+                                    .focus_visible(|s| s.bg(rgb(theme().active)))
+                                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                                        v.open_menu(MenuKind::Workflow(items), e.position(), w, cx);
+                                    }))
+                            }),
                     );
                 }
             }
@@ -836,7 +866,7 @@ impl DesktopView {
             }
             for &command in *group {
                 let enabled = if command == Log && groups.len() > 1 {
-                    context.file.as_ref().is_some_and(|f| f.allows(Log, false))
+                    context.git_ready && context.file.as_ref().is_some_and(|f| f.allows(Log, false))
                 } else {
                     context.allows(command)
                 };
@@ -920,7 +950,10 @@ impl Availability<'_> {
                     return;
                 }
                 if command == Log {
-                    if let Some(file) = Availability::new(v).file.filter(|f| f.allows(Log, false)) {
+                    if v.active_git_ready()
+                        && let Some(file) =
+                            Availability::new(v).file.filter(|f| f.allows(Log, false))
+                    {
                         v.open_file_log(file.log_path().to_path_buf(), cx);
                     }
                     return;
@@ -966,6 +999,51 @@ mod tests {
     use super::*;
     use githalo::worktree::WorktreeTarget;
     use std::{fs, path::Path};
+
+    #[test]
+    fn missing_git_blocks_workflow_tools_and_keeps_local_actions() {
+        for history in [true, false] {
+            for &command in groups(history).into_iter().flatten() {
+                assert!(command.requires_git(), "{command:?}");
+                for &option in dropdown(command).unwrap_or_default() {
+                    assert!(option.requires_git(), "{option:?}");
+                }
+            }
+        }
+        for command in [
+            Fetch,
+            Commit,
+            Stage,
+            Log,
+            Blame,
+            HistoryLog,
+            BranchLog,
+            BranchDelete,
+            NewBranch,
+            RepoLog,
+            ResetCommit,
+            UndoLastCommit,
+            Refresh,
+            Show,
+            Open,
+        ] {
+            assert!(command.requires_git(), "{command:?}");
+        }
+        for command in [
+            Edit,
+            OpenFile,
+            Reveal,
+            CopyName,
+            CopyPath,
+            CopyRelative,
+            Directory,
+            Root,
+            CopyBranch,
+            RepoSettings,
+        ] {
+            assert!(!command.requires_git(), "{command:?}");
+        }
+    }
 
     #[test]
     fn local_branch_menu_has_unique_supported_commands_in_order() {

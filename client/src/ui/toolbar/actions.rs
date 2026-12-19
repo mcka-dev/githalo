@@ -3,6 +3,7 @@
 use super::{PickerKind, PickerRow};
 use crate::ui::components::Icon;
 use crate::ui::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
+use crate::ui::git_access::GitRequirement;
 use crate::ui::overlay::{Dialog, PathOperation};
 use crate::ui::{DesktopView, StashSubTab};
 use githalo::branch_ops::RemoteOperation;
@@ -61,6 +62,19 @@ pub(super) enum ToolbarAction {
     OpenAbout,
 }
 
+impl ToolbarAction {
+    pub(super) fn git_requirement(self) -> GitRequirement {
+        use ToolbarAction::*;
+        match self {
+            InitRepo | CloneRepo => GitRequirement::Create,
+            Fetch | ScanNested => GitRequirement::SelectedRepo,
+            Pull | Push | NewBranch | CreateTag | ManageTags | ManageRemotes | ManageWorktrees
+            | StashSave | ShelveChanges => GitRequirement::ActiveWorktree,
+            _ => GitRequirement::None,
+        }
+    }
+}
+
 impl DesktopView {
     pub(super) fn run_toolbar_action(
         &mut self,
@@ -68,6 +82,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !cmd.git_requirement().met(self) {
+            return;
+        }
         let keep = self.toolbar_picker_open(PickerKind::Repositories);
         self.close_overlay(window, cx);
         match cmd {

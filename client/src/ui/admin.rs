@@ -17,7 +17,7 @@ use githalo::code_style::{
 };
 use githalo::git_env::{
     GitBinarySettings, GitProbeResult, compile_settings, effective_override_for,
-    explicit_override_roots, probe_git_executable, probe_git_executable_for_repo,
+    explicit_override_roots, probe_desktop_git,
 };
 use githalo::history::ChangedFile;
 use githalo::i18n::{
@@ -473,6 +473,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_create_repo() {
+            return;
+        }
         let default_dir = self.default_clone_dir.trim().to_owned();
         let last_auto_dest = (!default_dir.is_empty()).then(|| default_dir.clone());
         let url_input = cx.new(|cx| {
@@ -677,6 +680,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_create_repo() {
+            return;
+        }
         let dir_input = cx.new(|cx| {
             TextField::new(
                 msg::SETTINGS_NEW_REPOSITORY_DIRECTORY_ABSOLUTE_PATH,
@@ -894,10 +900,13 @@ impl DesktopView {
                     .clone()
                     .map(|error| div().text_color(rgb(theme().error)).child(error)),
             )
+            .when_some(self.destination_git_problem(cx), |panel, reason| {
+                panel.child(div().text_color(rgb(theme().warning)).child(reason))
+            })
             .child(self.review_buttons(
                 "confirm-clone-repo",
                 tr!(SETTINGS_CLONE),
-                enabled,
+                enabled && self.destination_git_problem(cx).is_none(),
                 Self::submit_clone,
                 cx,
             ))
@@ -1021,7 +1030,7 @@ impl DesktopView {
     }
 
     fn submit_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.repo_ops.admin_busy {
+        if self.workspace.repo_ops.admin_busy || self.destination_git_problem(cx).is_some() {
             return;
         }
         let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut self.overlay else {
@@ -1133,17 +1142,20 @@ impl DesktopView {
                     .clone()
                     .map(|error| div().text_color(rgb(theme().error)).child(error)),
             )
+            .when_some(self.destination_git_problem(cx), |panel, reason| {
+                panel.child(div().text_color(rgb(theme().warning)).child(reason))
+            })
             .child(self.review_buttons(
                 "confirm-init-repo",
                 tr!(SETTINGS_INITIALIZE_ADD),
-                enabled,
+                enabled && self.destination_git_problem(cx).is_none(),
                 Self::submit_init,
                 cx,
             ))
     }
 
     fn submit_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.repo_ops.admin_busy {
+        if self.workspace.repo_ops.admin_busy || self.destination_git_problem(cx).is_some() {
             return;
         }
         let Some(Overlay::Dialog(Dialog::InitRepo(form))) = &mut self.overlay else {
@@ -3361,6 +3373,9 @@ impl DesktopView {
 
     /// 后台异步探测当前全局 Git 版本，避免在设置页 render 热路径阻塞主线程。
     pub(super) fn refresh_global_git_probe(&mut self, cx: &mut Context<Self>) {
+        if self.git_access.applying {
+            return;
+        }
         self.git_probe_seq = self.git_probe_seq.wrapping_add(1);
         let seq = self.git_probe_seq;
         self.git_probing = true;
@@ -3369,7 +3384,7 @@ impl DesktopView {
         let _ = std::thread::Builder::new()
             .name("githalo-git-probe".into())
             .spawn(move || {
-                let _ = tx.send_blocking(probe_git_executable(&raw));
+                let _ = tx.send_blocking(probe_desktop_git(None, &raw));
             });
         cx.spawn(async move |view, cx| {
             let result = rx
@@ -3377,13 +3392,7 @@ impl DesktopView {
                 .await
                 .unwrap_or_else(|_| Err(tr!(SETTINGS_UNAVAILABLE).into()));
             let _ = view.update(cx, |view, cx| {
-                if view.git_probe_seq == seq {
-                    view.git_probing = false;
-                    view.git_probe_cache = Some(result);
-                    #[cfg(windows)]
-                    view.git_update_probe_ready(cx);
-                    cx.notify();
-                }
+                view.finish_git_probe(seq, result, cx);
             });
         })
         .detach();
@@ -3411,9 +3420,12 @@ impl DesktopView {
     }
 
     fn apply_and_save_git_paths(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.git_access = Default::default();
+        self.git_access.applying = true;
         self.git_probe_seq = self.git_probe_seq.wrapping_add(1);
         self.git_probe_cache = None;
         self.git_probing = false;
+        self.git_access_changed(false, cx);
         let settings = GitBinarySettings {
             default_git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
@@ -3431,6 +3443,7 @@ impl DesktopView {
                     return;
                 }
                 routing.apply();
+                view.git_access.applying = false;
                 view.refresh_global_git_probe(cx);
                 view.notice = Some(notice);
                 view.dispatch(Action::Reload, cx);
@@ -3518,6 +3531,7 @@ impl DesktopView {
         dialog.error = None;
         let raw = dialog.path_input.read(cx).text().to_owned();
         let repo_root = dialog.repo.as_ref().map(|(_, _, root)| root.clone());
+        self.git_access_changed(false, cx);
         cx.spawn(async move |view, cx| {
             if delay_ms > 0 {
                 cx.background_executor()
@@ -3540,8 +3554,7 @@ impl DesktopView {
             let _ = std::thread::Builder::new()
                 .name("githalo-git-dialog-probe".into())
                 .spawn(move || {
-                    let _ =
-                        tx.send_blocking(probe_git_executable_for_repo(repo_root.as_deref(), &raw));
+                    let _ = tx.send_blocking(probe_desktop_git(repo_root.as_deref(), &raw));
                 });
             let result = rx
                 .recv()
@@ -3555,7 +3568,7 @@ impl DesktopView {
                     d.probing = false;
                     d.probe_result = Some(result);
                     d.error = None;
-                    cx.notify();
+                    view.git_access_changed(false, cx);
                 }
             });
         })

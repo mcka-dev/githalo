@@ -50,6 +50,7 @@ mod edit_menu;
 mod file_icons;
 mod file_search;
 mod file_viewer;
+mod git_access;
 #[cfg(windows)]
 mod git_update;
 mod graph;
@@ -527,6 +528,7 @@ pub struct DesktopView {
     repo_proxy_scroll: UniformListScrollHandle,
     pub(super) default_clone_dir: String,
     git_settings_generation: u64,
+    git_access: git_access::GitAccess,
     proxy_settings_generation: u64,
     proxy_settings_applying: bool,
     pub(super) git_probe_seq: u64,
@@ -768,6 +770,9 @@ impl DesktopView {
                 );
                 if should_reload {
                     view.last_activation_reload = Some(now);
+                    if !view.git_probing {
+                        view.refresh_global_git_probe(cx);
+                    }
                     view.dispatch(Action::RefreshActive, cx);
                     if view.auto_fetch_interval != AutoFetchInterval::Off {
                         view.dispatch(
@@ -996,6 +1001,7 @@ impl DesktopView {
             repo_proxies: prefs.repo_proxies,
             default_clone_dir: prefs.default_clone_dir,
             git_settings_generation: 0,
+            git_access: git_access::GitAccess::default(),
             proxy_settings_generation: 0,
             proxy_settings_applying: false,
             git_probe_seq: 0,
@@ -1016,6 +1022,7 @@ impl DesktopView {
             view.apply_proxy_settings_in_background(update, settings, None, cx);
         }
         view.refresh_app_menus(cx);
+        view.refresh_global_git_probe(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
         view.sync_relative_time_ticker(cx);
@@ -2444,6 +2451,9 @@ impl DesktopView {
     }
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        if matches!(action, Action::Reload) && !self.git_probing {
+            self.refresh_global_git_probe(cx);
+        }
         // The graph borrows the Commit panel for its Working Tree node. Restore
         // history even when the user reselects the previously cached commit.
         if self.graph_worktree
@@ -3092,6 +3102,8 @@ impl DesktopView {
                 .id("current-branch")
                 .role(Role::Button)
                 .aria_label(format!("{} {current}", tr!(WINDOW_LOCAL_BRANCH)))
+                .aria_disabled(!writable)
+                .when(!writable, |b| b.opacity(0.52))
                 .aria_expanded(matches!(
                     self.overlay,
                     Some(Overlay::Menu {
@@ -3124,6 +3136,7 @@ impl DesktopView {
         let action_group: Option<AnyElement> = selected.map(|repo| {
             let repo_id = repo.target.id;
             let fetching = repo.fetching;
+            let can_fetch = !fetching && self.repo_git_ready(repo_id);
             let (raw_counts, sync_issue, historical) = self
                 .workspace
                 .active_sync_counts()
@@ -3300,13 +3313,13 @@ impl DesktopView {
                             tr!(WINDOW_FETCH).to_owned()
                         },
                         tr!(WINDOW_FETCH_REMOTE_UPDATES_T).to_owned(),
-                        !fetching,
+                        can_fetch,
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
                         None,
                         None,
                     )
-                    .when(!fetching, |b| {
+                    .when(can_fetch, |b| {
                         b.on_click(cx.listener(move |view, _, _, cx| {
                             view.dispatch(Action::FetchRepo(repo_id), cx);
                         }))
@@ -3523,6 +3536,13 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr!(WINDOW_OPEN_FIRST_REPOSITORY)),
             )
+            .when(matches!(self.git_probe_cache, Some(Err(_))), |panel| {
+                panel.child(
+                    div()
+                        .text_color(rgb(theme().warning))
+                        .child(tr!(WORKFLOW_GIT_UNAVAILABLE)),
+                )
+            })
             .child(
                 div()
                     .text_color(rgb(theme().muted))
@@ -3552,10 +3572,12 @@ impl DesktopView {
                             Icon::Download,
                             tr!(WINDOW_CLONE_REPOSITORY_ACTION),
                             false,
-                            true,
+                            self.can_create_repo(),
                         )
                         .h(rems(2.2))
-                        .on_click(cx.listener(|v, _, w, cx| v.open_clone_dialog(None, w, cx))),
+                        .when(self.can_create_repo(), |b| {
+                            b.on_click(cx.listener(|v, _, w, cx| v.open_clone_dialog(None, w, cx)))
+                        }),
                     ),
             )
             .child(
@@ -3563,15 +3585,19 @@ impl DesktopView {
                     .id("welcome-init")
                     .role(Role::Button)
                     .aria_label(tr!(WINDOW_INITIALIZE_REPOSITORY))
-                    .tab_index(0)
+                    .aria_disabled(!self.can_create_repo())
                     .px(px(8.))
                     .py(px(4.))
                     .text_color(rgb(theme().brand_text))
                     .rounded(px(4.))
-                    .selectable_button_feedback(true)
-                    .focus_visible(|b| b.bg(rgb(theme().brand_bg)))
                     .child(tr!(WINDOW_INITIALIZE_NEW_REPOSITORY_ACTION))
-                    .on_click(cx.listener(|v, _, w, cx| v.open_init_dialog(None, w, cx))),
+                    .when(!self.can_create_repo(), |b| b.opacity(0.52))
+                    .when(self.can_create_repo(), |b| {
+                        b.tab_index(0)
+                            .selectable_button_feedback(true)
+                            .focus_visible(|b| b.bg(rgb(theme().brand_bg)))
+                            .on_click(cx.listener(|v, _, w, cx| v.open_init_dialog(None, w, cx)))
+                    }),
             )
     }
 
@@ -3981,6 +4007,7 @@ impl Render for DesktopView {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
         self.images.begin_frame(window, cx);
+        self.sync_git_access(cx);
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
@@ -4142,7 +4169,7 @@ impl Render for DesktopView {
                 view.open_toolbar_picker(PickerKind::Actions, window, cx);
             }))
             .on_action(cx.listener(|view, _: &OpenCommit, window, cx| {
-                if view.overlay.is_none() {
+                if view.overlay.is_none() && view.active_git_ready() {
                     view.open_commit_dialog(window, cx);
                 }
             }))
@@ -4150,12 +4177,12 @@ impl Render for DesktopView {
                 view.request_quit_app(window, cx);
             }))
             .on_action(cx.listener(|view, _: &TriggerPull, window, cx| {
-                if view.overlay.is_none() {
+                if view.overlay.is_none() && view.active_git_ready() {
                     view.prepare_remote(RemoteOperation::Pull, window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &TriggerPush, window, cx| {
-                if view.overlay.is_none() {
+                if view.overlay.is_none() && view.active_git_ready() {
                     view.prepare_remote(RemoteOperation::Push, window, cx);
                 }
             }))

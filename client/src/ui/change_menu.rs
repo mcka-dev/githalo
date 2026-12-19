@@ -444,7 +444,7 @@ impl DesktopView {
                         "Ctrl+D"
                     }),
                     None,
-                    true,
+                    !state.git_unavailable,
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -1995,7 +1995,7 @@ impl DesktopView {
                     && *diff_applicable
                     && !self.diff_ignore_whitespace;
                 let writable = self.daily_can_write();
-                let refresh_enabled = !*loading && !*applying_block;
+                let refresh_enabled = self.active_git_ready() && !*loading && !*applying_block;
                 let undo_enabled = undo_count > 0 && writable && refresh_enabled;
 
                 let toolbar = div()
@@ -2647,7 +2647,7 @@ impl DesktopView {
         };
         let can_apply_blocks = images.is_none() && local_actions.is_some() && *diff_applicable;
         let writable = self.daily_can_write();
-        let refresh_enabled = !*loading && !*applying_block;
+        let refresh_enabled = self.active_git_ready() && !*loading && !*applying_block;
         let undo_enabled = undo_count > 0 && writable && refresh_enabled;
 
         let header = self

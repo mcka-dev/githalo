@@ -17,6 +17,9 @@ use std::sync::{OnceLock, RwLock};
 
 use crate::i18n::AppPreferences;
 
+#[cfg(windows)]
+mod windows;
+
 /// 全局默认与按仓库根路径覆写的 Git 配置输入。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GitBinarySettings {
@@ -286,6 +289,46 @@ pub fn effective_override_for(path: &Path) -> Option<EffectiveGitOverride> {
     })
 }
 
+/// A Git installation that must be checked independently of the desktop default.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ScopedGit {
+    distro: Option<String>,
+    configured: String,
+}
+
+impl ScopedGit {
+    /// Preview a repository override without publishing an unvalidated path.
+    pub fn would_use_override(root: &Path, target: &Path) -> bool {
+        let parent = normalize_match_key(root);
+        let key = normalize_match_key(target);
+        if !match_key_starts_with(&key, &parent) {
+            return false;
+        }
+        let guard = routing_lock().read().unwrap_or_else(|e| e.into_inner());
+        find_matching_override(&guard.overrides, &key)
+            .is_none_or(|entry| entry.match_key.len() <= parent.len())
+    }
+
+    pub fn for_repo(root: &Path) -> Option<Self> {
+        let distro = crate::wsl::distro_for_path(root).map(str::to_owned);
+        let configured = effective_override_for(root).map(|entry| entry.configured_git_path);
+        if distro.is_none() && configured.is_none() {
+            return None;
+        }
+        Some(Self {
+            distro,
+            configured: configured.unwrap_or_default(),
+        })
+    }
+
+    pub fn probe(&self) -> Result<GitProbeResult, String> {
+        match &self.distro {
+            Some(distro) => probe_wsl_git_executable(distro, &self.configured),
+            None => probe_git_executable(&self.configured),
+        }
+    }
+}
+
 /// Return the preference keys for explicit overrides of this registered root.
 pub fn explicit_override_roots(path: &Path) -> Vec<String> {
     let query_key = normalize_match_key(path);
@@ -346,6 +389,45 @@ pub fn probe_git_executable(raw: &str) -> Result<GitProbeResult, String> {
     probe_git_executable_for_repo(None, raw)
 }
 
+/// Desktop probes can see installations added after this process started.
+/// Explicit paths and WSL must never fall back to another installation.
+pub fn probe_desktop_git(root: Option<&Path>, raw: &str) -> Result<GitProbeResult, String> {
+    #[cfg(windows)]
+    if raw.trim().is_empty() && !root.is_some_and(crate::wsl::is_wsl_path) {
+        return probe_program(locate_system_git().or_else(windows::installed_git), true);
+    }
+    probe_git_executable_for_repo(root, raw)
+}
+
+/// Publish only a current, validated default probe. Keep per-repository routing intact.
+#[cfg(windows)]
+pub fn use_probed_default(probe: &GitProbeResult) -> bool {
+    let mut routing = routing_lock().write().unwrap_or_else(|e| e.into_inner());
+    if !probe.executable.is_absolute()
+        || routing.default_executable.as_ref() == Some(&probe.executable)
+    {
+        return false;
+    }
+    // Keep ordinary PATH lookup unchanged when this process can already use it.
+    if probe.is_system_default
+        && routing.default_executable.is_none()
+        && std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|dir| Some(dir.as_path()) == probe.executable.parent())
+    {
+        return false;
+    }
+    routing.default_executable = Some(probe.executable.clone());
+    true
+}
+
+pub(crate) fn launch_error(command: &Command, err: std::io::Error) -> String {
+    if cfg!(windows) && command.get_program() == "git" && err.kind() == std::io::ErrorKind::NotFound
+    {
+        return tr!(GIT_PATH_GIT_NOT_FOUND).to_owned();
+    }
+    tr_format!(GitFailedRunGit, err)
+}
+
 /// 面向全局或特定仓库（含 Windows WSL2 仓库）异步探测 Git 版本。
 ///
 /// 当 `repo_root` 位于 WSL2 发行版时，留空将自动探测该发行版内的默认 `git`，
@@ -362,6 +444,13 @@ pub fn probe_git_executable_for_repo(
     let is_system_default = resolved.is_none();
     #[cfg(windows)]
     let resolved = resolved.or_else(locate_system_git);
+    probe_program(resolved, is_system_default)
+}
+
+fn probe_program(
+    resolved: Option<PathBuf>,
+    is_system_default: bool,
+) -> Result<GitProbeResult, String> {
     let program = resolved.unwrap_or_else(|| PathBuf::from("git"));
 
     let mut cmd = crate::platform::background_command(&program);
@@ -375,9 +464,7 @@ pub fn probe_git_executable_for_repo(
         .stdin(Stdio::null())
         .arg("--version");
 
-    let output = cmd
-        .git_output()
-        .map_err(|err| tr_format!(GitPathFailedExecuteGit, err))?;
+    let output = cmd.git_output().map_err(|err| launch_error(&cmd, err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -736,9 +823,12 @@ pub(crate) fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
 #[cfg(windows)]
 fn locate_system_git() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(fallback_path_dirs().iter().cloned())
-        .filter(|dir| dir.is_absolute())
+    find_windows_git(std::env::split_paths(&path))
+}
+
+#[cfg(windows)]
+fn find_windows_git(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git.exe"))
         .find(|exe| exe.is_file())
 }

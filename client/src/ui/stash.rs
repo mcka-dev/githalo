@@ -350,22 +350,28 @@ impl DesktopView {
             )
             .child(div().flex_1())
             .child(match sub {
-                StashSubTab::Stash => icon_button(
+                StashSubTab::Stash => command_icon_button(
                     "reload-stash",
                     Icon::Reload,
                     tr!(STASH_PANEL_RELOAD_STASHES),
+                    self.active_git_ready(),
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.dispatch_stash(StashAction::Reload, cx);
-                })),
-                StashSubTab::Shelf => icon_button(
+                .when(self.active_git_ready(), |b| {
+                    b.on_click(cx.listener(|view, _, _, cx| {
+                        view.dispatch_stash(StashAction::Reload, cx);
+                    }))
+                }),
+                StashSubTab::Shelf => command_icon_button(
                     "reload-shelf",
                     Icon::Reload,
                     tr!(STASH_PANEL_RELOAD_SHELVES),
+                    self.active_git_ready(),
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.dispatch_shelf(ShelfAction::Reload, cx);
-                })),
+                .when(self.active_git_ready(), |b| {
+                    b.on_click(cx.listener(|view, _, _, cx| {
+                        view.dispatch_shelf(ShelfAction::Reload, cx);
+                    }))
+                }),
             })
             .child(match sub {
                 StashSubTab::Stash => {
@@ -543,9 +549,17 @@ impl DesktopView {
                     err.clone(),
                 )
                 .child(
-                    text_button("stash-retry", tr!(STASH_PANEL_RETRY), false).on_click(
-                        cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
-                    ),
+                    command_button(
+                        "stash-retry",
+                        tr!(STASH_PANEL_RETRY),
+                        false,
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(
+                            cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
+                        )
+                    }),
                 )
             } else {
                 workspace_empty(
@@ -719,9 +733,17 @@ impl DesktopView {
                     error.clone(),
                 )
                 .child(
-                    text_button("retry-stash-diff", tr!(COMMON_RETRY), false).on_click(
-                        cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
-                    ),
+                    command_button(
+                        "retry-stash-diff",
+                        tr!(COMMON_RETRY),
+                        false,
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(
+                            cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
+                        )
+                    }),
                 )
                 .into_any_element()
             } else {
@@ -930,8 +952,15 @@ impl DesktopView {
                 error.clone(),
             )
             .child(
-                text_button("fs-retry-stash-diff", tr!(COMMON_RETRY), false)
-                    .on_click(cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx))),
+                command_button(
+                    "fs-retry-stash-diff",
+                    tr!(COMMON_RETRY),
+                    false,
+                    self.active_git_ready(),
+                )
+                .when(self.active_git_ready(), |b| {
+                    b.on_click(cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)))
+                }),
             )
             .into_any_element()
         } else if let Some(image) = &image {

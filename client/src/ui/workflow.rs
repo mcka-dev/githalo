@@ -676,6 +676,9 @@ pub(super) fn application_items(
                         return Some(view.application_command(label, cmd.0, cx));
                     }
                     let hint = app_menu::shortcut_hint(action.as_ref(), view.workflow_keys);
+                    if !view.git_menu_action_enabled(action.as_ref()) {
+                        return Some(super::commands::disabled_item(id, label, hint, false));
+                    }
                     let action = action.boxed_clone();
                     Some(branches::marked_menu_item_shortcut(
                         id,

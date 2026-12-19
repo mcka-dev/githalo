@@ -15,6 +15,7 @@ use gpui::{
 use super::commands::{Command, Invoke};
 use super::components::*;
 use super::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
+use super::git_access::GitRequirement;
 use super::overlay::{Dialog, PathOperation, dialog_heading};
 use super::{
     DesktopView, FocusSearch, OpenCommandPalette, Quit, SaveFile, StashSubTab, ToggleBranches,
@@ -554,7 +555,32 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
     ]
 }
 
+fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
+    let a = action.as_any();
+    if a.is::<InitRepo>() || a.is::<CloneRepo>() {
+        return GitRequirement::Create;
+    }
+    if a.is::<TriggerFetch>() || a.is::<MenuScanNested>() {
+        return GitRequirement::SelectedRepo;
+    }
+    if a.is::<MenuNewBranch>()
+        || a.is::<MenuCreateTag>()
+        || a.is::<MenuManageTags>()
+        || a.is::<MenuManageRemotes>()
+        || a.is::<MenuManageWorktrees>()
+        || a.is::<MenuOpenStash>()
+        || a.is::<MenuOpenShelf>()
+    {
+        return GitRequirement::ActiveWorktree;
+    }
+    GitRequirement::None
+}
+
 impl DesktopView {
+    pub(super) fn git_menu_action_enabled(&self, action: &dyn gpui::Action) -> bool {
+        git_requirement(action).met(self)
+    }
+
     pub(super) fn menu_state(&self) -> AppMenuState {
         AppMenuState {
             sidebar_visible: self.board_visible(),
@@ -934,14 +960,20 @@ impl DesktopView {
             }
         }))
         // Git menu actions
-        .on_action(cx.listener(|view, _: &TriggerFetch, _, cx| {
+        .on_action(cx.listener(|view, action: &TriggerFetch, _, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none()
                 && let Some(id) = view.workspace.selected
             {
                 view.dispatch(Action::FetchRepo(id), cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuNewBranch, window, cx| {
+        .on_action(cx.listener(|view, action: &MenuNewBranch, window, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_some() {
                 return;
             }
@@ -952,7 +984,10 @@ impl DesktopView {
                 view.dispatch_daily(DailyAction::LoadBranches, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuCreateTag, window, cx| {
+        .on_action(cx.listener(|view, action: &MenuCreateTag, window, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none()
                 && let Some(oid) = view
                     .workspace
@@ -963,14 +998,20 @@ impl DesktopView {
                 view.open_create_tag_dialog(oid, window, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuManageTags, window, cx| {
+        .on_action(cx.listener(|view, action: &MenuManageTags, window, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none()
                 && let Some(target) = view.active_worktree().cloned()
             {
                 view.open_tags_dialog(target, None, window, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuManageRemotes, window, cx| {
+        .on_action(cx.listener(|view, action: &MenuManageRemotes, window, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none()
                 && let Some(target) = view.active_worktree().cloned()
             {
@@ -987,27 +1028,39 @@ impl DesktopView {
                 view.open_proxy_dialog(Some((Some(id), name, root)), false, window, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuManageWorktrees, _, cx| {
+        .on_action(cx.listener(|view, action: &MenuManageWorktrees, _, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none() && view.active_worktree().is_some() {
                 view.show_repo_view(Panel::Worktrees, cx);
                 view.refresh_app_menus(cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuOpenStash, _, cx| {
+        .on_action(cx.listener(|view, action: &MenuOpenStash, _, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_some() {
                 return;
             }
             view.open_stash_panel(Some(StashSubTab::Stash), cx);
             view.pending_open_stash_save = view.active_worktree().is_some();
         }))
-        .on_action(cx.listener(|view, _: &MenuOpenShelf, window, cx| {
+        .on_action(cx.listener(|view, action: &MenuOpenShelf, window, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_some() {
                 return;
             }
             view.open_stash_panel(Some(StashSubTab::Shelf), cx);
             view.open_shelve_dialog(Vec::new(), window, cx);
         }))
-        .on_action(cx.listener(|view, _: &MenuScanNested, _, cx| {
+        .on_action(cx.listener(|view, action: &MenuScanNested, _, cx| {
+            if !view.git_menu_action_enabled(action) {
+                return;
+            }
             if view.overlay.is_none()
                 && let Some(id) = view.workspace.selected
             {
@@ -1326,6 +1379,38 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_menu_actions_use_their_own_target_and_leave_recovery_available() {
+        assert_eq!(git_requirement(&InitRepo), GitRequirement::Create);
+        assert_eq!(git_requirement(&CloneRepo), GitRequirement::Create);
+        assert_eq!(git_requirement(&TriggerFetch), GitRequirement::SelectedRepo);
+        assert_eq!(
+            git_requirement(&MenuScanNested),
+            GitRequirement::SelectedRepo
+        );
+        for action in [
+            &MenuNewBranch as &dyn gpui::Action,
+            &MenuCreateTag,
+            &MenuManageTags,
+            &MenuManageRemotes,
+            &MenuManageWorktrees,
+            &MenuOpenStash,
+            &MenuOpenShelf,
+        ] {
+            assert_eq!(git_requirement(action), GitRequirement::ActiveWorktree);
+        }
+        for action in [
+            &OpenSettings as &dyn gpui::Action,
+            &CheckForUpdates,
+            &MenuConfigureProxy,
+            &AddLocalRepo,
+            &RevealActiveRepo,
+            &MenuCopy,
+        ] {
+            assert_eq!(git_requirement(action), GitRequirement::None);
+        }
+    }
 
     #[test]
     fn default_menu_state_tracks_expected_defaults() {

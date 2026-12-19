@@ -32,6 +32,7 @@ use FileAction::*;
 #[derive(Clone, Copy, Default)]
 pub(in crate::ui) struct FileState {
     pub(in crate::ui) active: bool,
+    pub(in crate::ui) git_unavailable: bool,
     pub(in crate::ui) writable: bool,
     pub(in crate::ui) single: bool,
     pub(in crate::ui) local: bool,
@@ -118,6 +119,9 @@ impl FileAction {
         if self.copy_command().is_some() {
             return true;
         }
+        if state.git_unavailable && !matches!(self, OpenLocal | Edit | Reveal) {
+            return false;
+        }
         if self == Log {
             return state.single;
         }
@@ -165,6 +169,7 @@ impl CommitChangeFileTarget {
         let single = matches!(&self.oids[..], [oid] if !oid.is_empty());
         FileState {
             active: true,
+            git_unavailable: !view.git_ready_for(&self.worktree.root),
             single,
             writable: view.daily_can_write(),
             local: self.local_path().is_some(),

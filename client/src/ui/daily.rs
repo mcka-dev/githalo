@@ -860,14 +860,16 @@ impl DesktopView {
     }
 
     pub(super) fn daily_can_write(&self) -> bool {
-        self.workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id))
-            .is_some_and(|repo| {
-                !repo.fetching
-                    && !self.workspace.writing(repo.target.id)
-                    && !self.workspace.daily.preparing
-            })
+        self.active_git_ready()
+            && self
+                .workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+                .is_some_and(|repo| {
+                    !repo.fetching
+                        && !self.workspace.writing(repo.target.id)
+                        && !self.workspace.daily.preparing
+                })
     }
 
     pub(super) fn dispatch_daily(&mut self, action: DailyAction, cx: &mut Context<Self>) {
@@ -1726,17 +1728,18 @@ impl DesktopView {
             .border_b_1()
             .border_color(rgb(theme().border))
             .child(
-                icon_button(
+                command_icon_button(
                     "reload-working-changes",
                     Icon::Reload,
                     tr!(COMMIT_REFRESH_WORKING_CHANGES),
+                    self.active_git_ready(),
                 )
                 .size(px(24.))
-                .on_click(
-                    cx.listener(|view, _, _, cx| {
+                .when(self.active_git_ready(), |b| {
+                    b.on_click(cx.listener(|view, _, _, cx| {
                         view.dispatch_daily(DailyAction::ReloadChanges, cx)
-                    }),
-                ),
+                    }))
+                }),
             )
             .child(
                 command_icon_button(
@@ -2147,6 +2150,7 @@ impl DesktopView {
             .and_then(|s| s.head.oid.as_ref())
             .cloned();
         let has_head = head_oid.is_some();
+        let can_toggle_amend = has_head && (amend || self.active_git_ready());
         let head_subject = head_oid.as_deref().filter(|_| amend).and_then(|oid| {
             self.workspace
                 .commits
@@ -2178,7 +2182,9 @@ impl DesktopView {
 
         let commit_btn_label = commit_button_label(amend, self.commit_staging_view, target_count);
         let scope_hint = self.selected_hunk_hint();
-        let status = if state.changes_loading && state.changes.is_none() {
+        let status = if let Some(problem) = self.active_git_problem() {
+            problem.to_owned()
+        } else if state.changes_loading && state.changes.is_none() {
             tr!(COMMIT_READING_CHANGES_ACTION).to_owned()
         } else if !self.daily_can_write() || self.has_ongoing_operation() {
             tr!(COMMIT_WAITING_CURRENT_REPOSITORY_OPERATION).to_owned()
@@ -2281,6 +2287,7 @@ impl DesktopView {
                         div()
                             .id("toggle-amend")
                             .role(Role::CheckBox)
+                            .aria_disabled(!can_toggle_amend)
                             .aria_label(tr!(COMMIT_AMEND_LAST_COMMIT))
                             .aria_toggled(if amend { Toggled::True } else { Toggled::False })
                             .tab_index(0)
@@ -2292,14 +2299,17 @@ impl DesktopView {
                             .px(px(3.))
                             .py(px(2.))
                             .text_size(px(11.5))
-                            .text_color(rgb(if has_head {
+                            .text_color(rgb(if can_toggle_amend {
                                 theme().muted
                             } else {
                                 theme().subtle
                             }))
-                            .when(has_head, |row| {
+                            .when(can_toggle_amend, |row| {
                                 row.button_feedback()
                                     .on_click(cx.listener(|view, _, _, cx| {
+                                        if !view.daily_ui.amend && !view.active_git_ready() {
+                                            return;
+                                        }
                                         view.daily_ui.amend = !view.daily_ui.amend;
                                         if view.daily_ui.amend
                                             && let Some(target) = view.active_worktree().cloned()
@@ -3193,14 +3203,17 @@ impl DesktopView {
                 } else {
                     tr!(COMMIT_UNSTAGE_ALL)
                 };
-                row.child(
-                    stage_action_button(("commit-group-stage-btn", row_idx), is_stage, tip)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.stop_propagation();
-                            let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
-                            view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
-                        })),
-                )
+                row.child(stage_action_button(
+                    ("commit-group-stage-btn", row_idx),
+                    is_stage,
+                    tip,
+                    self.active_git_ready(),
+                    cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
+                        view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                    }),
+                ))
             })
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.toggle_working_folder(&key, window, cx);
@@ -3347,32 +3360,34 @@ impl DesktopView {
                 } else {
                     tr!(COMMIT_UNSTAGE_DIRECTORY)
                 };
-                row.child(
-                    stage_action_button(("commit-dir-stage-btn", row_idx), is_stage, tip).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            if in_group {
-                                if view.working_group().is_some_and(|g| {
-                                    g.matches_snapshot(&snap_chk)
-                                        && g.count_in(row_idx + 1..end) == file_count
-                                }) {
-                                    view.run_workflow(
-                                        if is_stage {
-                                            super::commands::Command::Stage
-                                        } else {
-                                            super::commands::Command::Unstage
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            } else {
-                                let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
-                                view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                row.child(stage_action_button(
+                    ("commit-dir-stage-btn", row_idx),
+                    is_stage,
+                    tip,
+                    self.active_git_ready(),
+                    cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        if in_group {
+                            if view.working_group().is_some_and(|g| {
+                                g.matches_snapshot(&snap_chk)
+                                    && g.count_in(row_idx + 1..end) == file_count
+                            }) {
+                                view.run_workflow(
+                                    if is_stage {
+                                        super::commands::Command::Stage
+                                    } else {
+                                        super::commands::Command::Unstage
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }
-                        }),
-                    ),
-                )
+                        } else {
+                            let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
+                            view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                        }
+                    }),
+                ))
             })
             .on_click(
                 cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
@@ -3634,35 +3649,38 @@ impl DesktopView {
                     };
                     let snap_btn = snapshot.clone();
                     let path_btn = file_path.clone();
-                    row.child(
-                        stage_action_button(("commit-file-stage-btn", row_idx), is_stage, tip)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                if in_group {
-                                    if view.working_group().is_some_and(|g| {
-                                        g.contains(row_idx) && g.matches_snapshot(&snap_btn)
-                                    }) {
-                                        use super::commands::Command;
-                                        view.run_workflow(
-                                            if is_stage {
-                                                Command::Stage
-                                            } else {
-                                                Command::Unstage
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                } else {
-                                    view.dispatch_stage_action(
-                                        snap_btn.clone(),
-                                        vec![path_btn.clone()],
-                                        is_stage,
+                    row.child(stage_action_button(
+                        ("commit-file-stage-btn", row_idx),
+                        is_stage,
+                        tip,
+                        self.active_git_ready(),
+                        cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            if in_group {
+                                if view.working_group().is_some_and(|g| {
+                                    g.contains(row_idx) && g.matches_snapshot(&snap_btn)
+                                }) {
+                                    use super::commands::Command;
+                                    view.run_workflow(
+                                        if is_stage {
+                                            Command::Stage
+                                        } else {
+                                            Command::Unstage
+                                        },
+                                        window,
                                         cx,
                                     );
                                 }
-                            })),
-                    )
+                            } else {
+                                view.dispatch_stage_action(
+                                    snap_btn.clone(),
+                                    vec![path_btn.clone()],
+                                    is_stage,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
                 }
             })
             .on_click(
@@ -3835,7 +3853,7 @@ impl DesktopView {
                     if has_unstaged {
                         let s = snapshot.clone();
                         let ps = paths.clone();
-                        items.push(menu_item(
+                        items.push(self.active_git_menu_item(
                             "wcg-stage-all",
                             tr!(COMMIT_STAGE_ALL_GIT_INDEX),
                             Some(title.clone()),
@@ -3849,7 +3867,7 @@ impl DesktopView {
                     if has_staged && !*all_untracked {
                         let s = snapshot.clone();
                         let ps = paths.clone();
-                        items.push(menu_item(
+                        items.push(self.active_git_menu_item(
                             "wcg-unstage-all",
                             tr!(COMMIT_UNSTAGE_ALL_GIT_INDEX),
                             Some(title.clone()),
@@ -3864,7 +3882,7 @@ impl DesktopView {
                     if has_unstaged && *state != CheckState::Checked {
                         let s = snapshot.clone();
                         let ps = paths.clone();
-                        items.push(menu_item(
+                        items.push(self.active_git_menu_item(
                             "wcg-stage-all",
                             tr!(COMMIT_STAGE_ALL),
                             Some(title.clone()),
@@ -3878,7 +3896,7 @@ impl DesktopView {
                     if has_staged && *state != CheckState::Unchecked {
                         let s = snapshot.clone();
                         let ps = paths.clone();
-                        items.push(menu_item(
+                        items.push(self.active_git_menu_item(
                             "wcg-unstage-all",
                             tr!(COMMIT_UNSTAGE_ALL),
                             Some(title.clone()),
@@ -3914,7 +3932,7 @@ impl DesktopView {
                         let head = snapshot.head.clone();
                         let count = group_rollback.len();
                         let label = tr_format!(CommitRollbackFiles, count);
-                        items.push(menu_item(
+                        items.push(self.active_git_menu_item(
                             "wcg-rollback-all",
                             label,
                             Some(title.clone()),
@@ -3932,7 +3950,7 @@ impl DesktopView {
                 }
                 {
                     let ps = paths.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "wcg-shelve-all",
                         tr!(COMMIT_SHELVE_ALL_ACTION),
                         None,
@@ -3945,7 +3963,7 @@ impl DesktopView {
                 if *all_untracked {
                     let wt = snapshot.worktree.clone();
                     let ps = paths.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "wcg-gitignore-all",
                         tr!(COMMIT_ADD_ALL_GITIGNORE),
                         None,
@@ -4116,7 +4134,7 @@ impl DesktopView {
         let no_verify = self.commit_no_verify;
         let conv = self.commit_show_conventional;
         vec![
-            menu_item(
+            self.active_git_menu_item(
                 "commit-and-push",
                 tr!(COMMIT_PUSH_ACTION),
                 None,
@@ -5650,6 +5668,8 @@ fn stage_action_button(
     id: (&'static str, usize),
     is_stage: bool,
     tooltip_text: &str,
+    enabled: bool,
+    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let t = theme();
     let kind = if is_stage { Icon::Add } else { Icon::Minus };
@@ -5658,8 +5678,14 @@ fn stage_action_button(
         .block_mouse_except_scroll()
         .role(Role::Button)
         .aria_label(tooltip_text.to_owned())
-        .tab_index(0)
-        .focus_visible(move |s| s.bg(rgb(t.border_strong)))
+        .aria_disabled(!enabled)
+        .when(!enabled, |b| b.opacity(0.52))
+        .when(enabled, |b| {
+            b.tab_index(0)
+                .button_feedback()
+                .on_click(click)
+                .focus_visible(move |s| s.bg(rgb(t.border_strong)))
+        })
         .tooltip(tooltip(tooltip_text.to_owned()))
         .size(px(20.))
         .flex()
@@ -5667,7 +5693,6 @@ fn stage_action_button(
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .button_feedback()
         .child(icon_sized(kind, t.muted, 12.))
 }
 

@@ -1232,8 +1232,15 @@ impl DesktopView {
             .child(buttons)
             .when(width >= px(700. * scale), |row| {
                 row.child(
-                    icon_button("open-log-window", Icon::HistoryClock, tr!(WORKFLOW_LOG))
-                        .on_click(cx.listener(|v, _, _, cx| v.open_log(cx))),
+                    command_icon_button(
+                        "open-log-window",
+                        Icon::HistoryClock,
+                        tr!(WORKFLOW_LOG),
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(cx.listener(|v, _, _, cx| v.open_log(cx)))
+                    }),
                 )
             });
         if panel != Panel::Repositories {
@@ -2116,6 +2123,10 @@ impl DesktopView {
         window: &mut Window,
     ) -> AnyElement {
         let group_key = id.map_or(0, |id| id.get() as usize);
+        let can_fetch = group
+            .members
+            .iter()
+            .all(|&id| self.repo_and_nested_git_ready(id));
         let group_title = if id.is_none() {
             tr!(UNGROUPED).to_owned()
         } else {
@@ -2322,16 +2333,22 @@ impl DesktopView {
                                 )),
                             )
                             .child(
-                                icon_button(
+                                command_icon_button(
                                     ("refresh-group", group_key),
                                     Icon::Refresh,
                                     tr!(SIDEBAR_FETCH_GROUP),
+                                    can_fetch,
                                 )
                                 .size(rems(1.5))
-                                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                                    cx.stop_propagation();
-                                    view.dispatch(Action::RefreshGroup(id), cx);
-                                })),
+                                .when(can_fetch, |b| {
+                                    b.on_click(window.listener_for(
+                                        entity,
+                                        move |view, _, _, cx| {
+                                            cx.stop_propagation();
+                                            view.dispatch(Action::RefreshGroup(id), cx);
+                                        },
+                                    ))
+                                }),
                             )
                     })
                     .child(

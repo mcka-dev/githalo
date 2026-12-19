@@ -30,6 +30,62 @@ enum Check {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionStatus {
+    Unsupported,
+    Outdated,
+    UpToDate,
+}
+
+impl VersionStatus {
+    fn classify(installed: Version, latest: Option<Version>) -> Option<Self> {
+        if installed < Version::MINIMUM {
+            return Some(Self::Unsupported);
+        }
+        // A successful local probe alone cannot establish that Git is current.
+        Some(if installed < latest? {
+            Self::Outdated
+        } else {
+            Self::UpToDate
+        })
+    }
+
+    fn badge(self) -> Div {
+        let t = theme();
+        match self {
+            Self::Unsupported => pill(
+                tr!(GFW_STATUS_UNSUPPORTED),
+                t.danger_bg,
+                t.danger_border,
+                t.error,
+            ),
+            Self::Outdated => pill(
+                tr!(GFW_STATUS_OUTDATED),
+                t.warn_bg,
+                t.warn_border,
+                t.warning,
+            ),
+            Self::UpToDate => pill(
+                tr!(GFW_STATUS_CURRENT),
+                t.success_bg,
+                t.success_border,
+                t.success,
+            ),
+        }
+    }
+}
+
+struct GitUpdateRow<'a> {
+    installed: Option<Version>,
+    status: Option<VersionStatus>,
+    summary: String,
+    hint: Option<&'a str>,
+    busy: bool,
+    offer_install: bool,
+    show_configure: bool,
+    show_releases: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallProgress {
     Preparing,
     Downloading(u8),
@@ -84,11 +140,74 @@ impl GitUpdate {
 
     fn available_version(&self, git: Option<&GitProbeResult>) -> Option<Version> {
         let current = Version::installed(git?)?;
-        self.latest.filter(|&latest| latest > current)
+        self.latest
+            .filter(|&latest| latest >= Version::MINIMUM && latest > current)
     }
 
     fn install_offer(&self, git: Option<&GitProbeResult>) -> Option<Version> {
         self.available_version(git.filter(|info| info.supports_windows_update))
+    }
+
+    fn row<'a>(
+        &'a self,
+        probe: Option<&'a Result<GitProbeResult, String>>,
+        probing: bool,
+        writing: bool,
+    ) -> GitUpdateRow<'a> {
+        let git = probe.and_then(|result| result.as_ref().ok());
+        let installed = git.and_then(Version::installed);
+        let busy = probing || self.busy();
+        let available = self.available_version(git).is_some();
+        let offer_install = self.install_offer(git).is_some();
+        let show_configure = !busy && probe.is_some() && installed.is_none();
+        let status = installed
+            .filter(|_| !busy)
+            .and_then(|current| VersionStatus::classify(current, self.latest));
+        let summary = if let Some(progress) = self.progress {
+            progress.label()
+        } else if busy {
+            tr!(GFW_CHECKING).into()
+        } else if matches!(probe, Some(Err(_))) {
+            tr!(GFW_UNAVAILABLE).into()
+        } else if show_configure {
+            tr!(GFW_UNRECOGNIZED).into()
+        } else if let Some(latest) = self.latest.filter(|_| installed.is_some()) {
+            if available {
+                tr_format!(GfwAvailable, latest)
+            } else {
+                tr_format!(GfwCurrent, latest)
+            }
+        } else {
+            tr!(GFW_CHECK_HINT).into()
+        };
+        let hint = if busy {
+            None
+        } else if let Some(Err(error)) = probe {
+            Some(error.as_str())
+        } else if show_configure {
+            None
+        } else if let Some(message) = &self.message {
+            Some(message.text())
+        } else if available && !offer_install {
+            Some(tr!(GFW_MANUAL))
+        } else if available && writing {
+            Some(tr!(GFW_BUSY))
+        } else {
+            available.then_some(tr!(GFW_WARNING))
+        };
+        GitUpdateRow {
+            installed,
+            status,
+            summary,
+            hint,
+            busy,
+            offer_install,
+            show_configure,
+            show_releases: show_configure
+                || available
+                || self.message.is_some()
+                || status == Some(VersionStatus::Unsupported),
+        }
     }
 
     fn status_label(&self, available: Option<Version>) -> Option<String> {
@@ -119,14 +238,18 @@ impl GitUpdate {
         true
     }
 
-    fn probe_completed(&mut self, enabled: bool, supported: bool, now: Instant) -> Option<Check> {
+    fn probe_completed(&mut self, enabled: bool, detected: bool, now: Instant) -> Option<Check> {
+        if !detected && self.progress.is_none() {
+            self.latest = None;
+            self.message = None;
+        }
         let check = self.requested.take()?;
         if check == Check::Automatic && !enabled {
             return None;
         }
         self.last_check = Some(now);
-        self.checking = supported;
-        supported.then_some(check)
+        self.checking = detected;
+        detected.then_some(check)
     }
 
     fn finish_check(&mut self, check: Check, enabled: bool, result: Result<Version, String>) {
@@ -219,10 +342,10 @@ impl DesktopView {
     }
 
     pub(super) fn git_update_probe_ready(&mut self, cx: &mut Context<Self>) {
-        let supported = self.default_git().and_then(Version::installed).is_some();
+        let detected = self.default_git().and_then(Version::installed).is_some();
         let Some(check) =
             self.git_update
-                .probe_completed(self.auto_check_updates, supported, Instant::now())
+                .probe_completed(self.auto_check_updates, detected, Instant::now())
         else {
             return;
         };
@@ -353,6 +476,10 @@ impl DesktopView {
                     // A concurrent settings probe may still hold the old version.
                     v.git_probe_seq = v.git_probe_seq.wrapping_add(1);
                     v.git_probing = false;
+                    if let Some(probe) = v.default_git() {
+                        v.watch_git_file(v.git_probe_seq, None, &probe.executable, cx);
+                    }
+                    v.git_access_changed(false, cx);
                 } else if refresh {
                     v.refresh_global_git_probe(cx);
                 }
@@ -360,16 +487,6 @@ impl DesktopView {
             });
         })
         .detach();
-    }
-
-    fn git_version_hint(&self, info: &GitProbeResult) -> Option<String> {
-        let installed = Version::installed(info)?;
-        let latest = self.git_update.latest?;
-        Some(if installed < latest {
-            tr_format!(GfwAvailable, latest)
-        } else {
-            tr_format!(GfwCurrent, latest)
-        })
     }
 
     pub(super) fn git_update_pill(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -418,41 +535,11 @@ impl DesktopView {
     }
 
     pub(super) fn git_update_row(&self, cx: &mut Context<Self>) -> Div {
-        let available = self.available_git().is_some();
-        let offer_install = self.git_update.install_offer(self.default_git()).is_some();
-        let supported = self
-            .default_git()
-            .is_some_and(|info| info.supports_windows_update);
         let progress = self.git_update.progress;
-        let busy = self.git_probing || self.git_update.busy();
         let writing = self.workspace.has_active_writes();
-        let summary = if let Some(progress) = progress {
-            progress.label()
-        } else if busy {
-            tr!(GFW_CHECKING).into()
-        } else if let Some(info) = self.default_git() {
-            self.git_version_hint(info).unwrap_or_else(|| {
-                if Version::installed(info).is_some() {
-                    tr!(GFW_CHECK_HINT)
-                } else {
-                    tr!(GFW_UNSUPPORTED)
-                }
-                .into()
-            })
-        } else if self.git_probe_cache.is_some() {
-            tr!(GFW_UNSUPPORTED).into()
-        } else {
-            tr!(GFW_CHECK_HINT).into()
-        };
-        let hint = if let Some(message) = &self.git_update.message {
-            Some(message.text())
-        } else if !busy && available && !supported {
-            Some(tr!(GFW_MANUAL))
-        } else if !busy && available && writing {
-            Some(tr!(GFW_BUSY))
-        } else {
-            (!busy && available).then_some(tr!(GFW_WARNING))
-        };
+        let state = self
+            .git_update
+            .row(self.git_probe_cache.as_ref(), self.git_probing, writing);
         div()
             .flex()
             .items_center()
@@ -470,30 +557,43 @@ impl DesktopView {
                     .flex_1()
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(tr!(GFW_TITLE)),
+                            .child(tr!(GFW_TITLE))
+                            .when_some(state.status, |row, status| row.child(status.badge())),
                     )
-                    .when_some(
-                        self.default_git().and_then(Version::installed),
-                        |col, installed| {
-                            col.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme().muted))
-                                    .child(tr_format!(GfwInstalled, installed)),
-                            )
-                        },
-                    )
+                    .when_some(state.installed, |col, installed| {
+                        col.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().muted))
+                                .child(tr_format!(GfwInstalled, installed)),
+                        )
+                    })
+                    .when(state.status == Some(VersionStatus::Unsupported), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme().error))
+                                .child(tr_format!(
+                                    GfwMinimum,
+                                    minimum = Version::MINIMUM.base_version()
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(if available {
-                                theme().brand_text
+                            .text_color(rgb(if state.show_configure {
+                                theme().error
                             } else {
                                 theme().muted
                             }))
-                            .child(summary),
+                            .child(state.summary),
                     )
                     .when_some(
                         match progress {
@@ -516,11 +616,13 @@ impl DesktopView {
                             )
                         },
                     )
-                    .when_some(hint, |col, text| {
+                    .when_some(state.hint, |col, text| {
                         col.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(match self.git_update.message {
+                                    _ if state.show_configure => theme().muted,
+                                    Some(UpdateMessage::Error(_)) => theme().error,
                                     Some(UpdateMessage::Updated) => theme().success,
                                     Some(UpdateMessage::Cancelled) => theme().muted,
                                     _ => theme().warning,
@@ -540,24 +642,38 @@ impl DesktopView {
                             "check-git-update",
                             tr!(SETTINGS_CHECK_NOW_ACTION),
                             false,
-                            !busy,
+                            !state.busy,
                         )
                         .on_click(
                             cx.listener(|v, _, _, cx| v.request_git_check(Check::Manual, cx)),
                         ),
                     )
-                    .when(offer_install, |row| {
+                    .when(state.show_configure, |row| {
+                        row.child(
+                            text_button(
+                                "configure-git-update",
+                                tr!(SETTINGS_CONFIGURE_ACTION),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.open_git_path_dialog(None, true, window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(state.offer_install, |row| {
                         row.child(
                             command_button(
                                 "install-git-update",
                                 tr!(GFW_UPDATE),
                                 true,
-                                !busy && !writing,
+                                !state.busy && !writing,
                             )
                             .on_click(cx.listener(|v, _, w, cx| v.confirm_git_update(w, cx))),
                         )
                     })
-                    .when(available || self.git_update.message.is_some(), |row| {
+                    .when(state.show_releases, |row| {
                         row.child(
                             text_button("git-release-notes", tr!(GFW_RELEASES), false)
                                 .on_click(|_, _, cx| cx.open_url(git_windows::RELEASES)),
@@ -600,6 +716,117 @@ mod tests {
 
     fn version(version_line: &str) -> Version {
         Version::installed(&git_probe(version_line)).unwrap()
+    }
+
+    #[test]
+    fn updates_distinguishes_the_minimum_from_the_latest_windows_build() {
+        use VersionStatus::*;
+        assert_eq!(Version::MINIMUM.base_version(), "2.43.0");
+        let update = GitUpdate {
+            latest: Some(version("git version 2.56.1.windows.10")),
+            ..GitUpdate::default()
+        };
+        for (line, status, offer) in [
+            ("git version 2.42.9.windows.99", Unsupported, true),
+            ("git version 2.43.0.windows.1", Outdated, true),
+            ("git version 2.46.1.windows.1", Outdated, true),
+            ("git version 2.56.1.windows.2", Outdated, true),
+            ("git version 2.56.1.windows.10", UpToDate, false),
+            ("git version 2.56.2.windows.1", UpToDate, false),
+        ] {
+            let probe = Ok(git_probe(line));
+            let row = update.row(Some(&probe), false, false);
+            assert_eq!(row.status, Some(status), "{line}");
+            assert_eq!(row.offer_install, offer, "{line}");
+            assert_eq!(row.show_releases, offer, "{line}");
+            assert!(!row.busy && !row.show_configure);
+        }
+    }
+
+    #[test]
+    fn the_minimum_is_known_offline_but_currency_requires_a_release_check() {
+        let current = Ok(git_probe("git version 2.43.0.windows.1"));
+        let old = Ok(git_probe("git version 2.42.0.windows.1"));
+        let mut update = GitUpdate::default();
+        assert_eq!(update.row(Some(&current), false, false).status, None);
+        assert_eq!(
+            update.row(Some(&old), false, false).status,
+            Some(VersionStatus::Unsupported)
+        );
+        update.latest = Some(version("git version 2.43.0.windows.1"));
+        assert_eq!(
+            update.row(Some(&current), false, false).status,
+            Some(VersionStatus::UpToDate)
+        );
+        assert!(update.begin_check(Check::Manual));
+        assert_eq!(
+            update.probe_completed(false, true, Instant::now()),
+            Some(Check::Manual)
+        );
+        assert!(update.row(Some(&current), false, false).busy);
+        update.finish_check(Check::Manual, false, Err("Offline".into()));
+        let row = update.row(Some(&current), false, false);
+        assert_eq!(row.status, None);
+        assert_eq!(row.hint, Some("Offline"));
+        assert!(!row.busy && !row.offer_install);
+        let row = update.row(Some(&old), false, false);
+        assert_eq!(row.status, Some(VersionStatus::Unsupported));
+        assert!(row.show_releases && !row.offer_install);
+    }
+
+    #[test]
+    fn missing_git_clears_stale_results_skips_the_network_and_allows_rechecking() {
+        let missing = Err(tr!(GIT_PATH_GIT_NOT_FOUND).to_owned());
+        let latest = version("git version 2.56.1.windows.2");
+        let mut update = GitUpdate {
+            latest: Some(latest),
+            message: Some(UpdateMessage::Updated),
+            ..GitUpdate::default()
+        };
+        let now = Instant::now();
+        assert!(update.begin_check(Check::Automatic));
+        assert_eq!(update.probe_completed(true, false, now), None);
+        assert!(!update.automatic_due(true, now));
+        let row = update.row(Some(&missing), false, false);
+        assert!(row.installed.is_none() && row.status.is_none());
+        assert_eq!(row.summary, tr!(GFW_UNAVAILABLE));
+        assert_eq!(row.hint, Some(tr!(GIT_PATH_GIT_NOT_FOUND)));
+        assert!(row.show_configure && row.show_releases);
+        assert!(!row.busy && !row.offer_install);
+        assert_eq!(update.status_label(update.available_version(None)), None);
+
+        assert!(update.begin_check(Check::Manual));
+        assert_eq!(update.probe_completed(true, false, now), None);
+        assert!(!update.busy());
+        let restored = Ok(git_probe("git version 2.46.1.windows.1"));
+        assert_eq!(update.row(Some(&restored), false, false).status, None);
+        assert!(update.begin_check(Check::Manual));
+        assert_eq!(update.probe_completed(true, true, now), Some(Check::Manual));
+        update.finish_check(Check::Manual, true, Ok(latest));
+        let row = update.row(Some(&restored), false, false);
+        assert_eq!(row.status, Some(VersionStatus::Outdated));
+        assert!(row.offer_install && !row.show_configure);
+    }
+
+    #[test]
+    fn other_git_distributions_and_portable_copies_do_not_offer_setup() {
+        let update = GitUpdate {
+            latest: Some(version("git version 2.56.1.windows.2")),
+            ..GitUpdate::default()
+        };
+        let other = Ok(git_probe("git version 2.47.0"));
+        let row = update.row(Some(&other), false, false);
+        assert_eq!(row.status, None);
+        assert_eq!(row.summary, tr!(GFW_UNRECOGNIZED));
+        assert!(row.show_configure && !row.offer_install);
+
+        let mut portable = git_probe("git version 2.46.1.windows.1");
+        portable.supports_windows_update = false;
+        let probe = Ok(portable);
+        let row = update.row(Some(&probe), false, false);
+        assert_eq!(row.status, Some(VersionStatus::Outdated));
+        assert_eq!(row.hint, Some(tr!(GFW_MANUAL)));
+        assert!(row.show_releases && !row.offer_install);
     }
 
     #[test]
@@ -692,6 +919,10 @@ mod tests {
 
         let git = cache.as_ref().and_then(|result| result.as_ref().ok());
         assert_eq!(git.and_then(Version::installed), Some(target));
+        let row = update.row(cache.as_ref(), false, false);
+        assert_eq!(row.status, Some(VersionStatus::UpToDate));
+        assert_eq!(row.hint, Some(tr!(GFW_UPDATED)));
+        assert!(!row.offer_install && !row.busy);
         assert_eq!(update.install_offer(git), None);
         assert_eq!(update.status_label(update.available_version(git)), None);
     }

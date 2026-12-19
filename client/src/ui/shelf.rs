@@ -541,9 +541,17 @@ impl DesktopView {
                     error.clone(),
                 )
                 .child(
-                    text_button("retry-shelf", tr!(COMMON_RETRY), false).on_click(
-                        cx.listener(|v, _, _, cx| v.dispatch_shelf(ShelfAction::Reload, cx)),
-                    ),
+                    command_button(
+                        "retry-shelf",
+                        tr!(COMMON_RETRY),
+                        false,
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(
+                            cx.listener(|v, _, _, cx| v.dispatch_shelf(ShelfAction::Reload, cx)),
+                        )
+                    }),
                 )
             } else if state.loading {
                 workspace_empty(Icon::Refresh, tr!(SHELF_PANEL_LOADING_SHELVES), "")
@@ -720,16 +728,22 @@ impl DesktopView {
             .child(if let Some(err) = &state.error {
                 workspace_empty(Icon::File, tr!(SHELF_PANEL_FAILED_LOAD_PATCH), err.clone())
                     .child(
-                        text_button("retry-shelf-file", tr!(COMMON_RETRY), false).on_click(
-                            cx.listener(|v, _, _, cx| {
+                        command_button(
+                            "retry-shelf-file",
+                            tr!(COMMON_RETRY),
+                            false,
+                            self.active_git_ready(),
+                        )
+                        .when(self.active_git_ready(), |b| {
+                            b.on_click(cx.listener(|v, _, _, cx| {
                                 if let (Some(entry), Some(file)) = (
                                     v.workspace.shelves.selected.clone(),
                                     v.workspace.shelves.selected_file.clone(),
                                 ) {
                                     v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
                                 }
-                            }),
-                        ),
+                            }))
+                        }),
                     )
                     .into_any_element()
             } else {
@@ -905,16 +919,22 @@ impl DesktopView {
         let body = if let Some(err) = &state.error {
             workspace_empty(Icon::File, tr!(SHELF_PANEL_FAILED_LOAD_PATCH), err.clone())
                 .child(
-                    text_button("fs-retry-shelf-file", tr!(COMMON_RETRY), false).on_click(
-                        cx.listener(|v, _, _, cx| {
+                    command_button(
+                        "fs-retry-shelf-file",
+                        tr!(COMMON_RETRY),
+                        false,
+                        self.active_git_ready(),
+                    )
+                    .when(self.active_git_ready(), |b| {
+                        b.on_click(cx.listener(|v, _, _, cx| {
                             if let (Some(entry), Some(file)) = (
                                 v.workspace.shelves.selected.clone(),
                                 v.workspace.shelves.selected_file.clone(),
                             ) {
                                 v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
                             }
-                        }),
-                    ),
+                        }))
+                    }),
                 )
                 .into_any_element()
         } else if state.diff_loading || self.shelf_ui.patch_loader.pending() {

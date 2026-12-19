@@ -22,6 +22,14 @@ const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 pub struct Version([u32; 4]);
 
 impl Version {
+    // The compatibility floor is independent of the Windows packaging revision.
+    pub const MINIMUM: Self = Self([2, 43, 0, 0]);
+
+    pub fn base_version(self) -> String {
+        let [major, minor, patch, _] = self.0;
+        format!("{major}.{minor}.{patch}")
+    }
+
     pub fn installed(info: &GitProbeResult) -> Option<Self> {
         Self::parse(info.version_line.strip_prefix("git version ")?)
     }

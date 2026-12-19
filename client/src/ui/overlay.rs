@@ -1201,6 +1201,9 @@ impl DesktopView {
         }
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(previous, Some(Overlay::Dialog(Dialog::GitPathConfig(_)))) {
+            self.git_access_changed(false, cx);
+        }
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
             self.cross.dismiss()
         }
@@ -1441,7 +1444,14 @@ impl DesktopView {
         self.close_popup_menu(cx);
         self.remember_focus(window, cx);
         self.overlay_focus.focus(window, cx);
+        let leaving_git_config = matches!(
+            self.overlay,
+            Some(Overlay::Dialog(Dialog::GitPathConfig(_)))
+        );
         self.overlay = Some(Overlay::Dialog(dialog));
+        if leaving_git_config {
+            self.git_access_changed(false, cx);
+        }
         cx.notify();
     }
 
@@ -1700,6 +1710,43 @@ impl DesktopView {
         )
     }
 
+    pub(super) fn active_git_menu_item(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        subtitle: Option<String>,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        if !self.active_git_ready() {
+            return super::commands::disabled_item(id, label.into(), "", false);
+        }
+        menu_item(id, label, subtitle, cx, move |v, e, w, cx| {
+            if v.active_git_ready() {
+                run(v, e, w, cx);
+            }
+        })
+    }
+
+    pub(super) fn git_menu_item(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        shortcut: &'static str,
+        available: impl Fn(&Self) -> bool + 'static,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        if !available(self) {
+            return super::commands::disabled_item(id, label.into(), shortcut, false);
+        }
+        super::branches::menu_item_shortcut(id, label, shortcut, cx, move |v, e, w, cx| {
+            if available(v) {
+                run(v, e, w, cx);
+            }
+        })
+    }
+
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             #[cfg(windows)]
@@ -1777,7 +1824,7 @@ impl DesktopView {
                 ];
                 if self.active_worktree() == Some(&repo.target) {
                     let target = repo.target.clone();
-                    settings.push(menu_item(
+                    settings.push(self.active_git_menu_item(
                         "repository-remotes",
                         tr!(MENU_MANAGE_REMOTES_ACTION),
                         None,
@@ -1886,19 +1933,21 @@ impl DesktopView {
             MenuKind::CommitChangedDir(target) => self.commit_changed_dir_menu_items(target, cx),
             MenuKind::Add => vec![
                 add_worktree(None, cx),
-                menu_item(
+                self.git_menu_item(
                     "clone-repo",
                     tr!(DIALOG_CLONE_REPOSITORY_ACTION),
-                    None,
+                    "",
+                    Self::can_create_repo,
                     cx,
                     |view, _, window, cx| {
                         view.open_clone_dialog(None, window, cx);
                     },
                 ),
-                menu_item(
+                self.git_menu_item(
                     "init-repo",
                     tr!(DIALOG_INITIALIZE_NEW_REPOSITORY_ACTION),
-                    None,
+                    "",
+                    Self::can_create_repo,
                     cx,
                     |view, _, window, cx| {
                         view.open_init_dialog(None, window, cx);
@@ -2074,10 +2123,11 @@ impl DesktopView {
                     ));
                 }
                 items.push(menu_rule());
-                items.push(super::branches::menu_item_shortcut(
+                items.push(self.git_menu_item(
                     "repo-commit",
                     Command::Commit.label(),
                     "Ctrl+K",
+                    move |v| v.repo_git_ready(id),
                     cx,
                     move |v, _, w, cx| {
                         v.close_overlay(w, cx);
@@ -2114,10 +2164,11 @@ impl DesktopView {
                     }
                 }
                 items.push(menu_rule());
-                items.push(menu_item(
+                items.push(self.git_menu_item(
                     "refresh-repo",
                     tr!(DIALOG_FETCH_REPOSITORY),
-                    None,
+                    "",
+                    move |v| v.repo_git_ready(id),
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
@@ -2125,10 +2176,11 @@ impl DesktopView {
                     },
                 ));
                 if has_nested {
-                    items.push(menu_item(
+                    items.push(self.git_menu_item(
                         "refresh-with-nested",
                         tr!(DIALOG_FETCH_REPO_ALL_NESTED),
-                        None,
+                        "",
+                        move |v| v.repo_and_nested_git_ready(id),
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
@@ -2171,10 +2223,11 @@ impl DesktopView {
                     ));
                 }
                 items.extend([
-                    menu_item(
+                    self.git_menu_item(
                         "scan-nested",
                         tr!(DIALOG_SCAN_NESTED_REPOSITORIES_ACTION),
-                        None,
+                        "",
+                        move |v| v.repo_git_ready(id),
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);

@@ -235,7 +235,7 @@ impl DesktopView {
     }
 
     fn show_log(&mut self, path: Option<PathBuf>, branch: Option<String>, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if !self.active_git_ready() || self.overlay.is_some() {
             return;
         }
         let Some(repo) = self.active_worktree().cloned() else {
@@ -432,6 +432,15 @@ impl Inspector {
             WindowKind::Compare
         };
         window_placement::observe(kind, owner.clone(), window, cx);
+        if log.is_some()
+            && let Some(view) = owner.upgrade()
+        {
+            cx.subscribe(
+                &view,
+                |_, _, _: &super::git_access::GitAccessChanged, cx| cx.notify(),
+            )
+            .detach();
+        }
         let focus = cx.focus_handle();
         let log_graph_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         if log.is_some() {
@@ -485,6 +494,9 @@ impl Inspector {
     }
 
     fn reload_log(&mut self, more: bool, cx: &mut Context<Self>) {
+        if self.graph_state(cx).git_unavailable {
+            return;
+        }
         let Some(log) = self.log.as_mut() else { return };
         if more {
             log.limit = log.limit.saturating_add(1000);
@@ -1579,6 +1591,12 @@ impl MenuHost for Inspector {
 
 impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(menu) = &mut self.menu
+            && let Some(owner) = self.owner.upgrade()
+        {
+            let view = owner.read(cx);
+            menu.refresh_branch_actions(|target, action| target.enabled(action, view));
+        }
         let focus = self.focus.clone();
         let weak = cx.weak_entity();
         let selection = history::DiffSelectionHost {
@@ -1783,6 +1801,7 @@ impl Render for Inspector {
                 )),
         )
         .when_some(self.log.as_ref(), |root, log| {
+            let git_ready = !self.graph_state(cx).git_unavailable;
             root.child(
                 div()
                     .h(px(32.))
@@ -1800,22 +1819,29 @@ impl Render for Inspector {
                     }))
                     .when_some(self.working_count(cx), |row, count| {
                         row.child(
-                            text_button(
+                            command_button(
                                 "log-working-tree",
                                 format!("{} ({count})", tr!(COMMIT_WORKING_TREE)),
                                 false,
+                                git_ready,
                             )
-                            .on_click(
-                                cx.listener(|v, _, w, cx| v.execute(Item::LogWorking, w, cx)),
-                            ),
+                            .when(git_ready, |b| {
+                                b.on_click(
+                                    cx.listener(|v, _, w, cx| v.execute(Item::LogWorking, w, cx)),
+                                )
+                            }),
                         )
                     })
                     .when(
                         log.path.is_none() && log.commits.len() >= log.limit,
                         |row| {
                             row.child(
-                                text_button("log-more", tr!(LOG_LOAD_EARLIER), false)
-                                    .on_click(cx.listener(|v, _, _, cx| v.reload_log(true, cx))),
+                                command_button("log-more", tr!(LOG_LOAD_EARLIER), false, git_ready)
+                                    .when(git_ready, |b| {
+                                        b.on_click(
+                                            cx.listener(|v, _, _, cx| v.reload_log(true, cx)),
+                                        )
+                                    }),
                             )
                         },
                     )

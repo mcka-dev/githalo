@@ -158,10 +158,33 @@ pub(super) enum Item {
 
 impl Item {
     pub(super) fn enabled(self, availability: Availability) -> bool {
+        if availability.graph.git_unavailable
+            && matches!(
+                self,
+                LogAt
+                    | LogWorking
+                    | LogCompare
+                    | LogCompareBase
+                    | LogPick
+                    | LogRevert
+                    | LogReset
+                    | LogRebase
+                    | LogUndo
+                    | LogBranch
+                    | LogTag
+                    | LogPush
+            )
+        {
+            return false;
+        }
         match self {
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
-            LogRef(_, enabled) => {
-                enabled && availability.graph.active && availability.graph.count == 1
+            LogRef(action, enabled) => {
+                enabled
+                    && availability.graph.active
+                    && availability.graph.count == 1
+                    && (action == commands::Command::CopyBranch
+                        || !availability.graph.git_unavailable)
             }
             CopyHash | CopyMessage => availability.has_commit,
             LogAt => availability.graph.count == 1,
@@ -185,7 +208,9 @@ impl Item {
             SelectAll if availability.log => availability.can_select_all,
             Previous | Next | Split if availability.log => availability.has_diff,
             Save => availability.save,
-            Reload => availability.reload,
+            Reload => {
+                availability.reload && !(availability.log && availability.graph.git_unavailable)
+            }
             TakeLeft | TakeRight => availability.take_block,
             Undo | Redo | Cut | Paste => availability.edit_text,
             Split => !availability.edit_text,
@@ -511,6 +536,23 @@ impl Popup {
         }
     }
 
+    pub(super) fn refresh_branch_actions(
+        &mut self,
+        enabled: impl Fn(&branches::GraphBranch, commands::Command) -> bool,
+    ) {
+        let Some(target) = self.commit.as_ref().and_then(|c| c.target.as_ref()) else {
+            return;
+        };
+        for i in 0..self.items.len() {
+            if let LogRef(action, old) = self.items[i] {
+                let ready = enabled(target, action);
+                if ready != old {
+                    Rc::make_mut(&mut self.items)[i] = LogRef(action, ready);
+                }
+            }
+        }
+    }
+
     pub(super) fn branch_for(&self, item: Item) -> Option<&branches::GraphBranch> {
         let branch = self.commit.as_ref()?.target.as_ref()?;
         match item {
@@ -736,6 +778,7 @@ fn sections(kind: WindowKind) -> [(&'static str, &'static [Item]); 5] {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct GraphState {
+    pub(super) git_unavailable: bool,
     pub(super) count: usize,
     pub(super) active: bool,
     pub(super) pick: bool,
@@ -1083,6 +1126,18 @@ mod tests {
             remote.branch_for(LogRef(BranchLog, false)).unwrap().name(),
             "origin/develop"
         );
+        let mut open = remote;
+        assert!(open.items.contains(&LogRef(BranchLog, false)));
+        open.refresh_branch_actions(|target, action| {
+            target.name() == "origin/develop" && action == BranchLog
+        });
+        assert!(open.items.contains(&LogRef(BranchLog, true)));
+        assert!(open.items.contains(&LogRef(BranchDelete, false)));
+        assert!(LogRef(BranchLog, true).enabled(a));
+        a.graph.git_unavailable = true;
+        assert!(!LogRef(BranchLog, true).enabled(a));
+        open.refresh_branch_actions(|_, _| false);
+        assert!(open.items.contains(&LogRef(BranchLog, false)));
     }
 
     #[test]
@@ -1246,6 +1301,53 @@ mod tests {
                     .0
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn missing_git_blocks_graph_and_file_commands_but_keeps_clipboard_and_local_files() {
+        let a = Availability {
+            has_commit: true,
+            graph: GraphState {
+                count: 1,
+                active: true,
+                write: true,
+                pick: true,
+                git_unavailable: true,
+                ..Default::default()
+            },
+            file: Some(FileState {
+                active: true,
+                single: true,
+                writable: true,
+                local: true,
+                git_unavailable: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for item in [
+            LogAt,
+            LogPick,
+            LogReset,
+            LogBranch,
+            LogPush,
+            LogTag,
+            LogWorking,
+            Changed(FileAction::Log),
+            Changed(FileAction::Blame),
+            Changed(FileAction::Revert),
+        ] {
+            assert!(!item.enabled(a));
+        }
+        for item in [
+            CopyHash,
+            CopyMessage,
+            Changed(FileAction::Edit),
+            Changed(FileAction::Reveal),
+            Changed(FileAction::CopyPath),
+        ] {
+            assert!(item.enabled(a));
         }
     }
 

@@ -473,6 +473,18 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let command = entry.command();
+        if let PickerRow::Action {
+            label, shortcut, ..
+        } = entry
+            && !command.git_requirement().met(self)
+        {
+            return super::commands::disabled_item(
+                ("toolbar-row", index),
+                label.clone().into(),
+                shortcut,
+                false,
+            );
+        }
         let scope = self.workspace.selected;
         let row = match entry {
             PickerRow::Repository(_) => div().px(px(8.)),
@@ -620,6 +632,39 @@ mod tests {
     use super::*;
     use githalo::workspace::RepoRow;
     use githalo::worktree::WorktreeTarget;
+
+    #[test]
+    fn more_actions_use_the_correct_git_target() {
+        use super::super::git_access::GitRequirement;
+        use ToolbarAction::*;
+        for action in [
+            Pull,
+            Push,
+            NewBranch,
+            ManageRemotes,
+            StashSave,
+            ShelveChanges,
+            CreateTag,
+            ManageWorktrees,
+            ManageTags,
+        ] {
+            assert_eq!(action.git_requirement(), GitRequirement::ActiveWorktree);
+        }
+        for action in [Fetch, ScanNested] {
+            assert_eq!(action.git_requirement(), GitRequirement::SelectedRepo);
+        }
+        for action in [CloneRepo, InitRepo] {
+            assert_eq!(action.git_requirement(), GitRequirement::Create);
+        }
+        for action in [
+            OpenSettings,
+            CheckForUpdates,
+            RevealInFinder,
+            ChooseRepository,
+        ] {
+            assert_eq!(action.git_requirement(), GitRequirement::None);
+        }
+    }
 
     #[test]
     fn switcher_finds_collapsed_worktrees_beyond_first_sixty_and_keeps_valid_recents_first() {

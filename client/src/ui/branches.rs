@@ -204,7 +204,9 @@ impl GraphBranch {
     }
 
     pub(super) fn enabled(&self, action: Command, view: &DesktopView) -> bool {
-        if view.active_worktree() != Some(&self.target) {
+        if view.active_worktree() != Some(&self.target)
+            || (action != Command::CopyBranch && !view.active_git_ready())
+        {
             return false;
         }
         if action == Command::UndoLastCommit {
@@ -1470,7 +1472,7 @@ impl DesktopView {
         };
 
         let compare = ButtonAvailability::for_refresh(
-            compare_target.is_some() && head_oid.is_some(),
+            self.active_git_ready() && compare_target.is_some() && head_oid.is_some(),
             compare_target.is_some() && checking_head,
         );
         let compare_target = compare_target.filter(|_| compare.enabled());
@@ -1967,6 +1969,9 @@ impl DesktopView {
     }
 
     fn branch_action_available(&self, action: Command, reference: &OsStr) -> bool {
+        if action != Command::CopyBranch && !self.active_git_ready() {
+            return false;
+        }
         let Some(snapshot) = self.active_branch_snapshot() else {
             return false;
         };
@@ -2338,7 +2343,7 @@ impl DesktopView {
         }
         if self.workspace.branch_filter.is_some() {
             items.push(menu_rule());
-            items.push(menu_item(
+            items.push(self.active_git_menu_item(
                 "bt-setting-clear-filter",
                 tr!(BRANCH_MENU_CLEAR_ACTIVE_BRANCH_FILTER),
                 None,
@@ -2350,7 +2355,7 @@ impl DesktopView {
             ));
         }
         items.push(menu_rule());
-        items.push(menu_item(
+        items.push(self.active_git_menu_item(
             "bt-setting-refresh",
             tr!(BRANCH_MENU_REFRESH_BRANCHES),
             None,
@@ -2494,7 +2499,7 @@ impl DesktopView {
                     ));
                 }
                 if self.workspace.branch_filter.is_some() {
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-head-clear-filter",
                         tr!(BRANCH_MENU_SHOW_ALL_BRANCHES_LOG),
                         None,
@@ -2575,7 +2580,9 @@ impl DesktopView {
                                 true,
                             ));
                         }
-                        if !writable && matches!(command, RemoteCommand::Delete) {
+                        if !self.active_git_ready()
+                            || (!writable && matches!(command, RemoteCommand::Delete))
+                        {
                             items.push(disabled_item(id, label.into(), "", false));
                         } else {
                             items.push(menu_item(id, label, None, cx, move |v, _, w, cx| {
@@ -2592,7 +2599,7 @@ impl DesktopView {
                     }
                     items.push(menu_rule());
                 }
-                items.push(menu_item(
+                items.push(self.active_git_menu_item(
                     "bt-manage-remotes",
                     if let Some(name) = remote_name {
                         tr_format!(BranchMenuManageRemoteRemotesAction, name)
@@ -2606,10 +2613,11 @@ impl DesktopView {
                     },
                 ));
                 if let Some(id) = self.workspace.selected {
-                    items.push(menu_item(
+                    items.push(self.git_menu_item(
                         "bt-fetch-remotes",
                         tr!(BRANCH_MENU_FETCH_ALL_REMOTES),
-                        None,
+                        "",
+                        move |v| v.repo_git_ready(id),
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
@@ -2698,7 +2706,7 @@ impl DesktopView {
                     let to_oid = oid.clone();
                     let cur_label = current_name.clone();
                     let target_label = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-compare-current",
                         tr_format!(BranchMenuCompare, current_name),
                         None,
@@ -2718,7 +2726,7 @@ impl DesktopView {
                 {
                     let from_oid = oid.clone();
                     let label = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-diff-working-tree",
                         tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
@@ -2738,7 +2746,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 {
                     let wt_branch = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-new-worktree",
                         tr_format!(BranchMenuNewWorktreeAction, name),
                         None,
@@ -2802,7 +2810,7 @@ impl DesktopView {
                     let filter_ref = ref_str.clone();
                     let jump_oid = oid.clone();
                     let fav_ref = ref_str.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-filter-log",
                         if is_filtered {
                             tr!(BRANCH_MENU_CLEAR_LOG_BRANCH_FILTER).to_owned()
@@ -2896,7 +2904,7 @@ impl DesktopView {
                     let to_oid = oid.clone();
                     let cur_label = current_name.clone();
                     let target_label = full_name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-remote-compare",
                         tr_format!(BranchMenuCompare, current_name),
                         None,
@@ -2916,7 +2924,7 @@ impl DesktopView {
                 {
                     let from_oid = oid.clone();
                     let label = full_name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-remote-diff-wt",
                         tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
@@ -2935,7 +2943,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 {
                     let wt_branch = full_name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-remote-worktree",
                         tr_format!(BranchMenuNewWorktreeActionFullName, full_name),
                         None,
@@ -2951,7 +2959,7 @@ impl DesktopView {
                     let filter_ref = ref_str.clone();
                     let jump_oid = oid.clone();
                     let fav_ref = ref_str.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-remote-filter",
                         if is_filtered {
                             tr!(BRANCH_MENU_CLEAR_LOG_BRANCH_FILTER).to_owned()
@@ -3054,7 +3062,7 @@ impl DesktopView {
                 if let Some(from_oid) = head_oid {
                     let to_oid = oid.clone();
                     let tag_label = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-tag-compare",
                         tr!(BRANCH_MENU_COMPARE_CURRENT_HEAD),
                         None,
@@ -3074,7 +3082,7 @@ impl DesktopView {
                 {
                     let from_oid = oid.clone();
                     let tag_label = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-tag-diff-wt",
                         tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
@@ -3095,7 +3103,7 @@ impl DesktopView {
                     let jump_oid = oid.clone();
                     let fav_ref = ref_str.clone();
                     let copy_name = name.clone();
-                    items.push(menu_item(
+                    items.push(self.active_git_menu_item(
                         "bt-tag-filter",
                         if is_filtered {
                             tr!(BRANCH_MENU_CLEAR_LOG_TAG_FILTER).to_owned()
