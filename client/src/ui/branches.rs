@@ -3,12 +3,13 @@ use githalo::tr;
 use githalo::tr_format;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use githalo::branch_ops::{BranchSnapshot, LocalBranch, RemoteBranch, RemoteOperation, TagBranch};
+use githalo::history::{CommitRef, CommitRefKind};
 use githalo::i18n::BranchClickMode;
 use githalo::workspace::{Action, DailyAction, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
@@ -105,6 +106,224 @@ impl BranchesPanelUi {
         self.width
             .unwrap_or(px(BRANCHES_DEFAULT_WIDTH))
             .clamp(px(BRANCHES_MIN_WIDTH), max)
+    }
+}
+
+// A badge can refer to a different branch than the selection in the sidebar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct GraphBranch {
+    target: WorktreeTarget,
+    pub(super) oid: String,
+    reference: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GraphBranchAction<'a> {
+    CopyName(&'a str),
+    Log(&'a str),
+    Delete(&'a OsStr),
+    Branch(Command, &'a OsStr),
+}
+
+impl GraphBranch {
+    pub(super) fn reference(badge: &CommitRef) -> Option<String> {
+        let prefix = match badge.kind {
+            CommitRefKind::Head if badge.name == "HEAD" => return None,
+            CommitRefKind::Head | CommitRefKind::LocalBranch => "refs/heads/",
+            CommitRefKind::RemoteBranch => "refs/remotes/",
+            CommitRefKind::Tag => return None,
+        };
+        Some(format!("{prefix}{}", badge.name))
+    }
+
+    pub(super) fn new(target: WorktreeTarget, oid: String, reference: String) -> Self {
+        Self {
+            target,
+            oid,
+            reference,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        short_branch_display(&self.reference)
+    }
+
+    fn remote(&self) -> bool {
+        self.reference.starts_with("refs/remotes/")
+    }
+
+    // Undo moves HEAD. A shared tip alone does not make another branch current.
+    pub(super) fn allows_undo(branch: Option<&Self>, refs: &[CommitRef]) -> bool {
+        refs.iter().any(|r| {
+            r.kind == CommitRefKind::Head
+                && branch.is_none_or(|b| !b.remote() && b.name() == r.name)
+        })
+    }
+
+    pub(super) fn commands(&self) -> &'static [Command] {
+        use Command::*;
+        if self.remote() {
+            &[BranchLog, Checkout, Merge, Rebase, BranchDelete, CopyBranch]
+        } else {
+            &[
+                BranchLog,
+                Checkout,
+                Merge,
+                Rebase,
+                BranchPush,
+                BranchPushTo,
+                BranchRename,
+                BranchDelete,
+                CopyBranch,
+            ]
+        }
+    }
+
+    pub(super) fn label(&self, action: Command) -> &'static str {
+        match action {
+            Command::CopyBranch => tr!(BRANCH_MENU_COPY_BRANCH_NAME),
+            Command::BranchDelete if self.remote() => tr!(BRANCH_MENU_DELETE_REMOTE_BRANCH_ACTION),
+            _ => action.label(),
+        }
+    }
+
+    fn matches_snapshot(&self, snapshot: &BranchSnapshot) -> bool {
+        let reference = OsStr::new(&self.reference);
+        self.target == *snapshot.worktree()
+            && if self.remote() {
+                snapshot
+                    .remote_branches()
+                    .iter()
+                    .any(|b| b.reference == reference && b.oid == self.oid)
+            } else {
+                snapshot
+                    .branches()
+                    .iter()
+                    .any(|b| b.reference == reference && b.oid == self.oid)
+            }
+    }
+
+    pub(super) fn enabled(&self, action: Command, view: &DesktopView) -> bool {
+        if view.active_worktree() != Some(&self.target) {
+            return false;
+        }
+        if action == Command::UndoLastCommit {
+            return !self.remote() && view.can_start_repo_op();
+        }
+        if !self.commands().contains(&action) {
+            return false;
+        }
+        if matches!(action, Command::CopyBranch | Command::BranchLog) {
+            return view
+                .active_branch_snapshot()
+                .is_none_or(|s| self.matches_snapshot(&s));
+        }
+        if view.workspace.daily.branches_loading
+            || !view
+                .active_branch_snapshot()
+                .is_some_and(|s| self.matches_snapshot(&s))
+        {
+            return false;
+        }
+        if self.remote() && action == Command::BranchDelete {
+            return view.daily_can_write();
+        }
+        view.branch_action_available(action, OsStr::new(&self.reference))
+    }
+
+    fn action(&self, command: Command) -> Option<GraphBranchAction<'_>> {
+        if !self.commands().contains(&command) {
+            return None;
+        }
+        let reference = OsStr::new(&self.reference);
+        Some(match command {
+            Command::CopyBranch => GraphBranchAction::CopyName(self.name()),
+            Command::BranchLog => GraphBranchAction::Log(&self.reference),
+            Command::BranchDelete => GraphBranchAction::Delete(reference),
+            _ => GraphBranchAction::Branch(command, reference),
+        })
+    }
+
+    // The branch panel may still contain the pre-click snapshot when Git was
+    // changed outside the application. Only return the original, exact target.
+    pub(super) fn verified(self, action: Command) -> Option<Self> {
+        githalo::branch_ops::branch_tip_matches(
+            &self.target,
+            &self.reference,
+            &self.oid,
+            action == Command::UndoLastCommit,
+        )
+        .then_some(self)
+    }
+
+    pub(super) fn run(
+        &self,
+        action: Command,
+        view: &mut DesktopView,
+        window: &mut Window,
+        cx: &mut Context<DesktopView>,
+    ) {
+        if view.overlay.is_some() || view.active_worktree() != Some(&self.target) {
+            return;
+        }
+        let target = self.clone();
+        let worktree = self.target.clone();
+        let seq = view.popup_menu_seq;
+        cx.spawn_in(window, async move |weak, cx| {
+            let verified = cx
+                .background_executor()
+                .spawn(async move { target.verified(action) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.active_worktree() != Some(&worktree)
+                        || view.popup_menu_seq != seq
+                        || view.overlay.is_some()
+                    {
+                        return;
+                    }
+                    let Some(branch) = verified else {
+                        view.notice =
+                            Some(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN).into());
+                        cx.notify();
+                        return;
+                    };
+                    branch.dispatch(action, view, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch(
+        &self,
+        action: Command,
+        view: &mut DesktopView,
+        window: &mut Window,
+        cx: &mut Context<DesktopView>,
+    ) {
+        if !self.enabled(action, view) {
+            return;
+        }
+        if action == Command::UndoLastCommit {
+            view.open_undo_commit_dialog(Some(self.oid.clone()), window, cx);
+            return;
+        }
+        match self.action(action) {
+            Some(GraphBranchAction::CopyName(name)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(name.to_owned()));
+            }
+            Some(GraphBranchAction::Log(reference)) => {
+                view.open_branch_log(reference.to_owned(), cx)
+            }
+            Some(GraphBranchAction::Delete(reference)) => {
+                view.delete_reference(reference, window, cx)
+            }
+            Some(GraphBranchAction::Branch(command, reference)) => {
+                view.run_branch_action(command, reference, window, cx);
+            }
+            None => {}
+        }
     }
 }
 
@@ -1647,7 +1866,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .on_action(cx.listener(|view, _: &RenameSelectedBranch, window, cx| {
-                        view.trigger_rename_selected_branch(window, cx);
+                        view.run_selected_branch(Command::BranchRename, window, cx);
                     }))
                     .on_action(cx.listener(|view, _: &DeleteSelectedBranch, window, cx| {
                         view.trigger_delete_selected_branch(window, cx);
@@ -1744,6 +1963,10 @@ impl DesktopView {
         let Some(reference) = self.selected_reference() else {
             return false;
         };
+        self.branch_action_available(action, reference)
+    }
+
+    fn branch_action_available(&self, action: Command, reference: &OsStr) -> bool {
         let Some(snapshot) = self.active_branch_snapshot() else {
             return false;
         };
@@ -1806,13 +2029,23 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_some() || !self.branch_command_available(action) {
+        let Some(reference) = self.selected_reference().map(OsStr::to_owned) else {
+            return;
+        };
+        self.run_branch_action(action, &reference, window, cx);
+    }
+
+    fn run_branch_action(
+        &mut self,
+        action: Command,
+        reference: &OsStr,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || !self.branch_action_available(action, reference) {
             return;
         }
         let Some(snapshot) = self.active_branch_snapshot() else {
-            return;
-        };
-        let Some(reference) = self.selected_reference() else {
             return;
         };
         let local = snapshot
@@ -1828,9 +2061,13 @@ impl DesktopView {
                 self.open_branch_log(reference.to_string_lossy().into_owned(), cx)
             }
             Command::BranchPush => {
-                let target =
-                    (snapshot.branch_ref() != Some(reference)).then(|| reference.to_owned());
-                self.prepare_remote_for_branch(RemoteOperation::Push, target, window, cx);
+                // HEAD can change before the background worker prepares the preview.
+                self.prepare_remote_for_branch(
+                    RemoteOperation::Push,
+                    Some(reference.to_owned()),
+                    window,
+                    cx,
+                );
             }
             Command::CopyBranch => {
                 if let Some(name) = local
@@ -1840,8 +2077,19 @@ impl DesktopView {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(name));
                 }
             }
-            Command::BranchRename => self.trigger_rename_selected_branch(window, cx),
-            Command::BranchDelete => self.trigger_delete_selected_branch(window, cx),
+            Command::BranchDelete => self.delete_reference(reference, window, cx),
+            Command::BranchRename => {
+                if let Some(b) = local {
+                    let name = b.name.to_string_lossy().into_owned();
+                    self.open_rename_branch_dialog(
+                        snapshot,
+                        reference.to_owned(),
+                        name,
+                        window,
+                        cx,
+                    );
+                }
+            }
             Command::SetTracked | Command::StopTracking | Command::BranchPushTo => {
                 if let Some(b) = local {
                     let mode = match action {
@@ -1904,41 +2152,17 @@ impl DesktopView {
         }
     }
 
-    fn trigger_rename_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || !self.daily_can_write() {
-            return;
-        }
-        let Some(snapshot) = self.active_branch_snapshot() else {
-            return;
-        };
-        let Some(key) = self.branches_ui.selected_key.as_deref() else {
-            return;
-        };
-        let Some(ref_str) = key.strip_prefix("ref:") else {
-            return;
-        };
-        if let Some(branch) = snapshot
-            .branches()
-            .iter()
-            .find(|b| b.reference.to_string_lossy() == ref_str)
-        {
-            let name = branch.name.to_string_lossy().into_owned();
-            let reference = branch.reference.clone();
-            self.open_rename_branch_dialog(snapshot, reference, name, window, cx);
+    fn trigger_delete_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reference) = self.selected_reference().map(OsStr::to_owned) {
+            self.delete_reference(&reference, window, cx);
         }
     }
 
-    fn trigger_delete_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_reference(&mut self, reference: &OsStr, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() || !self.daily_can_write() {
             return;
         }
         let Some(snapshot) = self.active_branch_snapshot() else {
-            return;
-        };
-        let Some(key) = self.branches_ui.selected_key.as_deref() else {
-            return;
-        };
-        let Some(ref_str) = key.strip_prefix("ref:") else {
             return;
         };
         let current_ref = snapshot.branch_ref();
@@ -1946,7 +2170,7 @@ impl DesktopView {
         if let Some(branch) = snapshot
             .branches()
             .iter()
-            .find(|b| b.reference.to_string_lossy() == ref_str)
+            .find(|b| b.reference == reference)
         {
             let is_current = current_ref == Some(branch.reference.as_os_str());
             let occupied = branch
@@ -1963,7 +2187,7 @@ impl DesktopView {
         if let Some(remote) = snapshot
             .remote_branches()
             .iter()
-            .find(|b| b.reference.to_string_lossy() == ref_str)
+            .find(|b| b.reference == reference)
         {
             let target = snapshot.worktree().clone();
             self.open_delete_remote_branch_dialog(
@@ -1975,11 +2199,7 @@ impl DesktopView {
             );
             return;
         }
-        if let Some(tag) = snapshot
-            .tags()
-            .iter()
-            .find(|t| t.reference.to_string_lossy() == ref_str)
-        {
+        if let Some(tag) = snapshot.tags().iter().find(|t| t.reference == reference) {
             let target = snapshot.worktree().clone();
             let name = tag.name.clone();
             self.open_delete_tag_dialog(target, name, window, cx);
@@ -3960,6 +4180,46 @@ fn local_branch_sync_pill(
 use super::commands::Command;
 
 #[cfg(test)]
+impl GraphBranch {
+    pub(super) fn assert_actions(&self, reference: &str) {
+        use Command::*;
+        let full = OsStr::new(reference);
+        let (namespace, name) = reference
+            .strip_prefix("refs/")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert_eq!(
+            self.action(BranchLog),
+            Some(GraphBranchAction::Log(reference))
+        );
+        assert_eq!(
+            self.action(CopyBranch),
+            Some(GraphBranchAction::CopyName(name))
+        );
+        assert_eq!(
+            self.action(BranchDelete),
+            Some(GraphBranchAction::Delete(full))
+        );
+        for command in [Checkout, Merge, Rebase] {
+            assert_eq!(
+                self.action(command),
+                Some(GraphBranchAction::Branch(command, full))
+            );
+        }
+        for command in [BranchPush, BranchPushTo, BranchRename] {
+            assert_eq!(
+                self.action(command),
+                (namespace == "heads").then_some(GraphBranchAction::Branch(command, full))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) use tests::git as test_git;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use githalo::branch_ops::read_branches;
@@ -3977,7 +4237,7 @@ mod tests {
         assert!(drawer_height(px(610.), 1.3, px(236.)) < px(180.));
     }
 
-    fn git(dir: &Path, args: &[&str]) {
+    pub(in crate::ui) fn git(dir: &Path, args: &[&str]) {
         let output = Command::new("git")
             .current_dir(dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -4025,6 +4285,58 @@ mod tests {
         };
         let snap = read_branches(&target).expect("read_branches");
         (dir, snap)
+    }
+
+    #[test]
+    fn graph_branch_target_requires_matching_worktree_ref_and_commit() {
+        let (_dir, snap) = make_tree_repo();
+        let mut branch = GraphBranch::new(
+            snap.worktree().clone(),
+            snap.head_oid().unwrap().to_owned(),
+            "refs/heads/xsh/dev".into(),
+        );
+        assert!(branch.matches_snapshot(&snap));
+        branch.reference = "refs/remotes/origin/xsh/dev".into();
+        assert!(branch.matches_snapshot(&snap));
+        assert_eq!(branch.name(), "origin/xsh/dev");
+        branch.reference = "refs/heads/origin/xsh/dev".into();
+        assert!(!branch.matches_snapshot(&snap));
+        branch.reference = "refs/heads/main".into();
+        branch.target.path_revision += 1;
+        assert!(!branch.matches_snapshot(&snap));
+        branch.target = snap.worktree().clone();
+        branch.oid = "0".repeat(40);
+        assert!(!branch.matches_snapshot(&snap));
+    }
+
+    #[test]
+    fn graph_push_preview_keeps_clicked_branch_when_head_switches_on_the_same_commit() {
+        let (_dir, snapshot) = make_tree_repo();
+        let target = snapshot.worktree();
+        let root = &target.root;
+        git(root, &["config", "push.default", "current"]);
+        let reference = GraphBranch::reference(&CommitRef {
+            kind: CommitRefKind::Head,
+            name: "x-branch-1".into(),
+        })
+        .unwrap();
+        let branch = GraphBranch::new(
+            target.clone(),
+            snapshot.head_oid().unwrap().into(),
+            reference,
+        );
+        assert_eq!(snapshot.branch_ref(), Some(OsStr::new(&branch.reference)));
+
+        git(root, &["checkout", "main"]);
+        let updated = read_branches(target).unwrap();
+        assert_eq!(updated.head_oid(), snapshot.head_oid());
+        assert!(branch.matches_snapshot(&updated));
+        let preview =
+            githalo::branch_ops::preview_push_branch(target, OsStr::new(&branch.reference))
+                .unwrap();
+        assert!(!preview.is_current_branch());
+        assert_eq!(preview.branch_ref(), "refs/heads/x-branch-1");
+        assert_eq!(preview.remote_ref(), "refs/heads/x-branch-1");
     }
 
     #[test]

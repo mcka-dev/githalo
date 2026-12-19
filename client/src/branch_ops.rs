@@ -759,6 +759,42 @@ fn switch_command(command: &mut Command) -> &mut Command {
     ])
 }
 
+/// Recheck a graph selection without loading the entire branch list. A newly
+/// created symbolic alias must not redirect an action to a different branch.
+pub fn branch_tip_matches(
+    target: &WorktreeTarget,
+    reference: &str,
+    oid: &str,
+    require_head: bool,
+) -> bool {
+    if !is_oid(oid.as_bytes())
+        || !(reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/"))
+    {
+        return false;
+    }
+    let Ok(output) = run(read_command(&target.root).args([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(HEAD)%00%(refname)%00%(objectname)%00%(symref)",
+        "--",
+        reference,
+    ])) else {
+        return false;
+    };
+    // A ref pattern can also match descendants, so compare the full name.
+    let Ok(line) = line_content(&output.stdout) else {
+        return false;
+    };
+    let mut fields = line.split(|&b| b == 0);
+    let head = fields.next();
+    output.status.success()
+        && (!require_head || head == Some(b"*"))
+        && fields.next() == Some(reference.as_bytes())
+        && fields.next() == Some(oid.as_bytes())
+        && fields.next() == Some(b"")
+        && fields.next().is_none()
+}
+
 fn exact_ref_oid(state: &WorktreeState, reference: &OsStr) -> Result<String, String> {
     let output = checked(
         state

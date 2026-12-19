@@ -170,7 +170,12 @@ impl DesktopView {
         )
     }
 
-    pub(super) fn commit_menu_items(&self, oid: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn commit_menu_items(
+        &self,
+        oid: &str,
+        branch: Option<&super::branches::GraphBranch>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let Some(commit) = self
             .workspace
             .commits
@@ -196,9 +201,33 @@ impl DesktopView {
             .unwrap_or_else(|| tr!(CHERRY_PICK_DIALOG_CURRENT_REPOSITORY).to_owned());
 
         let mut items = Vec::new();
-        items.push(self.log_context_item(cx));
+        if let Some(branch) = branch {
+            for (index, &action) in branch.commands().iter().enumerate() {
+                let id = ("graph-branch", index);
+                let label = branch.label(action);
+                if branch.enabled(action, self) {
+                    let target = branch.clone();
+                    let subtitle = (action == super::commands::Command::BranchLog)
+                        .then(|| branch.name().to_owned());
+                    items.push(menu_item(
+                        id,
+                        label,
+                        subtitle,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            target.run(action, view, window, cx);
+                        },
+                    ));
+                } else {
+                    items.push(super::commands::disabled_item(id, label.into(), "", false));
+                }
+            }
+        } else {
+            items.push(self.log_context_item(cx));
+        }
         items.push(menu_rule());
-        let is_head = commit.refs.iter().any(|r| r.kind == CommitRefKind::Head);
+        let is_head = super::branches::GraphBranch::allows_undo(branch, &commit.refs);
         let can_undo = can_pick && is_head && !commit.parents.is_empty();
         if can_pick {
             let pick_oid = commit.oid.clone();
@@ -247,6 +276,7 @@ impl DesktopView {
             ));
             if can_undo {
                 let undo_oid = commit.oid.clone();
+                let undo_branch = branch.cloned();
                 items.push(menu_item(
                     "context-undo-commit",
                     tr!(CHERRY_PICK_DIALOG_UNDO_COMMIT_ACTION),
@@ -254,7 +284,11 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        view.open_undo_commit_dialog(Some(undo_oid.clone()), window, cx);
+                        if let Some(target) = &undo_branch {
+                            target.run(super::commands::Command::UndoLastCommit, view, window, cx);
+                        } else {
+                            view.open_undo_commit_dialog(Some(undo_oid.clone()), window, cx);
+                        }
                     },
                 ));
             }
@@ -278,7 +312,7 @@ impl DesktopView {
             );
         }
         items.push(menu_rule());
-        if self.daily_can_write() {
+        if self.daily_can_write() && branch.is_none() {
             let push_oid = commit.oid.clone();
             let push_subject = commit.subject.clone();
             items.push(menu_item(
@@ -291,6 +325,8 @@ impl DesktopView {
                     view.prepare_push_up_to(push_oid.clone(), push_subject.clone(), window, cx);
                 },
             ));
+        }
+        if self.daily_can_write() {
             let branch_oid = commit.oid.clone();
             let branch_subject = commit.subject.clone();
             items.push(menu_item(
@@ -494,7 +530,7 @@ impl DesktopView {
         if selected.len() < 2 {
             return selected
                 .first()
-                .map(|c| self.commit_menu_items(&c.oid, cx))
+                .map(|c| self.commit_menu_items(&c.oid, None, cx))
                 .unwrap_or_default();
         }
         let count = selected.len();
