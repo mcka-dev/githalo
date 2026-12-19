@@ -110,6 +110,8 @@ pub(super) enum MenuKind {
     CommitHistory,
     CommitOptions,
     Commit(String),
+    GraphBranch(super::branches::GraphBranch),
+    HiddenRefs(Rc<super::history::HiddenRefs>),
     Commits(Vec<String>),
     CommitChangedFile(CommitChangeFileTarget),
     CommitChangedDir(CommitChangeDirTarget),
@@ -285,6 +287,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::CommitHistory => 360.,
         MenuKind::CommitOptions => 286.,
         MenuKind::Commit(_) => 272.,
+        MenuKind::GraphBranch(_) | MenuKind::HiddenRefs(_) => 310.,
         MenuKind::Commits(_) => 292.,
         MenuKind::CommitChangedFile(_) => 308.,
         MenuKind::CommitChangedDir(_) => 300.,
@@ -1841,7 +1844,40 @@ impl DesktopView {
             MenuKind::WorkingFileStates => self.working_state_menu(cx),
             MenuKind::CommitHistory => self.commit_history_menu(cx),
             MenuKind::CommitOptions => self.commit_options_menu(cx),
-            MenuKind::Commit(oid) => self.commit_menu_items(oid, cx),
+            MenuKind::Commit(oid) => self.commit_menu_items(oid, None, cx),
+            MenuKind::GraphBranch(branch) => self.commit_menu_items(&branch.oid, Some(branch), cx),
+            MenuKind::HiddenRefs(hidden) => (0..hidden.len())
+                .map(|index| {
+                    let refs = hidden.clone();
+                    let seq = self.popup_menu_seq;
+                    let choose = cx.listener(move |view, _: &(), _, cx| {
+                        if view.popup_menu_seq == seq
+                            && view.active_worktree() == Some(&refs.target)
+                            && let Some(i) = view.workspace.commit_position(&refs.oid)
+                            && let Some(commit) = view.workspace.commits.get(i)
+                            && refs
+                                .choice(index)
+                                .is_some_and(|badge| commit.refs.contains(badge))
+                            && let Some(kind) = refs.menu(index)
+                        {
+                            view.replace_menu(kind, cx);
+                        }
+                    });
+                    let choose = Rc::new(choose);
+                    let right = choose.clone();
+                    hidden
+                        .row(index)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            choose(&(), window, cx);
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                            cx.stop_propagation();
+                            right(&(), window, cx);
+                        })
+                        .into_any_element()
+                })
+                .collect(),
             MenuKind::Commits(oids) => self.multi_commit_menu_items(oids, cx),
             MenuKind::CommitChangedFile(target) => self.commit_changed_file_menu_items(target, cx),
             MenuKind::CommitChangedDir(target) => self.commit_changed_dir_menu_items(target, cx),
@@ -3333,8 +3369,21 @@ pub(super) fn marked_menu_item(
     cx: &mut Context<DesktopView>,
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
 ) -> AnyElement {
-    let label = label.into();
     let run = Rc::new(run);
+    menu_item_row(id, label.into(), checked, subtitle)
+        .on_click(cx.listener(move |view, event, window, cx| {
+            cx.stop_propagation();
+            view.run_menu_action(event, window, cx, Rc::clone(&run));
+        }))
+        .into_any_element()
+}
+
+pub(super) fn menu_item_row(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    checked: bool,
+    subtitle: Option<String>,
+) -> gpui::Stateful<gpui::Div> {
     menu_row(checked)
         .id(id)
         .role(Role::MenuItem)
@@ -3357,11 +3406,6 @@ pub(super) fn marked_menu_item(
                     .text_size(px(11.)),
             )
         })
-        .on_click(cx.listener(move |view, event, window, cx| {
-            cx.stop_propagation();
-            view.run_menu_action(event, window, cx, Rc::clone(&run));
-        }))
-        .into_any_element()
 }
 
 fn add_worktree(group: Option<GroupId>, cx: &mut Context<DesktopView>) -> AnyElement {

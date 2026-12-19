@@ -44,10 +44,15 @@ fn log_ref_union_deduplicates_ancestors_respects_limits_and_never_falls_back_to_
     let topic = git(root, &["commit-tree", &tree, "-p", &base, "-m", "topic"]);
     git(root, &["update-ref", "refs/remotes/sample/topic", &topic]);
     git(root, &["update-ref", "refs/tags/topic", &topic]);
+    let other = git(root, &["commit-tree", &tree, "-p", &base, "-m", "other"]);
+    git(root, &["update-ref", "refs/heads/other", &other]);
     git(root, &["commit", "--allow-empty", "-m", "main"]);
+    let unfiltered = history::recent_for_branch(root, 20, None).unwrap();
+    assert!(unfiltered.iter().any(|c| c.oid == other));
     let refs = "refs/heads/main\nrefs/tags/topic\nrefs/remotes/sample/topic";
     let all = history::recent_for_branch(root, 20, Some(refs)).unwrap();
     assert_eq!(all.len(), 3);
+    assert!(!all.iter().any(|c| c.oid == other));
     assert_eq!(all[2].oid, base);
     assert_eq!(all.iter().filter(|c| c.oid == topic).count(), 1);
     let limited = history::recent_for_branch(root, 2, Some(refs)).unwrap();
@@ -58,6 +63,87 @@ fn log_ref_union_deduplicates_ancestors_respects_limits_and_never_falls_back_to_
             .is_empty()
     );
     assert!(history::recent_for_branch(root, 20, Some("HEAD\n--all")).is_err());
+}
+
+fn branched_log_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--initial-branch=main"]);
+    git(root, &["config", "commit.gpgSign", "false"]);
+    git(root, &["commit", "--allow-empty", "-m", "root"]);
+    git(root, &["commit", "--allow-empty", "-m", "shared"]);
+    git(root, &["branch", "topic"]);
+    git(root, &["commit", "--allow-empty", "-m", "main only"]);
+    git(root, &["checkout", "topic"]);
+    git(root, &["commit", "--allow-empty", "-m", "topic 1"]);
+    git(root, &["commit", "--allow-empty", "-m", "topic 2"]);
+    dir
+}
+
+#[test]
+fn log_ref_unchecking_one_branch_keeps_shared_history_once() {
+    let dir = branched_log_repo();
+    let root = dir.path();
+    let main = "refs/heads/main";
+    let topic = "refs/heads/topic";
+    let first = history::toggle_log_ref(None, main);
+    let both = history::toggle_log_ref(first.as_deref(), topic);
+    let commits = history::recent_for_branch(root, 20, both.as_deref()).unwrap();
+    let mut subjects: Vec<_> = commits.iter().map(|c| c.subject.as_str()).collect();
+    subjects.sort_unstable();
+    assert_eq!(
+        subjects,
+        ["main only", "root", "shared", "topic 1", "topic 2"]
+    );
+
+    // Removing even the checked-out branch must not implicitly include HEAD.
+    let remaining = history::toggle_log_ref(both.as_deref(), topic);
+    let commits = history::recent_for_branch(root, 20, remaining.as_deref()).unwrap();
+    assert_eq!(
+        commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["main only", "shared", "root"]
+    );
+}
+
+#[test]
+fn log_ref_unchecking_last_branch_restores_all_local_and_remote_commits_and_labels() {
+    let dir = branched_log_repo();
+    let root = dir.path();
+    let remote = git(
+        root,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "main",
+            "-m",
+            "remote only",
+        ],
+    );
+    git(
+        root,
+        &["update-ref", "refs/remotes/origin/release", &remote],
+    );
+    git(root, &["update-ref", "refs/tags/v1", &remote]);
+
+    let all = history::recent_for_branch(root, 20, None).unwrap();
+    assert_eq!(all.len(), 6);
+    let main = "refs/heads/main";
+    let selected = history::toggle_log_ref(None, main);
+    let filtered = history::recent_for_branch(root, 20, selected.as_deref()).unwrap();
+    assert_eq!(filtered.len(), 3);
+    assert!(!filtered.iter().any(|c| c.oid == remote));
+
+    let cleared = history::toggle_log_ref(selected.as_deref(), main);
+    assert_eq!(cleared, None);
+    let restored = history::recent_for_branch(root, 20, cleared.as_deref()).unwrap();
+    assert_eq!(restored, all);
+    let tip = restored.iter().find(|c| c.oid == remote).unwrap();
+    assert!(tip.refs.iter().any(|r| r.name == "origin/release"));
+    assert!(tip.refs.iter().any(|r| r.name == "v1"));
 }
 
 #[test]

@@ -245,14 +245,17 @@ impl DesktopView {
         if log.path.is_none() && branch.is_none() {
             log.revision = self.workspace.branch_filter.clone();
             log.limit = self.workspace.history_limit;
-            log.commits = self.workspace.commits.clone();
-            log.graph = self.cached_commit_graph();
-            log.selection.extend(
-                self.workspace
-                    .selected_commits
-                    .iter()
-                    .filter_map(|oid| self.workspace.commit_position(oid)),
-            );
+            // The main list may still show the previous branch while a read is pending.
+            if !self.workspace.history_loading {
+                log.commits = self.workspace.commits.clone();
+                log.graph = self.cached_commit_graph();
+                log.selection.extend(
+                    self.workspace
+                        .selected_commits
+                        .iter()
+                        .filter_map(|oid| self.workspace.commit_position(oid)),
+                );
+            }
         }
         let initial = self
             .workspace
@@ -332,6 +335,9 @@ enum LoadedHistory {
     File(Vec<git_history::FileLogEntry>),
     Repository(Vec<Commit>),
 }
+
+const LOG_REFS_FRACTION: f32 = 0.20;
+const LOG_DETAILS_FRACTION: f32 = 0.34;
 
 struct Log {
     refs: Vec<branches::BranchTreeRow>,
@@ -1141,36 +1147,69 @@ impl Inspector {
         cx.notify();
     }
 
-    fn log_panel(&self, log: &Log, cx: &mut Context<Self>) -> Div {
+    fn log_panel(&self, log: &Log, viewport: Pixels, cx: &mut Context<Self>) -> Div {
+        let refs_width = if log.refs.is_empty() {
+            0.
+        } else {
+            LOG_REFS_FRACTION
+        };
+        let width = viewport * (1. - refs_width - LOG_DETAILS_FRACTION);
+        let format = self
+            .owner
+            .upgrade()
+            .map(|owner| owner.read(cx).commit_time_format)
+            .unwrap_or_default();
+        let graph = if log.visible.is_none() {
+            log.graph.clone()
+        } else {
+            None
+        };
+        let columns = history::LogColumns::new(width, graph, format);
+        let header = columns.header(cx, |view, format, cx| {
+            let _ = view
+                .owner
+                .update(cx, |v, cx| v.set_commit_time_format(format, cx));
+            cx.notify();
+        });
         let commits = uniform_list(
             "inspector-history",
             log.visible.as_ref().map_or(log.commits.len(), Vec::len),
-            cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                 let log = view.log.as_ref().unwrap();
-                let width = log.graph.as_ref().map_or(24., |g| g.width.min(180.));
                 range
                     .map(|i| {
                         let i = log.visible.as_ref().map_or(i, |v| v[i]);
                         let commit = &log.commits[i];
-                        div()
-                            .id(("inspect-commit", i))
-                            .flex()
-                            .items_center()
-                            .h(px(28.))
-                            .gap(px(8.))
-                            .role(Role::ListItem)
-                            .aria_selected(log.selection.contains(&i))
-                            .when(log.selection.contains(&i), |r| r.bg(rgb(theme().active)))
-                            .when(commit.is_unpushed, |r| {
-                                r.aria_description(tr!(LOG_UNPUSHED_COMMIT))
-                            })
-                            .when(log.visible.is_none(), |r| {
-                                r.child(graph::cell(log.graph.clone(), i, width))
-                            })
-                            .child(super::history::commit_subject(commit))
-                            .children(commit.refs.first().map(history::ref_pill_compact))
-                            .child(super::history::author_avatar(commit, 17.))
-                            .child(elide(commit.author.clone()).w(gpui::relative(0.20)))
+                        columns
+                            .row(
+                                commit,
+                                i,
+                                log.selection.contains(&i),
+                                log.visible_refs(commit),
+                                |badge, reference| {
+                                    badge.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |v, event: &gpui::MouseDownEvent, w, cx| {
+                                                cx.stop_propagation();
+                                                v.log_graph_focus.focus(w, cx);
+                                                if !v.log.as_ref().is_some_and(|l| {
+                                                    l.selection.len() == 1
+                                                        && l.selection.contains(&i)
+                                                }) {
+                                                    v.select_commit(i, cx);
+                                                }
+                                                v.show_commit_menu(
+                                                    event.position,
+                                                    Some(reference.clone()),
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                },
+                                cx.listener(Self::show_hidden_refs),
+                            )
                             .on_click(cx.listener(move |v, event: &gpui::ClickEvent, w, cx| {
                                 let m = event.modifiers();
                                 v.log_graph_focus.focus(w, cx);
@@ -1183,7 +1222,7 @@ impl Inspector {
                                     if !v.log.as_ref().is_some_and(|l| l.selection.contains(&i)) {
                                         v.select_commit(i, cx);
                                     }
-                                    v.show_commit_menu(event.position, cx);
+                                    v.show_commit_menu(event.position, None, cx);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -1286,44 +1325,32 @@ impl Inspector {
                     .on_action(
                         cx.listener(|v, _: &LogSelectPrev, _, cx| v.step_commit(false, false, cx)),
                     )
-                    .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
+                    .on_action(cx.listener(|v, _: &workflow::FilePopup, window, cx| {
                         let Some(log) = &v.log else { return };
                         let Some(index) = log.filtered_position().or(log.selected) else {
                             return;
                         };
                         let scroll = v.log_scroll.0.borrow().base_handle.clone();
                         let bounds = scroll.bounds();
-                        let y = (scroll.offset().y + px(28. * (index + 1) as f32))
+                        let y = (scroll.offset().y
+                            + window.rem_size() * (history::LOG_ROW_REMS * (index + 1) as f32))
                             .clamp(px(0.), bounds.size.height);
-                        v.show_commit_menu(bounds.origin + gpui::point(px(12.), y), cx)
+                        v.show_commit_menu(bounds.origin + gpui::point(px(12.), y), None, cx)
                     }))
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .text_color(rgb(theme().muted))
-                            .child(elide(log.revision.as_deref().map_or_else(
-                                || tr!(LOG_GRAPH).to_string(),
-                                |refs| {
-                                    let names = refs
-                                        .lines()
-                                        .map(branches::short_branch_display)
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!("{} · {names}", tr!(LOG_GRAPH))
-                                },
-                            ))),
-                    )
+                    .overflow_hidden()
+                    .child(header)
                     .child(commits),
             )
             .child(
                 div()
-                    .w(gpui::relative(0.34))
+                    .w(gpui::relative(LOG_DETAILS_FRACTION))
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .border_l_1()
@@ -1347,6 +1374,18 @@ impl Inspector {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
+                                            .child(
+                                                text_button(
+                                                    "log-copy-hash",
+                                                    history::short_oid(&commit.oid).to_owned(),
+                                                    false,
+                                                )
+                                                .aria_label(tr!(LOG_COPY_COMMIT_HASH))
+                                                .tooltip(tooltip(commit.oid.clone()))
+                                                .on_click(cx.listener(|view, _, w, cx| {
+                                                    view.execute(Item::CopyHash, w, cx)
+                                                })),
+                                            )
                                             .child(super::history::author_avatar(commit, 18.))
                                             .child(
                                                 elide(format!(
@@ -1430,8 +1469,21 @@ impl MenuHost for Inspector {
     fn active_menu(&mut self) -> &mut Option<window_menu::Popup> {
         &mut self.menu
     }
-    fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+    fn run_item(
+        &mut self,
+        item: Item,
+        menu: Option<window_menu::Popup>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match item {
+            Item::HiddenRef(index) => {
+                if let (Some(menu), Some(log)) = (menu, &self.log)
+                    && let Some((position, reference)) = log.hidden_menu_target(&menu, index)
+                {
+                    self.show_commit_menu(position, reference, cx);
+                }
+            }
             Item::Changed(action) => self.run_file_action(action, cx),
             Item::Save => self.save_compare(w, cx),
             Item::Reload if self.log.is_some() => self.reload_log(false, cx),
@@ -1446,6 +1498,8 @@ impl MenuHost for Inspector {
             | Item::LogWorking
             | Item::LogAt
             | Item::LogCompare
+            | Item::LogSelectBase
+            | Item::LogCompareBase
             | Item::LogPick
             | Item::LogRevert
             | Item::LogReset
@@ -1453,7 +1507,10 @@ impl MenuHost for Inspector {
             | Item::LogTag
             | Item::LogBranch
             | Item::LogUndo
-            | Item::LogPush => self.run_commit_action(item, cx),
+            | Item::LogPush
+            | Item::LogRef(_, _) => {
+                self.run_graph_action(item, menu.as_ref().and_then(|m| m.branch_for(item)), cx)
+            }
             Item::FindCommit => self.query.focus_handle(cx).focus(w, cx),
             Item::Find => self.find.focus_handle(cx).focus(w, cx),
             Item::FindNext | Item::FindPrevious => self.search(Some(item == Item::FindNext), w, cx),
@@ -1762,6 +1819,18 @@ impl Render for Inspector {
                             )
                         },
                     )
+                    .when_some(log.revision.as_deref(), |row, refs| {
+                        let names = refs
+                            .lines()
+                            .map(branches::short_branch_display)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        row.child(
+                            elide(names)
+                                .max_w(gpui::relative(0.25))
+                                .text_color(rgb(theme().muted)),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().child(self.query.clone()))
                     .when_some(log.visible.as_ref(), |row, visible| {
                         row.child(search_nav::controls(
@@ -1772,7 +1841,7 @@ impl Render for Inspector {
                         ))
                     }),
             )
-            .child(self.log_panel(log, cx))
+            .child(self.log_panel(log, window.viewport_size().width, cx))
         })
         .children(self.edit_controls(cx))
         .child(self.render_draft_comparison(cx).unwrap_or_else(|| {

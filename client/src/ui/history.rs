@@ -22,6 +22,7 @@ use githalo::workspace::{
     Action, ChangedFile, Commit, CommitRef, CommitRefKind, ParentChangesGroup, Workspace,
     WorktreeId,
 };
+use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div,
     Font, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
@@ -32,7 +33,7 @@ use gpui::{
 };
 
 use super::DesktopView;
-use super::branches::short_branch_display;
+use super::branches::{GraphBranch, short_branch_display};
 use super::change_menu::{CommitChangeDirTarget, CommitChangeFileTarget};
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
@@ -1143,55 +1144,9 @@ impl DesktopView {
         } else {
             self.cached_commit_graph()
         };
-        let natural_width = graph.as_ref().map_or(18., |g| g.width);
-        let graph_width = natural_width.min(f32::from(width) / 3.2).max(38.);
-
-        let header_row = (count > 0).then(|| {
-            div()
-                .h(px(25.))
-                .px(px(10.))
-                .gap(px(8.))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .border_b_1()
-                .border_color(rgb(theme().border))
-                .text_size(rems(0.6875))
-                .text_color(rgb(theme().subtle))
-                .child(
-                    div()
-                        .w(px(graph_width))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .child(tr!(LOG_GRAPH)),
-                )
-                .child(div().flex_1().min_w_0().child(tr!(LOG_SUBJECT)))
-                .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |r| {
-                    r.child(div().w(px(118.)).flex_shrink_0().child(tr!(COMMON_AUTHOR)))
-                })
-                .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
-                    let (symbol, label, next) = commit_time_toggle(self.commit_time_format);
-                    r.child(
-                        div()
-                            .w(rems(LOG_DATE_COL_REMS))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(1.))
-                            .whitespace_nowrap()
-                            .child(
-                                icon_button("log-time-format", symbol, label)
-                                    .size(px(22.))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.set_commit_time_format(next, cx);
-                                    })),
-                            )
-                            .child(tr!(LOG_WHEN)),
-                    )
-                })
-        });
+        let columns = LogColumns::new(width, graph, self.commit_time_format);
+        let graph_width = columns.graph_width;
+        let header_row = (count > 0).then(|| columns.header(cx, Self::set_commit_time_format));
 
         let content = if count == 0
             && self.workspace.history_loading
@@ -1224,7 +1179,6 @@ impl DesktopView {
             }
         } else {
             let view = cx.weak_entity();
-            let now = chrono::Local::now();
             uniform_list("commit-list", count + offset, move |range, window, cx| {
                 let Some(entity) = view.upgrade() else {
                     return Vec::new();
@@ -1234,7 +1188,7 @@ impl DesktopView {
                     .filter_map(|index| {
                         if index < offset {
                             return Some(
-                                view.log_worktree_row(graph.as_deref(), graph_width)
+                                view.log_worktree_row(columns.graph.as_deref(), graph_width)
                                     .on_click(
                                         window.listener_for(&entity, Self::click_log_worktree),
                                     ),
@@ -1254,43 +1208,47 @@ impl DesktopView {
                         };
                         let oid = commit.oid.clone();
                         let context_oid = commit.oid.clone();
-                        let exact_time = format_commit_exact_datetime(commit);
                         Some(
-                            log_entry()
-                                .id(("commit", source))
-                                .role(Role::ListItem)
-                                .aria_label(tr_format!(
-                                    LogValueAuthorExactTime,
-                                    value = subject(commit),
-                                    author = commit.author,
-                                    exact_time
-                                ))
-                                .aria_selected(selected)
-                                .when(commit.is_unpushed, |row| {
-                                    row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
-                                })
-                                .tab_index(0)
-                                .relative()
-                                .when(selected, |row| {
-                                    row.bg(rgb(theme().active)).child(selection_bar())
-                                })
-                                .hover(move |s| {
-                                    s.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .focus_visible(|s| s.bg(rgb(theme().active)))
-                                .child(graph::cell(graph.clone(), source, graph_width))
-                                .child(commit_columns(
+                            columns
+                                .row(
                                     commit,
                                     source,
-                                    width,
-                                    &now,
-                                    view.commit_time_format,
-                                    exact_time,
-                                ))
+                                    selected,
+                                    commit.refs.iter(),
+                                    |badge, reference| {
+                                        let oid = commit.oid.clone();
+                                        badge.on_mouse_down(
+                                            MouseButton::Right,
+                                            window.listener_for(
+                                                &entity,
+                                                move |view, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let Some(target) =
+                                                        view.active_worktree().cloned()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    view.log_focus.focus(window, cx);
+                                                    view.dispatch(
+                                                        Action::SelectCommit(oid.clone()),
+                                                        cx,
+                                                    );
+                                                    view.open_menu(
+                                                        MenuKind::GraphBranch(GraphBranch::new(
+                                                            target,
+                                                            oid.clone(),
+                                                            reference.clone(),
+                                                        )),
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                    },
+                                    window.listener_for(&entity, Self::open_hidden_refs),
+                                )
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1407,6 +1365,26 @@ impl DesktopView {
                 )
             })
             .child(content)
+    }
+
+    fn open_hidden_refs(
+        &mut self,
+        event: &OpenHiddenRefs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commit) = event.commit(&self.workspace.commits) else {
+            return;
+        };
+        let Some(target) = self.active_worktree() else {
+            return;
+        };
+        let Some(hidden) = HiddenRefs::new(target, commit, commit.refs.iter(), event.skip) else {
+            return;
+        };
+        self.log_focus.focus(window, cx);
+        self.dispatch(Action::SelectCommit(hidden.oid.clone()), cx);
+        self.open_menu(MenuKind::HiddenRefs(hidden), event.position, window, cx);
     }
 
     fn log_worktree_row(&self, graph: Option<&graph::Graph>, width: f32) -> Stateful<Div> {
@@ -3848,7 +3826,7 @@ fn log_entry() -> Div {
         .items_center()
         .w_full()
         .min_w_0()
-        .h(rems(2.125))
+        .h(rems(LOG_ROW_REMS))
         .px(px(10.))
         .gap(px(8.))
 }
@@ -3869,80 +3847,339 @@ fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitT
     }
 }
 
-fn commit_columns(
-    commit: &Commit,
-    row_id: usize,
-    width: Pixels,
-    now: &chrono::DateTime<chrono::Local>,
-    time_format: CommitTimeFormat,
-    exact_time: String,
-) -> impl IntoElement {
-    let max_refs = usize::from(width >= px(445.));
-    let extra_refs = commit.refs.len().saturating_sub(max_refs);
-    div()
-        .flex()
-        .flex_1()
-        .items_center()
-        .min_w_0()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .min_w_0()
-                .gap(px(5.))
-                .child(commit_subject(commit))
-                .when(!commit.refs.is_empty() && width >= px(315.), |row| {
-                    row.children(
-                        commit
-                            .refs
-                            .iter()
-                            .take(max_refs)
-                            .map(|r| ref_pill_compact(r).max_w(px(92.))),
-                    )
-                    .when(extra_refs > 0, |row| {
-                        row.child(pill(
-                            format!("+{extra_refs}"),
-                            theme().card,
-                            theme().border_strong,
-                            theme().muted,
-                        ))
-                    })
-                }),
-        )
-        .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |row| {
-            row.child(
-                div()
-                    .w(px(118.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .child(author_avatar(commit, 17.))
-                    .child(
-                        elide(commit.author.clone())
-                            .flex_1()
-                            .text_size(rems(0.76))
-                            .text_color(rgb(theme().muted)),
-                    ),
-            )
+pub(super) const LOG_ROW_REMS: f32 = 2.125;
+
+pub(super) struct OpenHiddenRefs {
+    pub(super) source: usize,
+    oid: String,
+    pub(super) skip: usize,
+    pub(super) position: Point<Pixels>,
+}
+
+impl OpenHiddenRefs {
+    pub(super) fn commit<'a>(&self, commits: &'a [Commit]) -> Option<&'a Commit> {
+        commits.get(self.source).filter(|c| c.oid == self.oid)
+    }
+}
+
+// Capture the visible overflow only when opened. Ref order and the filter can
+// change while the menu is up, so indices must refer to this snapshot.
+pub(super) struct HiddenRefs {
+    pub(super) target: WorktreeTarget,
+    pub(super) oid: String,
+    refs: Vec<CommitRef>,
+}
+
+impl HiddenRefs {
+    pub(super) fn new<'a>(
+        target: &WorktreeTarget,
+        commit: &Commit,
+        visible: impl Iterator<Item = &'a CommitRef>,
+        skip: usize,
+    ) -> Option<Rc<Self>> {
+        let refs: Vec<_> = visible.skip(skip).cloned().collect();
+        (!refs.is_empty()).then(|| {
+            Rc::new(Self {
+                target: target.clone(),
+                oid: commit.oid.clone(),
+                refs,
+            })
         })
-        .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |row| {
-            row.child(
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.refs.len()
+    }
+
+    pub(super) fn choice(&self, index: usize) -> Option<&CommitRef> {
+        self.refs.get(index)
+    }
+
+    pub(super) fn row(&self, index: usize) -> Stateful<Div> {
+        let r = &self.refs[index];
+        let kind = match r.kind {
+            CommitRefKind::Head => tr!(BRANCH_MENU_HEAD_CURRENT_BRANCH),
+            CommitRefKind::LocalBranch => tr!(REVIEW_LOCAL_BRANCH),
+            CommitRefKind::RemoteBranch => tr!(COMMON_REMOTE_BRANCH),
+            CommitRefKind::Tag => tr!(REPOSITORY_TAG),
+        };
+        super::overlay::menu_item_row(
+            ("hidden-ref", index),
+            r.name.clone().into(),
+            false,
+            Some(kind.to_owned()),
+        )
+        .tooltip(tooltip(r.name.clone()))
+    }
+
+    pub(super) fn menu(&self, index: usize) -> Option<MenuKind> {
+        let badge = self.choice(index)?;
+        Some(match GraphBranch::reference(badge) {
+            Some(reference) => MenuKind::GraphBranch(GraphBranch::new(
+                self.target.clone(),
+                self.oid.clone(),
+                reference,
+            )),
+            None => MenuKind::Commit(self.oid.clone()),
+        })
+    }
+}
+
+pub(super) struct LogColumns {
+    width: Pixels,
+    graph: Option<Rc<graph::Graph>>,
+    graph_width: f32,
+    author_width: Option<Pixels>,
+    time_format: CommitTimeFormat,
+    now: chrono::DateTime<chrono::Local>,
+}
+
+impl LogColumns {
+    pub(super) fn new(
+        width: Pixels,
+        graph: Option<Rc<graph::Graph>>,
+        time_format: CommitTimeFormat,
+    ) -> Self {
+        let natural_width = graph.as_ref().map_or(18., |g| g.width);
+        Self {
+            width,
+            graph,
+            graph_width: natural_width.min(f32::from(width) / 3.2).max(38.),
+            author_width: if width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH) {
+                Some(px(118.))
+            } else if width >= px(500.) {
+                Some(px(92.))
+            } else {
+                None
+            },
+            time_format,
+            now: chrono::Local::now(),
+        }
+    }
+
+    pub(super) fn header<T: 'static>(
+        &self,
+        cx: &mut Context<T>,
+        set_format: impl Fn(&mut T, CommitTimeFormat, &mut Context<T>) + 'static,
+    ) -> Div {
+        let width = self.width;
+        let graph_width = self.graph_width;
+        div()
+            .h(px(25.))
+            .px(px(10.))
+            .gap(px(8.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .text_size(rems(0.6875))
+            .text_color(rgb(theme().subtle))
+            .child(
                 div()
-                    .id(("commit-time", row_id))
-                    .w(rems(LOG_DATE_COL_REMS))
+                    .w(px(graph_width))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_align(TextAlign::Right)
-                    .text_size(rems(0.74))
-                    .text_color(rgb(theme().subtle))
-                    .tooltip(tooltip(exact_time))
-                    .child(format_commit_time(commit, now, time_format)),
+                    .child(tr!(LOG_GRAPH)),
             )
-        })
+            .child(div().flex_1().min_w_0().child(tr!(LOG_SUBJECT)))
+            .when_some(self.author_width, |r, author_width| {
+                r.child(
+                    div()
+                        .w(author_width)
+                        .flex_shrink_0()
+                        .child(tr!(COMMON_AUTHOR)),
+                )
+            })
+            .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
+                let (symbol, label, next) = commit_time_toggle(self.time_format);
+                r.child(
+                    div()
+                        .w(rems(LOG_DATE_COL_REMS))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(1.))
+                        .whitespace_nowrap()
+                        .child(
+                            icon_button("log-time-format", symbol, label)
+                                .size(px(22.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    set_format(view, next, cx);
+                                })),
+                        )
+                        .child(tr!(LOG_WHEN)),
+                )
+            })
+    }
+
+    pub(super) fn row<'a>(
+        &self,
+        commit: &'a Commit,
+        source: usize,
+        selected: bool,
+        refs: impl Iterator<Item = &'a CommitRef>,
+        bind_branch: impl Fn(Div, String) -> Div,
+        open_more: impl Fn(&OpenHiddenRefs, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let exact_time = format_commit_exact_datetime(commit);
+        log_entry()
+            .id(("commit", source))
+            .role(Role::ListItem)
+            .aria_label(tr_format!(
+                LogValueAuthorExactTime,
+                value = subject(commit),
+                author = commit.author,
+                exact_time
+            ))
+            .aria_selected(selected)
+            .when(commit.is_unpushed, |row| {
+                row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
+            })
+            .tab_index(0)
+            .relative()
+            .when(selected, |row| {
+                row.bg(rgb(theme().active)).child(selection_bar())
+            })
+            .hover(move |s| {
+                s.bg(rgb(if selected {
+                    theme().active
+                } else {
+                    theme().hover
+                }))
+            })
+            .focus_visible(|s| s.bg(rgb(theme().active)))
+            .child(graph::cell(self.graph.clone(), source, self.graph_width))
+            .child(self.commit_columns(commit, source, refs, exact_time, bind_branch, open_more))
+    }
+
+    fn badge_slots(&self) -> usize {
+        let width = self.width;
+        // Leave room for the subject while exposing co-located branch tips individually.
+        if width < px(445.) {
+            0
+        } else if width - px(self.graph_width) >= px(830.) {
+            3
+        } else if width - px(self.graph_width) >= px(630.) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn commit_columns<'a>(
+        &self,
+        commit: &Commit,
+        source: usize,
+        mut refs: impl Iterator<Item = &'a CommitRef>,
+        exact_time: String,
+        bind_branch: impl Fn(Div, String) -> Div,
+        open_more: impl Fn(&OpenHiddenRefs, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        let width = self.width;
+        let badge_slots = self.badge_slots();
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .min_w_0()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .child(commit_subject(commit))
+                    .when(width >= px(315.), |mut row| {
+                        for r in refs.by_ref().take(badge_slots) {
+                            let badge = ref_pill_compact(r).max_w(px(92.));
+                            row =
+                                row.child(badge.when_some(GraphBranch::reference(r), &bind_branch));
+                        }
+                        let extra_refs = refs.count();
+                        row.when(extra_refs > 0, |row| {
+                            let oid = commit.oid.clone();
+                            let open =
+                                Rc::new(move |position, window: &mut Window, cx: &mut App| {
+                                    cx.stop_propagation();
+                                    open_more(
+                                        &OpenHiddenRefs {
+                                            source,
+                                            oid: oid.clone(),
+                                            skip: badge_slots,
+                                            position,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            let right = open.clone();
+                            row.child(
+                                pill(
+                                    format!("+{extra_refs}"),
+                                    theme().card,
+                                    theme().border_strong,
+                                    theme().muted,
+                                )
+                                .id(("log-more-refs", source))
+                                .role(Role::Button)
+                                .aria_label(format!(
+                                    "{} +{extra_refs}",
+                                    tr!(BRANCH_MENU_BRANCHES_TAGS)
+                                ))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .button_feedback()
+                                .on_click(move |event, window, cx| {
+                                    open(event.position(), window, cx);
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    move |event, window, cx| {
+                                        right(event.position, window, cx);
+                                    },
+                                ),
+                            )
+                        })
+                    }),
+            )
+            .when_some(self.author_width, |row, author_width| {
+                row.child(
+                    div()
+                        .w(author_width)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(author_avatar(commit, 17.))
+                        .child(
+                            elide(commit.author.clone())
+                                .flex_1()
+                                .text_size(rems(0.76))
+                                .text_color(rgb(theme().muted)),
+                        ),
+                )
+            })
+            .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |row| {
+                row.child(
+                    div()
+                        .id(("commit-time", source))
+                        .w(rems(LOG_DATE_COL_REMS))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_align(TextAlign::Right)
+                        .text_size(rems(0.74))
+                        .text_color(rgb(theme().subtle))
+                        .tooltip(tooltip(exact_time))
+                        .child(format_commit_time(commit, &self.now, self.time_format)),
+                )
+            })
+    }
 }
 
 pub(super) fn commit_subject(commit: &Commit) -> Div {
@@ -9155,6 +9392,87 @@ fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_menu_routes_every_action_to_the_chosen_branch_on_a_shared_commit() {
+        use CommitRefKind::*;
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: Default::default(),
+            path_revision: 0,
+        };
+        let mut commit = Commit {
+            oid: "c".repeat(40),
+            parents: vec![],
+            author: String::new(),
+            gravatar: None,
+            subject: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: vec![],
+            is_unpushed: false,
+        };
+        let names = [
+            (Head, "dev", "refs/heads/dev"),
+            (LocalBranch, "main", "refs/heads/main"),
+            (LocalBranch, "feature/a", "refs/heads/feature/a"),
+            (LocalBranch, "origin/dev", "refs/heads/origin/dev"),
+            (RemoteBranch, "origin/dev", "refs/remotes/origin/dev"),
+            (
+                RemoteBranch,
+                "origin/feature/a",
+                "refs/remotes/origin/feature/a",
+            ),
+        ];
+        commit
+            .refs
+            .extend(names.iter().map(|&(kind, name, _)| CommitRef {
+                kind,
+                name: name.into(),
+            }));
+        commit.refs.push(CommitRef {
+            kind: Tag,
+            name: "dev".into(),
+        });
+        for (width, visible) in [(400., 0), (500., 1), (750., 2), (1200., 3)] {
+            let columns = LogColumns::new(px(width), None, Default::default());
+            assert_eq!(columns.badge_slots(), visible);
+            let hidden =
+                HiddenRefs::new(&target, &commit, commit.refs.iter(), columns.badge_slots())
+                    .unwrap();
+            assert_eq!(hidden.len(), commit.refs.len() - visible);
+            for (index, &(_, _, reference)) in names[visible..].iter().enumerate() {
+                let Some(MenuKind::GraphBranch(branch)) = hidden.menu(index) else {
+                    panic!("expected branch menu for {reference}");
+                };
+                assert_eq!(
+                    branch,
+                    GraphBranch::new(target.clone(), commit.oid.clone(), reference.into())
+                );
+                branch.assert_actions(reference);
+                assert_eq!(
+                    GraphBranch::allows_undo(Some(&branch), &commit.refs),
+                    reference == "refs/heads/dev"
+                );
+            }
+            assert!(
+                matches!(hidden.menu(hidden.len() - 1), Some(MenuKind::Commit(oid)) if oid == commit.oid)
+            );
+            assert!(hidden.menu(hidden.len()).is_none());
+        }
+        assert!(HiddenRefs::new(&target, &commit, commit.refs.iter(), commit.refs.len()).is_none());
+        assert!(GraphBranch::allows_undo(None, &commit.refs));
+        let click = OpenHiddenRefs {
+            source: 0,
+            oid: commit.oid.clone(),
+            skip: 3,
+            position: Default::default(),
+        };
+        assert_eq!(click.commit(std::slice::from_ref(&commit)), Some(&commit));
+        commit.oid = "d".repeat(40);
+        assert!(click.commit(&[commit]).is_none());
+        assert!(click.commit(&[]).is_none());
+    }
 
     #[test]
     fn arrow_keys_move_between_working_tree_and_first_commit() {

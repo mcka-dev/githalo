@@ -13,6 +13,108 @@ pub(super) struct Bookmark {
 }
 
 impl Log {
+    // A log opened at a commit starts from its SHA. It is not a checked
+    // branch and must not silently remain an endpoint after the first click.
+    fn branch_scope(&self) -> Option<&str> {
+        self.revision
+            .as_deref()
+            .filter(|s| s.lines().all(|r| r == "HEAD" || r.starts_with("refs/")))
+    }
+
+    fn next_revision(&self, reference: Option<&str>, toggle: bool) -> Option<String> {
+        match reference {
+            Some(name) if toggle => git_history::toggle_log_ref(self.branch_scope(), name),
+            other => other.map(str::to_owned),
+        }
+    }
+
+    fn ref_selected(&self, reference: Option<&str>) -> bool {
+        match reference {
+            Some(name) => self
+                .revision
+                .as_deref()
+                .is_some_and(|refs| refs.lines().any(|r| r == name)),
+            None => self.revision.is_none(),
+        }
+    }
+
+    pub(super) fn visible_refs<'a>(
+        &'a self,
+        commit: &'a Commit,
+    ) -> impl Iterator<Item = &'a git_history::CommitRef> {
+        use git_history::CommitRefKind::*;
+        let scope = self.branch_scope();
+        // Keep the original refs for operations such as Undo at HEAD.
+        commit.refs.iter().filter(move |r| {
+            scope.is_none_or(|refs| {
+                let prefix = match r.kind {
+                    Head | LocalBranch => "refs/heads/",
+                    RemoteBranch => "refs/remotes/",
+                    Tag => "refs/tags/",
+                };
+                refs.lines().any(|name| {
+                    (r.kind == Head && name == "HEAD")
+                        || name.strip_prefix(prefix) == Some(r.name.as_str())
+                })
+            })
+        })
+    }
+
+    pub(super) fn hidden_menu_target(
+        &self,
+        menu: &window_menu::Popup,
+        index: usize,
+    ) -> Option<(Point<Pixels>, Option<String>)> {
+        let selected = self.selected?;
+        if self.selection.len() != 1 || !self.selection.contains(&selected) {
+            return None;
+        }
+        let commit = self.commits.get(selected)?;
+        let (position, badge) = menu.hidden_choice(index, &self.target, &commit.oid)?;
+        self.visible_refs(commit)
+            .any(|r| r == badge)
+            .then(|| (position, branches::GraphBranch::reference(badge)))
+    }
+
+    fn commit_popup(
+        &self,
+        position: Point<Pixels>,
+        reference: Option<String>,
+        mut graph: GraphState,
+        view: Option<&DesktopView>,
+    ) -> Option<window_menu::Popup> {
+        let commit = self.commits.get(self.selected?)?;
+        let context = (graph.count == 1).then(|| {
+            let branch = view
+                .and_then(|v| v.workspace.repo(self.target.id))
+                .map(|r| r.branch.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| tr!(CHERRY_PICK_DIALOG_CURRENT_REPOSITORY).into());
+            let target = reference
+                .map(|r| branches::GraphBranch::new(self.target.clone(), commit.oid.clone(), r));
+            graph.undo &= branches::GraphBranch::allows_undo(target.as_ref(), &commit.refs);
+            window_menu::CommitContext {
+                target,
+                short: history::short_oid(&commit.oid).to_owned(),
+                branch,
+                base: view
+                    .filter(|_| graph.compare_base)
+                    .and_then(|v| v.compare_base.as_ref())
+                    .map(|(_, oid)| history::short_oid(oid).to_owned()),
+            }
+        });
+        Some(window_menu::Popup::for_log_commit(
+            position,
+            Availability {
+                has_commit: true,
+                graph,
+                ..Default::default()
+            },
+            context,
+            view,
+        ))
+    }
+
     pub(super) fn bookmark(&self) -> Bookmark {
         Bookmark {
             anchor: self
@@ -84,6 +186,21 @@ impl Log {
             .iter()
             .map(|&i| self.commits[i].oid.clone())
             .collect()
+    }
+
+    fn clipboard_text(&self, item: Item) -> String {
+        self.selection
+            .iter()
+            .map(|&i| {
+                let commit = &self.commits[i];
+                if item == Item::CopyHash {
+                    commit.oid.as_str()
+                } else {
+                    commit.subject.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub(super) fn pick(&mut self, index: usize, toggle: bool, extend: bool) {
@@ -220,10 +337,7 @@ impl Inspector {
         if log.path.is_some() {
             return;
         }
-        let revision = match reference {
-            Some(name) if toggle => git_history::toggle_log_ref(log.revision.as_deref(), name),
-            other => other.map(str::to_owned),
-        };
+        let revision = log.next_revision(reference, toggle);
         if log.revision != revision {
             log.revision = revision;
             log.limit = 1000;
@@ -236,7 +350,8 @@ impl Inspector {
         div()
             .flex()
             .flex_col()
-            .w(gpui::relative(0.20))
+            .w(gpui::relative(super::LOG_REFS_FRACTION))
+            .flex_shrink_0()
             .min_w_0()
             .border_r_1()
             .border_color(rgb(theme().border))
@@ -257,6 +372,8 @@ impl Inspector {
                             .map(|i| {
                                 let row = div()
                                     .flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .items_center()
                                     .h(px(26.))
                                     .gap(px(4.))
@@ -290,13 +407,7 @@ impl Inspector {
                                         full_name, ref_str, ..
                                     } => (full_name.clone(), Some(ref_str.as_str())),
                                 };
-                                let selected = match name {
-                                    Some(r) => log
-                                        .revision
-                                        .as_ref()
-                                        .is_some_and(|s| s.lines().any(|line| line == r)),
-                                    None => log.revision.is_none(),
-                                };
+                                let selected = log.ref_selected(name);
                                 let name = name.map(str::to_owned);
                                 row.id(("log-ref", i))
                                     .role(Role::ListItem)
@@ -316,7 +427,7 @@ impl Inspector {
                                                 })),
                                         )
                                     })
-                                    .child(elide(label))
+                                    .child(elide(label).flex_1())
                                     .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
                                         v.log_graph_focus.focus(w, cx);
                                         let m = e.modifiers();
@@ -374,6 +485,11 @@ impl Inspector {
                 state.active = true;
                 state.write = view.daily_can_write();
                 state.pick = view.can_start_cherry_pick();
+                state.compare_base = state.count == 1
+                    && view.compare_base.as_ref().is_some_and(|(id, oid)| {
+                        *id == log.target.id
+                            && self.selected_commit().is_some_and(|c| &c.oid != oid)
+                    });
                 state.undo = state.count == 1
                     && self.selected_commit().is_some_and(|c| {
                         !c.parents.is_empty()
@@ -391,23 +507,53 @@ impl Inspector {
         state
     }
 
-    pub(super) fn show_commit_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.selected_commit().is_none() {
+    pub(super) fn show_hidden_refs(
+        &mut self,
+        event: &history::OpenHiddenRefs,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(log) = self.log.as_ref() else { return };
+        let Some(commit) = event.commit(&log.commits) else {
             return;
+        };
+        let Some(hidden) =
+            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), event.skip)
+        else {
+            return;
+        };
+        self.log_graph_focus.focus(w, cx);
+        if log.selection.len() != 1 || !log.selection.contains(&event.source) {
+            self.select_commit(event.source, cx);
         }
         self.popup = None;
-        self.menu = Some(window_menu::Popup::for_log_commit(
-            position,
-            Availability {
-                has_commit: true,
-                graph: self.graph_state(cx),
-                ..Default::default()
-            },
-        ));
+        self.menu = Some(window_menu::Popup::for_hidden_refs(event.position, hidden));
         cx.notify();
     }
 
-    pub(super) fn run_commit_action(&self, item: Item, cx: &mut Context<Self>) {
+    pub(super) fn show_commit_menu(
+        &mut self,
+        position: Point<Pixels>,
+        reference: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(log) = self.log.as_ref() else { return };
+        let owner = self.owner.upgrade();
+        let view = owner.as_ref().map(|o| o.read(cx));
+        let Some(menu) = log.commit_popup(position, reference, self.graph_state(cx), view) else {
+            return;
+        };
+        self.popup = None;
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    pub(super) fn run_graph_action(
+        &self,
+        item: Item,
+        branch: Option<&branches::GraphBranch>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(log) = &self.log else { return };
         let state = Availability {
             has_commit: self.selected_commit().is_some(),
@@ -418,19 +564,7 @@ impl Inspector {
             return;
         }
         if matches!(item, Item::CopyMessage | Item::CopyHash) {
-            let text = log
-                .selection
-                .iter()
-                .map(|&i| {
-                    let c = &log.commits[i];
-                    if item == Item::CopyHash {
-                        c.oid.as_str()
-                    } else {
-                        c.subject.as_str()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = log.clipboard_text(item);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             return;
         }
@@ -447,6 +581,14 @@ impl Inspector {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
+        if item == Item::LogSelectBase {
+            if let Some(commit) = self.selected_commit() {
+                owner.update(cx, |v, _| {
+                    v.compare_base = Some((log.target.id, commit.oid.clone()))
+                });
+            }
+            return;
+        }
         let Some(handle) = owner.read(cx).main_window else {
             return;
         };
@@ -455,7 +597,9 @@ impl Inspector {
                 if v.overlay.is_some() || v.active_worktree() != Some(&log.target) {
                     return;
                 }
-                w.activate_window();
+                if !matches!(item, Item::LogRef(commands::Command::CopyBranch, _)) {
+                    w.activate_window();
+                }
                 if item == Item::LogWorking {
                     v.show_repo_view(Panel::Commit, cx);
                     return;
@@ -465,11 +609,24 @@ impl Inspector {
                 };
                 let oid = commit.oid.clone();
                 match item {
+                    Item::LogRef(action, _) => {
+                        if let Some(target) = branch.filter(|b| b.oid == oid) {
+                            target.run(action, v, w, cx);
+                        }
+                    }
                     Item::LogPick => v.open_batch_cherry_pick_dialog(log.oids(), w, cx),
                     Item::LogRevert => v.open_batch_revert_dialog(log.oids(), w, cx),
                     Item::LogCompare => {
                         let oids = log.oids();
                         v.open_compare_revisions_dialog(oids[1].clone(), oids[0].clone(), w, cx);
+                    }
+                    Item::LogCompareBase => {
+                        if let Some((id, base)) = &v.compare_base
+                            && *id == log.target.id
+                            && *base != oid
+                        {
+                            v.open_compare_revisions_dialog(base.clone(), oid, w, cx);
+                        }
                     }
                     Item::LogReset => v.open_reset_dialog(oid, w, cx),
                     Item::LogRebase => v.open_interactive_rebase_dialog(oid, w, cx),
@@ -477,7 +634,13 @@ impl Inspector {
                         v.open_create_branch_at_dialog(oid, commit.subject.clone(), w, cx)
                     }
                     Item::LogTag => v.open_create_tag_dialog(oid, w, cx),
-                    Item::LogUndo => v.open_undo_commit_dialog(Some(oid), w, cx),
+                    Item::LogUndo => match branch {
+                        Some(target) if target.oid == oid => {
+                            target.run(commands::Command::UndoLastCommit, v, w, cx)
+                        }
+                        Some(_) => {}
+                        None => v.open_undo_commit_dialog(Some(oid), w, cx),
+                    },
                     Item::LogPush => v.prepare_push_up_to(oid, commit.subject.clone(), w, cx),
                     _ => {}
                 }
@@ -512,6 +675,295 @@ mod tests {
                 .collect(),
         );
         log
+    }
+
+    #[test]
+    fn branch_checkboxes_replace_a_commit_endpoint_and_toggle_only_named_refs() {
+        let mut log = fixture(&[]);
+        log.revision = Some("a".repeat(40));
+        let local = "refs/heads/main";
+        let remote = "refs/remotes/origin/main";
+        log.revision = log.next_revision(Some(remote), true);
+        assert_eq!(log.revision.as_deref(), Some(remote));
+        log.revision = log.next_revision(Some(local), true);
+        assert_eq!(
+            log.revision.as_deref(),
+            Some("refs/heads/main\nrefs/remotes/origin/main")
+        );
+        assert_eq!(
+            log.next_revision(Some(local), true).as_deref(),
+            Some(remote)
+        );
+        assert_eq!(
+            log.next_revision(Some(local), false).as_deref(),
+            Some(local)
+        );
+        assert_eq!(log.next_revision(None, false), None);
+    }
+
+    fn shared_tip() -> Log {
+        use git_history::CommitRefKind::*;
+        let mut log = fixture(&["tip"]);
+        Arc::make_mut(&mut log.commits)[0].refs = [
+            (Head, "develop"),
+            (LocalBranch, "main"),
+            (RemoteBranch, "origin/main"),
+            (Tag, "main"),
+        ]
+        .into_iter()
+        .map(|(kind, name)| git_history::CommitRef {
+            kind,
+            name: name.into(),
+        })
+        .collect();
+        log
+    }
+
+    #[test]
+    fn overflow_in_both_windows_rejects_deleted_or_moved_branches_before_refresh() {
+        use crate::ui::overlay::MenuKind;
+        use branches::test_git as git;
+        use commands::Command::{BranchLog, UndoLastCommit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--initial-branch=main"]);
+        git(root, &["config", "user.name", "UI Test"]);
+        git(root, &["config", "user.email", "ui@example.test"]);
+        git(root, &["commit", "--allow-empty", "-m", "parent"]);
+        git(root, &["commit", "--allow-empty", "-m", "tip"]);
+        let local = "refs/heads/origin/topic";
+        let remote = "refs/remotes/origin/topic";
+        for reference in [local, remote] {
+            git(root, &["update-ref", reference, "HEAD"]);
+        }
+        let mut log = fixture(&[]);
+        log.target.root = root.canonicalize().unwrap();
+        log.commits = Arc::new(git_history::recent(root).unwrap());
+        log.pick(0, false, false);
+        let commit = &log.commits[0];
+        assert_eq!(commit.refs[0].name, "main");
+        let hidden =
+            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), 1).unwrap();
+        let overflow = window_menu::Popup::for_hidden_refs(Default::default(), hidden.clone());
+        let graph = GraphState {
+            active: true,
+            count: 1,
+            ..Default::default()
+        };
+        let visible = branches::GraphBranch::new(
+            log.target.clone(),
+            commit.oid.clone(),
+            "refs/heads/main".into(),
+        );
+        assert!(visible.clone().verified(UndoLastCommit).is_some());
+
+        for (index, reference) in [local, remote].into_iter().enumerate() {
+            let Some(MenuKind::GraphBranch(main)) = hidden.menu(index) else {
+                panic!("expected a branch menu");
+            };
+            let (position, choice) = log.hidden_menu_target(&overflow, index).unwrap();
+            let detached = log.commit_popup(position, choice, graph, None).unwrap();
+            detached.assert_branch_actions(&log.target, &commit.oid, reference, false);
+            assert_eq!(
+                main,
+                *detached.branch_for(Item::LogRef(BranchLog, false)).unwrap()
+            );
+            assert!(main.clone().verified(BranchLog).is_some());
+
+            // Leave both windows and the other identically named branch untouched.
+            for change in [
+                ["update-ref", reference, "HEAD^"],
+                ["update-ref", "-d", reference],
+            ] {
+                git(root, &change);
+                for &command in main.commands() {
+                    let other = detached.branch_for(Item::LogRef(command, false)).unwrap();
+                    for target in [&main, other] {
+                        assert!(
+                            target.clone().verified(command).is_none(),
+                            "{reference} {command:?}"
+                        );
+                    }
+                }
+                assert!(visible.clone().verified(BranchLog).is_some());
+                git(root, &["update-ref", reference, "HEAD"]);
+            }
+            // Neither a child ref nor a symbolic alias at the same OID is the original branch.
+            let child = format!("{reference}/child");
+            git(root, &["update-ref", "-d", reference]);
+            git(root, &["update-ref", &child, "HEAD"]);
+            assert!(main.clone().verified(BranchLog).is_none());
+            git(root, &["update-ref", "-d", &child]);
+            git(root, &["symbolic-ref", reference, "refs/heads/main"]);
+            assert!(main.verified(BranchLog).is_none());
+            git(root, &["update-ref", "--no-deref", reference, "HEAD"]);
+        }
+        git(root, &["switch", "origin/topic"]);
+        assert!(visible.clone().verified(BranchLog).is_some());
+        assert!(visible.verified(UndoLastCommit).is_none());
+    }
+
+    #[test]
+    fn overflow_actions_keep_the_chosen_ref_when_labels_on_the_same_commit_reorder() {
+        let mut log = shared_tip();
+        log.pick(0, false, false);
+        let commit = &mut Arc::make_mut(&mut log.commits)[0];
+        commit.parents.push("parent".into());
+        commit.refs.insert(
+            2,
+            git_history::CommitRef {
+                kind: git_history::CommitRefKind::LocalBranch,
+                name: "origin/main".into(),
+            },
+        );
+        let commit = &log.commits[0];
+        let hidden =
+            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), 1).unwrap();
+        let overflow = window_menu::Popup::for_hidden_refs(Default::default(), hidden);
+        let graph = GraphState {
+            count: 1,
+            active: true,
+            undo: true,
+            pick: true,
+            write: true,
+            ..Default::default()
+        };
+        // HEAD stays visible. The same label occurs in two different namespaces.
+        Arc::make_mut(&mut log.commits)[0].refs[1..].reverse();
+        for (index, reference) in [
+            "refs/heads/main",
+            "refs/heads/origin/main",
+            "refs/remotes/origin/main",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (position, choice) = log.hidden_menu_target(&overflow, index).unwrap();
+            let menu = log.commit_popup(position, choice, graph, None).unwrap();
+            menu.assert_branch_actions(&log.target, "tip", reference, false);
+        }
+        let head = log
+            .commit_popup(
+                Default::default(),
+                Some("refs/heads/develop".into()),
+                graph,
+                None,
+            )
+            .unwrap();
+        head.assert_branch_actions(&log.target, "tip", "refs/heads/develop", true);
+        log.revision = Some("refs/heads/develop\nrefs/heads/origin/main".into());
+        assert!(log.hidden_menu_target(&overflow, 2).is_none());
+        assert!(log.hidden_menu_target(&overflow, 1).is_some());
+    }
+
+    #[test]
+    fn overflow_skips_visible_badges_after_filtering_and_keeps_the_clicked_target() {
+        let mut log = shared_tip();
+        log.revision = Some("refs/heads/main\nrefs/remotes/origin/main\nrefs/tags/main".into());
+        let commit = &log.commits[0];
+        let hidden =
+            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), 1).unwrap();
+        assert_eq!(hidden.len(), 2);
+        let position = gpui::point(px(150.), px(35.));
+        let popup = window_menu::Popup::for_hidden_refs(position, hidden);
+        let (anchor, remote) = popup.hidden_choice(0, &log.target, &commit.oid).unwrap();
+        assert_eq!(anchor, position);
+        assert_eq!(
+            branches::GraphBranch::reference(remote).as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        let (_, tag) = popup.hidden_choice(1, &log.target, &commit.oid).unwrap();
+        assert_eq!(tag.kind, git_history::CommitRefKind::Tag);
+        assert!(popup.hidden_choice(2, &log.target, &commit.oid).is_none());
+        assert!(popup.hidden_choice(0, &log.target, "another").is_none());
+        let mut moved = log.target.clone();
+        moved.path_revision += 1;
+        assert!(popup.hidden_choice(0, &moved, &commit.oid).is_none());
+    }
+
+    #[test]
+    fn unchecking_last_branch_selects_all_branches_and_restores_every_label() {
+        let mut log = shared_tip();
+        let main = Some("refs/heads/main");
+        log.revision = log.next_revision(main, true);
+        assert!(log.ref_selected(main));
+        assert!(!log.ref_selected(None));
+        assert_eq!(log.visible_refs(&log.commits[0]).count(), 1);
+
+        log.revision = log.next_revision(main, true);
+        assert!(log.ref_selected(None));
+        assert!(!log.ref_selected(main));
+        assert!(!log.ref_selected(Some("HEAD")));
+        let tip = &log.commits[0];
+        assert!(log.visible_refs(tip).eq(&tip.refs));
+    }
+
+    #[test]
+    fn shared_tip_shows_only_checked_branch_and_tag_labels() {
+        use git_history::CommitRefKind::*;
+        let mut log = shared_tip();
+        let kinds = |l: &Log| {
+            l.visible_refs(&l.commits[0])
+                .map(|r| r.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&log), [Head, LocalBranch, RemoteBranch, Tag]);
+        log.revision = Some("refs/heads/main".into());
+        assert_eq!(kinds(&log), [LocalBranch]);
+        log.revision = Some("refs/remotes/origin/main\nrefs/tags/main".into());
+        assert_eq!(kinds(&log), [RemoteBranch, Tag]);
+        for head in ["HEAD", "refs/heads/develop"] {
+            log.revision = Some(head.into());
+            assert_eq!(kinds(&log), [Head]);
+        }
+        log.revision = Some("refs/heads/another".into());
+        assert!(kinds(&log).is_empty());
+        assert_eq!(log.commits[0].refs.len(), 4);
+    }
+
+    #[test]
+    fn unchecking_a_branch_removes_only_its_label_from_a_shared_commit() {
+        let mut log = fixture(&["shared"]);
+        Arc::make_mut(&mut log.commits)[0].refs = ["main", "topic", "topic-fix"]
+            .into_iter()
+            .map(|name| git_history::CommitRef {
+                kind: git_history::CommitRefKind::LocalBranch,
+                name: name.into(),
+            })
+            .collect();
+        let toggle = |log: &mut Log, name: &str| {
+            log.revision = log.next_revision(Some(name), true);
+        };
+        let labels = |log: &Log| {
+            log.visible_refs(&log.commits[0])
+                .map(|r| r.name.clone())
+                .collect::<Vec<_>>()
+        };
+        toggle(&mut log, "refs/heads/main");
+        toggle(&mut log, "refs/heads/topic");
+        toggle(&mut log, "refs/heads/topic-fix");
+        assert_eq!(labels(&log), ["main", "topic", "topic-fix"]);
+        toggle(&mut log, "refs/heads/topic");
+        assert_eq!(labels(&log), ["main", "topic-fix"]);
+        toggle(&mut log, "refs/heads/topic-fix");
+        assert_eq!(labels(&log), ["main"]);
+        toggle(&mut log, "refs/heads/topic");
+        assert_eq!(labels(&log), ["main", "topic"]);
+    }
+
+    #[test]
+    fn copy_hash_keeps_full_ids_in_graph_order() {
+        let tip = "a".repeat(40);
+        let parent = "b".repeat(40);
+        let mut log = fixture(&[&tip, &parent]);
+        log.pick(1, false, false);
+        assert_eq!(log.clipboard_text(Item::CopyHash), parent);
+        log.pick(0, true, false);
+        assert_eq!(
+            log.clipboard_text(Item::CopyHash),
+            format!("{tip}\n{parent}")
+        );
     }
 
     #[test]

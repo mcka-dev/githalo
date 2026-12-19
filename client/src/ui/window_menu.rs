@@ -132,8 +132,12 @@ pub(super) enum Item {
     LogReset,
     LogRebase,
     LogCompare,
+    LogSelectBase,
+    LogCompareBase,
     LogUndo,
     LogPush,
+    LogRef(commands::Command, bool),
+    HiddenRef(usize),
     Changed(FileAction),
     Previous,
     Next,
@@ -156,10 +160,17 @@ impl Item {
     pub(super) fn enabled(self, availability: Availability) -> bool {
         match self {
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
+            LogRef(_, enabled) => {
+                enabled && availability.graph.active && availability.graph.count == 1
+            }
             CopyHash | CopyMessage => availability.has_commit,
             LogAt => availability.graph.count == 1,
             LogWorking => availability.graph.active,
             LogCompare => availability.graph.active && availability.graph.count == 2,
+            LogSelectBase => availability.graph.active && availability.graph.count == 1,
+            LogCompareBase => {
+                availability.graph.compare_base && LogSelectBase.enabled(availability)
+            }
             LogPick | LogRevert => {
                 availability.graph.pick
                     && availability.graph.count > 0
@@ -222,12 +233,15 @@ impl Item {
                 "Ctrl+R",
             ),
             LogRebase => (tr!(CHERRY_PICK_DIALOG_INTERACTIVE_REBASE_HERE_ACTION), ""),
+            LogSelectBase | LogCompareBase => (tr!(DIALOG_COMPARE_REVISIONS), ""),
             LogCompare => (
                 tr!(CHERRY_PICK_DIALOG_COMPARE_SELECTED_2_COMMITS_ACTION),
                 "",
             ),
             LogUndo => (tr!(CHERRY_PICK_DIALOG_UNDO_COMMIT_ACTION), ""),
             LogPush => (tr!(CHERRY_PICK_DIALOG_PUSH_UP_HERE_ACTION), ""),
+            LogRef(action, _) => (action.label(), ""),
+            HiddenRef(_) => (tr!(BRANCH_MENU_BRANCHES_TAGS), ""),
             FindCommit => (tr!(MENU_SEARCH_COMMIT_LOG_ACTION), ""),
             Changed(FileAction::NewTab) => (tr!(CHANGE_SHOW_DIFF_NEW_TAB), "Ctrl+D"),
             Changed(action) => action.caption(),
@@ -258,22 +272,98 @@ pub(super) struct Run(pub(super) Item);
 #[action(no_json)]
 struct Open(usize);
 
+pub(super) struct CommitContext {
+    pub(super) target: Option<branches::GraphBranch>,
+    pub(super) short: String,
+    pub(super) branch: String,
+    pub(super) base: Option<String>,
+}
+
+impl CommitContext {
+    fn label(&self, item: Item, default: &'static str) -> gpui::SharedString {
+        let short = &self.short;
+        match item {
+            LogRef(action, _) if let Some(target) = &self.target => target.label(action).into(),
+            CopyHash => tr_format!(CherryPickDialogCopyCommitHash, short).into(),
+            LogSelectBase => tr_format!(CherryPickDialogSelectCompare, short).into(),
+            LogCompareBase if let Some(from_short) = &self.base => {
+                tr_format!(CherryPickDialogCompareAction, from_short).into()
+            }
+            _ => default.into(),
+        }
+    }
+
+    fn subtitle(&self, item: Item) -> Option<String> {
+        let short = &self.short;
+        Some(match item {
+            LogRef(commands::Command::BranchLog, _) => self.target.as_ref()?.name().to_owned(),
+            LogPick => tr_format!(
+                CherryPickDialogApplyOnto,
+                short,
+                target_branch = self.branch
+            ),
+            LogRevert => tr_format!(CherryPickDialogCreateNewCommitReverting, short),
+            LogPush => tr_format!(CherryPickDialogAdvanceRemoteBranch, short),
+            LogRebase => tr!(CHERRY_PICK_DIALOG_REORDER_SQUASH_FIXUP_REWORD_OR_DROP_COMMITS).into(),
+            LogUndo => tr!(CHERRY_PICK_DIALOG_SOFT_RESET_PARENT_KEEP_CHANGES_STAGED).into(),
+            LogCompareBase => format!("{} → {short}", self.base.as_ref()?),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Popup {
     scroll: gpui::ScrollHandle,
     pub(super) section: Option<usize>,
     position: Point<Pixels>,
-    items: &'static [Item],
+    items: Rc<[Item]>,
+    commit: Option<Rc<CommitContext>>,
+    hidden: Option<Rc<history::HiddenRefs>>,
     selected: Option<usize>,
 }
 
 impl Popup {
+    #[cfg(test)]
+    pub(super) fn assert_branch_actions(
+        &self,
+        repo: &githalo::worktree::WorktreeTarget,
+        oid: &str,
+        reference: &str,
+        undo: bool,
+    ) {
+        let expected = branches::GraphBranch::new(repo.clone(), oid.into(), reference.into());
+        let mut commands = Vec::new();
+        for &item in self.items.iter() {
+            if let LogRef(command, _) = item {
+                let target = self.branch_for(item).unwrap();
+                assert_eq!(target, &expected, "{command:?}");
+                commands.push(command);
+            } else if item == LogUndo {
+                assert_eq!(self.branch_for(item), Some(&expected));
+            } else {
+                assert!(self.branch_for(item).is_none());
+            }
+        }
+        assert_eq!(commands, expected.commands());
+        self.items
+            .iter()
+            .find_map(|&item| self.branch_for(item))
+            .unwrap()
+            .assert_actions(reference);
+        assert!(!self.items.contains(&LogAt));
+        assert!(!self.items.contains(&LogPush));
+        assert_eq!(self.items.contains(&LogUndo), undo);
+    }
+
     fn for_section(kind: WindowKind, section: usize) -> Self {
         Self {
             scroll: Default::default(),
             section: Some(section),
             position: Default::default(),
-            items: sections(kind)[section].1,
+            items: sections(kind)[section].1.into(),
+            hidden: None,
+            commit: None,
             selected: None,
         }
     }
@@ -288,7 +378,9 @@ impl Popup {
             scroll: Default::default(),
             section: None,
             position,
-            items,
+            items: items.into(),
+            hidden: None,
+            commit: None,
             selected: None,
         }
     }
@@ -298,14 +390,21 @@ impl Popup {
             scroll: Default::default(),
             section: None,
             position,
-            items: &[
+            items: Rc::new([
                 TakeLeft, TakeRight, Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Save,
-            ],
+            ]),
+            hidden: None,
+            commit: None,
             selected: None,
         }
     }
 
-    pub(super) fn for_log_commit(position: Point<Pixels>, availability: Availability) -> Self {
+    pub(super) fn for_log_commit(
+        position: Point<Pixels>,
+        availability: Availability,
+        commit: Option<CommitContext>,
+        owner: Option<&DesktopView>,
+    ) -> Self {
         const RULE: Item = Changed(FileAction::Rule);
         let items: &'static [Item] = if availability.graph.count > 1 {
             &[
@@ -331,17 +430,64 @@ impl Popup {
                 LogBranch,
                 LogTag,
                 RULE,
+                LogSelectBase,
+                LogCompareBase,
+                RULE,
                 CopyHash,
                 CopyMessage,
             ]
         };
+        let branch = commit.as_ref().and_then(|c| c.target.as_ref());
+        let actions = branch.into_iter().flat_map(|target| {
+            target.commands().iter().map(move |&action| {
+                LogRef(action, owner.is_some_and(|v| target.enabled(action, v)))
+            })
+        });
+        let items: Rc<[Item]> = actions
+            .chain(items.iter().copied().filter(|item| match item {
+                LogAt | LogPush => branch.is_none(),
+                LogUndo => availability.graph.undo,
+                LogCompareBase => availability.graph.compare_base,
+                _ => true,
+            }))
+            .collect();
         Self {
             scroll: Default::default(),
             section: None,
             position,
-            items,
             selected: items.iter().position(|i| i.enabled(availability)),
+            items,
+            hidden: None,
+            commit: commit.map(Rc::new),
         }
+    }
+
+    pub(super) fn for_hidden_refs(
+        position: Point<Pixels>,
+        hidden: Rc<history::HiddenRefs>,
+    ) -> Self {
+        Self {
+            scroll: Default::default(),
+            section: None,
+            position,
+            items: (0..hidden.len()).map(HiddenRef).collect(),
+            hidden: Some(hidden),
+            commit: None,
+            selected: Some(0),
+        }
+    }
+
+    pub(super) fn hidden_choice(
+        &self,
+        index: usize,
+        target: &githalo::worktree::WorktreeTarget,
+        oid: &str,
+    ) -> Option<(Point<Pixels>, &githalo::history::CommitRef)> {
+        let hidden = self.hidden.as_ref()?;
+        if target != &hidden.target || oid != hidden.oid {
+            return None;
+        }
+        Some((self.position, hidden.choice(index)?))
     }
 
     pub(super) fn for_log_file(position: Point<Pixels>, state: FileState) -> Self {
@@ -358,9 +504,24 @@ impl Popup {
             scroll: Default::default(),
             section: None,
             position,
-            items: &ITEMS,
+            items: Rc::new(ITEMS),
+            hidden: None,
+            commit: None,
             selected: FileAction::MENU.iter().position(|a| a.enabled(state)),
         }
+    }
+
+    pub(super) fn branch_for(&self, item: Item) -> Option<&branches::GraphBranch> {
+        let branch = self.commit.as_ref()?.target.as_ref()?;
+        match item {
+            LogRef(action, _) if branch.commands().contains(&action) => Some(branch),
+            LogUndo if self.items.contains(&LogUndo) => Some(branch),
+            _ => None,
+        }
+    }
+
+    fn owns_items(&self, items: &Rc<[Item]>) -> bool {
+        Rc::ptr_eq(&self.items, items)
     }
 
     fn step(&mut self, forward: bool, availability: Availability) {
@@ -448,15 +609,15 @@ fn file_bindings() -> Vec<KeyBinding> {
 
 pub(super) trait MenuHost: Sized + 'static {
     fn active_menu(&mut self) -> &mut Option<Popup>;
-    fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>);
+    fn run_item(&mut self, item: Item, menu: Option<Popup>, w: &mut Window, cx: &mut Context<Self>);
     fn execute(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
-        *self.active_menu() = None;
+        let menu = self.active_menu().take();
         cx.notify();
         match item {
             Minimize => w.minimize_window(),
             Maximize => w.zoom_window(),
             Fullscreen => w.toggle_fullscreen(),
-            _ => self.run_item(item, w, cx),
+            _ => self.run_item(item, menu, w, cx),
         }
     }
 }
@@ -580,6 +741,7 @@ pub(super) struct GraphState {
     pub(super) pick: bool,
     pub(super) write: bool,
     pub(super) undo: bool,
+    pub(super) compare_base: bool,
     pub(super) batch_merge: bool,
 }
 
@@ -681,7 +843,13 @@ pub(super) fn with_menu<T: MenuHost>(
         let files = matches!(popup.items.first(), Some(Changed(_)));
         (
             overlay::cursor_menu(popup.position),
-            if files { 368. } else { 288. },
+            if files {
+                368.
+            } else if popup.commit.is_some() || popup.hidden.is_some() {
+                MENU_WIDTH
+            } else {
+                288.
+            },
             px(0.),
         )
     };
@@ -705,6 +873,7 @@ pub(super) fn with_menu<T: MenuHost>(
             LogRevert if count > 1 => {
                 tr_format!(CherryPickDialogRevertSelectedCommitsAction, count).into()
             }
+            _ if let Some(commit) = &popup.commit => commit.label(item, name),
             _ => name.into(),
         };
         let id = ("window-command", offset);
@@ -712,23 +881,53 @@ pub(super) fn with_menu<T: MenuHost>(
             menu = menu.child(commands::disabled_item(id, name, hint, false));
             continue;
         }
-        menu = menu.child(
-            shortcut_row(id, name, hint, false)
-                .when(popup.selected == Some(offset), |s| {
-                    s.bg(rgb(theme().active))
-                })
-                .on_mouse_move(cx.listener(move |view, _, _, cx| {
-                    if let Some(menu) = view.active_menu()
-                        && menu.selected != Some(offset)
-                    {
-                        menu.selected = Some(offset);
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |v, _, w, cx| {
+        let row = if let (HiddenRef(index), Some(hidden)) = (item, &popup.hidden) {
+            let source = popup.items.clone();
+            hidden.row(index).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, w, cx| {
                     cx.stop_propagation();
+                    if v.active_menu()
+                        .as_ref()
+                        .is_some_and(|menu| menu.owns_items(&source))
+                    {
+                        v.execute(item, w, cx);
+                    }
+                }),
+            )
+        } else if let Some(commit) = &popup.commit
+            && hint.is_empty()
+        {
+            overlay::menu_item_row(id, name, false, commit.subtitle(item))
+        } else {
+            shortcut_row(id, name, hint, false)
+        };
+        // Two branches on the same commit can have identical menu entries.
+        // A late click from a dismissed popup must not use the new popup's target.
+        let source = popup.items.clone();
+        let hover_source = source.clone();
+        menu = menu.child(
+            row.when(popup.selected == Some(offset), |s| {
+                s.bg(rgb(theme().active))
+            })
+            .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                if let Some(menu) = view.active_menu()
+                    && menu.owns_items(&hover_source)
+                    && menu.selected != Some(offset)
+                {
+                    menu.selected = Some(offset);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
+                if v.active_menu()
+                    .as_ref()
+                    .is_some_and(|menu| menu.owns_items(&source))
+                {
                     v.execute(item, w, cx);
-                })),
+                }
+            })),
         );
     }
     let mut backdrop = div().absolute().inset_0().top(top).occlude();
@@ -818,8 +1017,219 @@ mod tests {
         assert!(LogCompare.enabled(a) && LogPick.enabled(a));
         a.graph.batch_merge = true;
         assert!(!LogPick.enabled(a) && !LogRevert.enabled(a));
-        let menu = Popup::for_log_commit(Default::default(), a);
+        let menu = Popup::for_log_commit(Default::default(), a, None, None);
         assert_eq!(menu.items[menu.selected.unwrap()], LogCompare);
+    }
+
+    #[test]
+    fn graph_menu_distinguishes_the_commit_from_local_and_remote_badges() {
+        use commands::Command::{
+            BranchDelete, BranchLog, BranchPush, BranchPushTo, BranchRename, Checkout,
+        };
+        use githalo::history::{CommitRef, CommitRefKind::*};
+        use githalo::worktree::{WorktreeId, WorktreeTarget};
+
+        let badge = |kind, name: &str| {
+            branches::GraphBranch::reference(&CommitRef {
+                kind,
+                name: name.into(),
+            })
+        };
+        assert_eq!(badge(Head, "develop"), badge(LocalBranch, "develop"));
+        assert_eq!(badge(Head, "HEAD"), None);
+        assert_eq!(badge(Tag, "develop"), None);
+        let mut a = Availability::default();
+        a.graph.active = true;
+        a.graph.count = 1;
+        let menu = |reference: Option<String>| {
+            let info = CommitContext {
+                short: "12345678".into(),
+                branch: "develop".into(),
+                base: None,
+                target: reference.map(|r| {
+                    branches::GraphBranch::new(
+                        WorktreeTarget {
+                            id: WorktreeId::new(1).unwrap(),
+                            root: Default::default(),
+                            path_revision: 0,
+                        },
+                        "1".repeat(40),
+                        r,
+                    )
+                }),
+            };
+            Popup::for_log_commit(Default::default(), a, Some(info), None)
+        };
+        let commit = menu(None);
+        assert!(commit.items.contains(&LogPush));
+        assert!(!commit.items.iter().any(|i| matches!(i, LogRef(..))));
+        let local = menu(badge(Head, "develop"));
+        let remote = menu(badge(RemoteBranch, "origin/develop"));
+        let has = |m: &Popup, cmd| {
+            m.items
+                .iter()
+                .any(|i| matches!(i, LogRef(c, _) if *c == cmd))
+        };
+        for m in [&local, &remote] {
+            assert!(has(m, BranchLog) && has(m, Checkout) && has(m, BranchDelete));
+            assert!(!m.items.contains(&LogPush));
+            assert!(m.items.contains(&LogPick) && m.items.contains(&CopyHash));
+        }
+        for cmd in [BranchPush, BranchPushTo, BranchRename] {
+            assert!(has(&local, cmd));
+            assert!(!has(&remote, cmd));
+        }
+        assert_eq!(
+            remote.branch_for(LogRef(BranchLog, false)).unwrap().name(),
+            "origin/develop"
+        );
+    }
+
+    #[test]
+    fn overflow_keyboard_navigation_reaches_the_last_hidden_branch() {
+        use githalo::history::{Commit, CommitRef, CommitRefKind};
+        use githalo::worktree::{WorktreeId, WorktreeTarget};
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: Default::default(),
+            path_revision: 0,
+        };
+        let commit = Commit {
+            oid: "b".repeat(40),
+            parents: vec![],
+            author: String::new(),
+            subject: String::new(),
+            date: String::new(),
+            gravatar: None,
+            timestamp: None,
+            refs: (0..100)
+                .map(|i| CommitRef {
+                    kind: CommitRefKind::LocalBranch,
+                    name: format!("feature/{i}"),
+                })
+                .collect(),
+            is_unpushed: false,
+        };
+        let hidden = history::HiddenRefs::new(&target, &commit, commit.refs.iter(), 3).unwrap();
+        let mut popup = Popup::for_hidden_refs(Default::default(), hidden);
+        assert_eq!(popup.items.len(), 97);
+        assert_eq!(popup.selected, Some(0));
+        popup.step(false, Availability::default());
+        let HiddenRef(index) = popup.items[popup.selected.unwrap()] else {
+            panic!("expected overflow choice")
+        };
+        let (_, badge) = popup.hidden_choice(index, &target, &commit.oid).unwrap();
+        assert_eq!(badge.name, "feature/99");
+        popup.step(true, Availability::default());
+        assert_eq!(popup.selected, Some(0));
+    }
+
+    #[test]
+    fn shared_commit_routes_each_badge_menu_to_its_own_full_ref() {
+        use githalo::history::{Commit, CommitRef, CommitRefKind::*};
+        use githalo::worktree::{WorktreeId, WorktreeTarget};
+        use std::cell::RefCell;
+
+        let repo = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: Default::default(),
+            path_revision: 0,
+        };
+        // The last two labels look identical but live in different namespaces.
+        let commit = Commit {
+            oid: "a".repeat(40),
+            parents: vec![],
+            author: "Alice".into(),
+            gravatar: None,
+            subject: "shared tip".into(),
+            date: "2026-01-01".into(),
+            timestamp: None,
+            refs: [
+                (Head, "dev"),
+                (LocalBranch, "origin/dev"),
+                (RemoteBranch, "origin/dev"),
+            ]
+            .into_iter()
+            .map(|(kind, name)| CommitRef {
+                kind,
+                name: name.into(),
+            })
+            .collect(),
+            is_unpushed: false,
+        };
+        let mut a = Availability::default();
+        a.graph.active = true;
+        a.graph.count = 1;
+        let menus = RefCell::new(Vec::new());
+        let columns = history::LogColumns::new(px(1200.), None, Default::default());
+        let _row = columns.row(
+            &commit,
+            0,
+            true,
+            commit.refs.iter(),
+            |badge, reference| {
+                let context = CommitContext {
+                    short: history::short_oid(&commit.oid).to_owned(),
+                    branch: "dev".into(),
+                    base: None,
+                    target: Some(branches::GraphBranch::new(
+                        repo.clone(),
+                        commit.oid.clone(),
+                        reference,
+                    )),
+                };
+                menus.borrow_mut().push(Popup::for_log_commit(
+                    Default::default(),
+                    a,
+                    Some(context),
+                    None,
+                ));
+                badge
+            },
+            |_, _, _| {},
+        );
+        let menus = menus.into_inner();
+        let expected = [
+            "refs/heads/dev",
+            "refs/heads/origin/dev",
+            "refs/remotes/origin/dev",
+        ];
+        assert_eq!(menus.len(), expected.len());
+        for (menu, reference) in menus.iter().zip(expected) {
+            menu.assert_branch_actions(&repo, &commit.oid, reference, false);
+        }
+        assert!(menus[0].clone().owns_items(&menus[0].items));
+        assert!(!menus[1].owns_items(&menus[0].items));
+        assert!(!menus[2].owns_items(&menus[1].items));
+    }
+
+    #[test]
+    fn single_commit_menu_identifies_target_and_available_comparison() {
+        let info = CommitContext {
+            target: None,
+            short: history::short_oid("34bd1c22174e1be2dd2d5fed98bf9f1f56a7e719").into(),
+            branch: "develop".into(),
+            base: Some("01234567".into()),
+        };
+        assert!(info.label(CopyHash, "").contains("34bd1c22"));
+        assert!(info.label(LogSelectBase, "").contains("34bd1c22"));
+        assert!(info.label(LogCompareBase, "").contains("01234567"));
+        for item in [LogPick, LogRevert, LogPush] {
+            assert!(info.subtitle(item).unwrap().contains("34bd1c22"));
+        }
+        let mut a = Availability::default();
+        a.graph.active = true;
+        a.graph.count = 1;
+        let menu = Popup::for_log_commit(Default::default(), a, None, None);
+        assert!(menu.items.contains(&LogSelectBase));
+        assert!(!menu.items.contains(&LogCompareBase));
+        assert!(!menu.items.contains(&LogUndo));
+        a.graph.compare_base = true;
+        let menu = Popup::for_log_commit(Default::default(), a, Some(info), None);
+        assert!(menu.items.contains(&LogCompareBase));
+        assert!(LogCompareBase.enabled(a));
+        a.graph.count = 2;
+        assert!(!LogSelectBase.enabled(a) && !LogCompareBase.enabled(a));
     }
 
     #[test]

@@ -426,7 +426,13 @@ impl MenuHost for IndexWindow {
     fn active_menu(&mut self) -> &mut Option<window_menu::Popup> {
         &mut self.menu
     }
-    fn run_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+    fn run_item(
+        &mut self,
+        item: Item,
+        _menu: Option<window_menu::Popup>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self
             .editors
             .iter()
