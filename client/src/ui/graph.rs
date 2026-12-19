@@ -25,6 +25,7 @@ const INSET: f32 = 8.;
 
 pub(super) struct Graph {
     rows: Vec<GraphRow>,
+    working_tree_edge: Option<LaneColor>,
     pub width: f32,
 }
 
@@ -55,10 +56,23 @@ impl LaneColor {
 
 impl Graph {
     pub(super) fn from_commits(commits: &[Commit]) -> Self {
+        Self::commit_graph(commits, None)
+    }
+
+    pub(super) fn with_working_tree(commits: &[Commit]) -> Self {
+        // A branch filter may exclude HEAD or put another branch first.
+        let head = commits
+            .iter()
+            .find(|c| c.refs.iter().any(|r| r.kind == CommitRefKind::Head));
+        Self::commit_graph(commits, head)
+    }
+
+    fn commit_graph(commits: &[Commit], head: Option<&Commit>) -> Self {
         Self::from_rows(
             commits
                 .iter()
                 .map(|commit| (commit, commit.parents.as_slice())),
+            head,
         )
     }
 
@@ -67,12 +81,24 @@ impl Graph {
             entries
                 .iter()
                 .map(|entry| (&entry.commit, entry.graph_parents.as_slice())),
+            None,
         )
     }
 
-    fn from_rows<'a>(rows: impl Iterator<Item = (&'a Commit, &'a [String])>) -> Self {
+    fn from_rows<'a>(
+        rows: impl Iterator<Item = (&'a Commit, &'a [String])>,
+        head: Option<&'a Commit>,
+    ) -> Self {
         let mut lanes: Vec<Option<(&str, LaneColor)>> = Vec::new();
         let mut sequence = (0..COLOR_COUNT).cycle();
+        let working_tree_edge = head.map(|head| {
+            let color = LaneColor {
+                index: sequence.next().unwrap(),
+                is_unpushed: head.is_unpushed,
+            };
+            lanes.push(Some((head.oid.as_str(), color)));
+            color
+        });
         let mut width = 1;
         let rows = rows
             .map(|(commit, parents)| {
@@ -140,6 +166,7 @@ impl Graph {
             .collect();
         Self {
             rows,
+            working_tree_edge,
             width: INSET * 2. + (width - 1) as f32 * SPACING,
         }
     }
@@ -364,6 +391,38 @@ impl BranchSpriteBudget {
     }
 }
 
+pub(super) fn working_tree_cell(
+    graph: Option<&Graph>,
+    width: f32,
+    dirty: bool,
+) -> impl IntoElement + use<> {
+    let edge = graph.and_then(|g| g.working_tree_edge);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let t = theme();
+            let stroke = LaneStroke::new(window.scale_factor());
+            let x = stroke.center(bounds.left() + px(INSET));
+            let mid = bounds.center().y;
+            if let Some(color) = edge {
+                stroke.paint_vertical(
+                    window,
+                    x,
+                    mid,
+                    stroke.snap(bounds.bottom()),
+                    color.resolve(t),
+                );
+            }
+            let color = if dirty { t.error } else { t.success };
+            dot(window, point(x, mid), px(10.), rgb(color).into());
+            dot(window, point(x, mid), px(6.5), rgb(t.panel).into());
+        },
+    )
+    .w(px(width))
+    .h_full()
+    .flex_shrink_0()
+}
+
 pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -426,6 +485,38 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_tree_connects_only_to_visible_head_even_when_another_branch_is_first() {
+        let mut commits = ["other", "head"].map(|oid| Commit {
+            oid: oid.into(),
+            parents: vec!["base".into()],
+            subject: String::new(),
+            author: String::new(),
+            gravatar: None,
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+            is_unpushed: oid == "head",
+        });
+        commits[1].refs.push(githalo::workspace::CommitRef {
+            name: "develop".into(),
+            kind: CommitRefKind::Head,
+        });
+        let graph = Graph::with_working_tree(&commits);
+        assert!(graph.working_tree_edge.unwrap().is_unpushed);
+        assert_ne!(graph.rows[0].node, 0);
+        assert_eq!(graph.rows[0].through[0].0, 0);
+        assert_eq!(graph.rows[1].node, 0);
+        assert!(graph.rows[1].incoming.unwrap().is_unpushed);
+
+        let filtered = Graph::with_working_tree(&commits[..1]);
+        assert!(filtered.working_tree_edge.is_none());
+        assert!(filtered.rows[0].incoming.is_none());
+        let journal = Graph::from_commits(&commits[1..]);
+        assert!(journal.working_tree_edge.is_none());
+        assert!(journal.rows[0].incoming.is_none());
+    }
 
     #[test]
     fn unpushed_edge_keeps_its_color_until_the_published_parent() {

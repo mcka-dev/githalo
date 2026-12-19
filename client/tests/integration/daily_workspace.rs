@@ -145,6 +145,16 @@ impl Case {
                     .is_some_and(|d| d.file.path == Path::new(path))
         });
     }
+    fn view_graph_commit(&mut self) {
+        self.wait(|w| !w.history_loading && !w.commits.is_empty());
+        let oid = self.ws.commits.last().unwrap().oid.clone();
+        self.ws.dispatch(Action::SelectCommit(oid.clone()));
+        self.ws.dispatch(Action::ShowPanel(Panel::Repositories));
+        self.wait(|w| w.selected_commit.as_ref() == Some(&oid) && !w.changes_loading);
+        let path = self.ws.changes.first().unwrap().path.clone();
+        self.ws.dispatch(Action::SelectFile(path));
+        self.wait(|w| !w.diff_loading && w.diff.is_some());
+    }
     fn remote_review(&mut self, id: WorktreeId, kind: RemoteOperation) -> u64 {
         let target = self.ws.repo(id).unwrap().target.clone();
         self.action(DailyAction::PrepareRemote {
@@ -537,6 +547,111 @@ fn checked_commit_prepare_and_quick_commit_respect_merged_inclusion_and_preserve
     assert_eq!(
         git(&path, &["diff", "--cached", "--name-only"]),
         "excluded.txt"
+    );
+}
+
+#[test]
+fn graph_round_trip_preserves_the_selected_file_side_and_diff() {
+    let mut case = Case::new();
+    let (_, root) = case.add("graph");
+    let file = "src/main.rs";
+    fs::write(root.join("README.md"), "another staged file\n").unwrap();
+    fs::write(root.join(file), "index version\n").unwrap();
+    git(&root, &["add", "README.md", file]);
+    fs::write(root.join("README.md"), "another working file\n").unwrap();
+    fs::write(root.join(file), "working version\n").unwrap();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+
+    for (side, expected) in [
+        (DiffSide::Staged, "+index version"),
+        (DiffSide::Unstaged, "+working version"),
+    ] {
+        case.open_file(side, file);
+        let before = case.ws.daily.diff.clone().unwrap();
+        assert!(before.text.contains(expected));
+        case.view_graph_commit();
+        case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+        assert_eq!(case.ws.daily.selection, Some((side, file.into())));
+        assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &before));
+        assert!(case.ws.daily.diff.is_none());
+        case.wait(|w| !w.daily.changes_loading && !w.daily.diff_loading);
+        assert_eq!(case.ws.daily.selection, Some((side, file.into())));
+        assert!(Arc::ptr_eq(case.ws.daily.diff.as_ref().unwrap(), &before));
+    }
+}
+
+#[test]
+fn graph_round_trip_keeps_pending_preview_and_revalidates_external_edits() {
+    let mut case = Case::new();
+    let (_, root) = case.add("pending");
+    let file = "src/main.rs";
+    let side = DiffSide::Unstaged;
+    fs::write(root.join(file), "first edit\n").unwrap();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    case.open_file(side, file);
+    case.wait(|w| !w.history_loading && !w.commits.is_empty());
+    let before = case.ws.daily.diff.clone().unwrap();
+    case.action(DailyAction::ReloadChanges);
+    case.wait(|w| w.daily.diff_loading);
+    case.view_graph_commit();
+    fs::write(root.join(file), "new edit\n").unwrap();
+    case.action(DailyAction::ReloadChanges);
+    case.wait(|w| !w.daily.changes_loading);
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &before));
+    assert!(case.ws.daily.diff.is_none());
+    case.wait(|w| !w.daily.changes_loading && !w.daily.diff_loading);
+    assert_eq!(case.ws.daily.selection, Some((side, file.into())));
+    assert!(
+        case.ws
+            .daily
+            .diff
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("+new edit")
+    );
+
+    case.view_graph_commit();
+    git(&root, &["restore", "--", file]);
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| !w.daily.changes_loading && !w.daily.diff_loading);
+    assert!(case.ws.daily.selection.is_none());
+    assert!(case.ws.daily.display_diff().is_none());
+}
+
+#[test]
+fn graph_round_trip_restarts_an_unfinished_first_diff_for_the_selected_file() {
+    let mut case = Case::new();
+    let (_, root) = case.add("first-read");
+    let file = "src/main.rs";
+    fs::write(root.join("README.md"), "other file\n").unwrap();
+    fs::write(root.join(file), "selected file\n").unwrap();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| !w.daily.changes_loading && !w.history_loading && !w.commits.is_empty());
+    case.action(DailyAction::OpenChange {
+        snapshot: case.ws.daily.changes.clone().unwrap(),
+        side: DiffSide::Unstaged,
+        path: file.into(),
+    });
+    assert!(case.ws.daily.diff_loading);
+    case.view_graph_commit();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| !w.daily.changes_loading && !w.daily.diff_loading);
+    assert_eq!(
+        case.ws.daily.selection,
+        Some((DiffSide::Unstaged, file.into()))
+    );
+    assert!(
+        case.ws
+            .daily
+            .diff
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("+selected file")
     );
 }
 

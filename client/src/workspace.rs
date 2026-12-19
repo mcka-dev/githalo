@@ -1064,7 +1064,7 @@ impl Workspace {
                     self.cancel_cherry_pick_preview();
                     self.cancel_repo_op_preview();
                     if self.panel == Panel::Commit {
-                        self.daily.cancel_diff();
+                        self.daily.suspend_diff();
                     }
                     if self.panel == Panel::Stash {
                         self.stashes.suspend_reads();
@@ -1413,7 +1413,7 @@ impl Workspace {
                             self.open_change(snapshot, side, path);
                         }
                     } else {
-                        self.daily.diff = None;
+                        self.daily.clear_diff();
                     }
                     if self.panel == Panel::Stash {
                         if let (Some(entry), Some(file)) = (

@@ -2121,7 +2121,10 @@ impl DesktopView {
                     })
                     .child(
                         text_button("compose-commit", tr!(COMMIT_COMPOSE_COMMIT_ACTION), true)
-                            .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.focus_commit_message(w, cx);
+                                v.daily_ui.compact_composer_open = true;
+                            })),
                     ),
             )
         } else {
@@ -4401,7 +4404,9 @@ impl DesktopView {
             && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
             _ if picture => self.image_preview(image.as_ref().unwrap(), width < px(580.), cx),
-            _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
+            _ if (state.changes_loading
+                || state.diff_loading
+                || self.daily_ui.patch_loader.pending())
                 && patch.is_none() =>
             {
                 empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
