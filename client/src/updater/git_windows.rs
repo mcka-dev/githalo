@@ -1,9 +1,22 @@
-use super::{JsonParser, JsonValue, fetch_release_json};
+use super::{
+    JsonParser, JsonValue, compute_file_sha256, download_file_with_progress, fetch_release_json,
+};
 use crate::{git_env::GitProbeResult, tr};
-use std::{fmt, path::Path, process::Stdio};
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-const API: &str = "https://api.github.com/repos/git-for-windows/git/releases/latest";
+mod setup;
+
+const API: &str = "https://api.github.com/repos/git-for-windows/git/releases";
 pub const RELEASES: &str = "https://github.com/git-for-windows/git/releases";
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Version([u32; 4]);
@@ -41,11 +54,11 @@ impl fmt::Display for Version {
 }
 
 pub fn latest() -> Result<Version, String> {
-    parse_release(&fetch_release_json(API, env!("CARGO_PKG_VERSION"))?)
+    let body = fetch_release_json(&format!("{API}/latest"), env!("CARGO_PKG_VERSION"))?;
+    stable_version(&JsonParser::new(&body).parse_value(0)?)
 }
 
-fn parse_release(body: &str) -> Result<Version, String> {
-    let root = JsonParser::new(body).parse_value(0)?;
+fn stable_version(root: &JsonValue) -> Result<Version, String> {
     let invalid = tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE);
     for key in ["draft", "prerelease"] {
         if root.get(key).and_then(JsonValue::as_bool) != Some(false) {
@@ -81,56 +94,240 @@ pub(crate) fn install_root(exe: &Path) -> Option<&Path> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Started,
-    Declined,
+    Installed,
+    Cancelled,
     NoUpdate,
     Manual,
-    Failed,
+    Failed(String),
 }
 
-pub fn launch(info: &GitProbeResult, latest: Version) -> Outcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Downloading(u8),
+    VerifyingPackage,
+    Installing,
+}
+
+pub fn install(
+    info: &GitProbeResult,
+    latest: Version,
+    on_progress: impl FnMut(Progress),
+) -> Outcome {
+    install_update(info, latest, on_progress).unwrap_or_else(Outcome::Failed)
+}
+
+fn install_update(
+    info: &GitProbeResult,
+    latest: Version,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Outcome, String> {
     let Ok(exe) = info.executable.canonicalize() else {
-        return Outcome::Failed;
+        return Err(tr!(GFW_FAILED).into());
     };
     let Some(root) = install_root(&exe) else {
-        return Outcome::Manual;
+        return Ok(Outcome::Manual);
     };
     let Some(path) = exe.to_str() else {
-        return Outcome::Manual;
+        return Ok(Outcome::Manual);
     };
-    let Ok(current) = crate::git_env::probe_git_executable(path) else {
-        return Outcome::Failed;
+    if !can_update(path, info, latest)? {
+        return Ok(Outcome::NoUpdate);
+    }
+    let arch = installer_arch(&exe).ok_or(tr!(GFW_NO_INSTALLER))?;
+    let body = fetch_release_json(&format!("{API}/tags/v{latest}"), env!("CARGO_PKG_VERSION"))?;
+    let release = JsonParser::new(&body).parse_value(0)?;
+    let asset = installer_asset(&release, latest, arch)?;
+    let temp = tempfile::Builder::new()
+        .prefix("githalo-git-setup-")
+        .tempdir()
+        .map_err(|e| crate::tr_format!(UpdaterFailedCreateUpdateCacheDirectory, e))?;
+    let installer = temp.path().join(&asset.name);
+    on_progress(Progress::Downloading(0));
+    download_file_with_progress(
+        &asset.url,
+        &installer,
+        Some(asset.size),
+        &Arc::new(AtomicBool::new(false)),
+        &mut |progress| {
+            if let Some(percent) = progress.percent {
+                on_progress(Progress::Downloading(percent));
+            }
+        },
+    )?;
+    // Keep write and delete sharing disabled through verification and Setup.
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&installer)
+        .map_err(|e| crate::tr_format!(UpdaterFailedReadUpdatePackage, e))?;
+    on_progress(Progress::VerifyingPackage);
+    verify_package(&installer, &lock, &asset)?;
+    // Another installer may have updated or replaced Git during the download.
+    if !can_update(path, info, latest)? || installer_arch(&exe) != Some(arch) {
+        return Ok(Outcome::NoUpdate);
+    }
+    on_progress(Progress::Installing);
+    Ok(setup::run(&installer, root))
+}
+
+fn can_update(path: &str, info: &GitProbeResult, latest: Version) -> Result<bool, String> {
+    let current = crate::git_env::probe_git_executable(path)?;
+    Ok(current.version_line == info.version_line
+        && Version::installed(&current).is_some_and(|v| v < latest))
+}
+
+fn installer_arch(exe: &Path) -> Option<&'static str> {
+    installer_arch_from_pe(File::open(exe).ok()?)
+}
+
+fn installer_arch_from_pe(mut exe: impl Read + Seek) -> Option<&'static str> {
+    let mut header = [0; 64];
+    exe.read_exact(&mut header).ok()?;
+    if !header.starts_with(b"MZ") {
+        return None;
+    }
+    let offset = u32::from_le_bytes(header[60..64].try_into().ok()?);
+    exe.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    let mut pe = [0; 6];
+    exe.read_exact(&mut pe).ok()?;
+    match &pe {
+        b"PE\0\0\x64\x86" => Some("64-bit"),
+        b"PE\0\0\x64\xaa" => Some("arm64"),
+        b"PE\0\0\x4c\x01" => Some("32-bit"),
+        _ => None,
+    }
+}
+
+struct InstallerAsset {
+    name: String,
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+fn installer_asset(
+    release: &JsonValue,
+    version: Version,
+    arch: &str,
+) -> Result<InstallerAsset, String> {
+    if stable_version(release)? != version {
+        return Err(tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE).into());
+    }
+    let [major, minor, patch, build] = version.0;
+    let base = format!("{major}.{minor}.{patch}");
+    let suffix = if build == 1 {
+        String::new()
+    } else {
+        format!(".{build}")
     };
-    if current.version_line != info.version_line
-        || !Version::installed(&current).is_some_and(|v| v < latest)
+    let name = format!("Git-{base}{suffix}-{arch}.exe");
+    let url = format!("{RELEASES}/download/v{version}/{name}");
+    let asset = release
+        .get("assets")
+        .and_then(JsonValue::as_array)
+        .and_then(|assets| {
+            assets.iter().find(|asset| {
+                asset.get("name").and_then(JsonValue::as_str) == Some(name.as_str())
+                    && asset
+                        .get("browser_download_url")
+                        .and_then(JsonValue::as_str)
+                        == Some(url.as_str())
+            })
+        })
+        .ok_or(tr!(GFW_NO_INSTALLER))?;
+    let size = asset
+        .get("size")
+        .and_then(JsonValue::as_u64)
+        .filter(|&size| (1..=MAX_INSTALLER_BYTES).contains(&size))
+        .ok_or(tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE))?;
+    let sha256 = asset
+        .get("digest")
+        .and_then(JsonValue::as_str)
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(tr!(UPDATER_WINDOWS_UPDATE_PACKAGE_MISSING_ITS_SHA_256))?;
+    Ok(InstallerAsset {
+        name,
+        url,
+        size,
+        sha256: sha256.to_owned(),
+    })
+}
+
+fn verify_package(path: &Path, file: &File, asset: &InstallerAsset) -> Result<(), String> {
+    if !file.metadata().is_ok_and(|m| m.len() == asset.size)
+        || !compute_file_sha256(path)?.eq_ignore_ascii_case(&asset.sha256)
     {
-        return Outcome::NoUpdate;
+        return Err(tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE).into());
     }
-    // Let Git select the matching architecture and request interactive consent.
-    let mut command = crate::platform::background_command(&exe);
-    let root = crate::platform::display_path(root);
-    crate::git_env::apply_git_path(&mut command, Some(&root.join("cmd")));
-    let status = command
-        .current_dir(root)
-        .env_remove("GIT_EXEC_PATH")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .args(["update-git-for-windows", "--gui"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match status.ok().and_then(|s| s.code()) {
-        Some(2) => Outcome::Started,
-        Some(1) => Outcome::Declined,
-        Some(0) => Outcome::NoUpdate,
-        _ => Outcome::Failed,
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_architecture_of_the_configured_git_executable() {
+        let mut bytes = [0; 70];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60] = 64;
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        for (machine, arch) in [
+            (0x8664u16, Some("64-bit")),
+            (0xaa64, Some("arm64")),
+            (0x014c, Some("32-bit")),
+            (0x0000, None),
+        ] {
+            bytes[68..].copy_from_slice(&machine.to_le_bytes());
+            assert_eq!(installer_arch_from_pe(std::io::Cursor::new(bytes)), arch);
+        }
+    }
+
+    #[test]
+    fn selects_only_the_verified_official_asset_for_the_confirmed_version() {
+        let version = Version::parse("2.56.1.windows.2").unwrap();
+        let name = "Git-2.56.1.2-arm64.exe";
+        let url = format!("{RELEASES}/download/v{version}/{name}");
+        let digest = "a".repeat(64);
+        let body = format!(
+            r#"{{"draft":false,"prerelease":false,"tag_name":"v{version}","assets":[
+                {{"name":"{name}","browser_download_url":"{url}","size":100,"digest":"sha256:{digest}"}}
+            ]}}"#
+        );
+        let parse = |body: &str, version, arch| {
+            installer_asset(
+                &JsonParser::new(body).parse_value(0).unwrap(),
+                version,
+                arch,
+            )
+        };
+        assert_eq!(parse(&body, version, "arm64").unwrap().url, url);
+        assert!(parse(&body, version, "64-bit").is_err());
+        assert!(parse(&body, Version::parse("2.56.1.windows.1").unwrap(), "arm64").is_err());
+        assert!(parse(&body.replace("github.com", "example.com"), version, "arm64").is_err());
+        assert!(parse(&body.replace(&digest, "invalid"), version, "arm64").is_err());
+    }
+
+    #[test]
+    fn rejects_installer_with_unexpected_size_or_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("package.exe");
+        std::fs::write(&path, b"example").unwrap();
+        let file = File::open(&path).unwrap();
+        let mut asset = InstallerAsset {
+            name: "package.exe".into(),
+            url: String::new(),
+            size: 7,
+            sha256: compute_file_sha256(&path).unwrap(),
+        };
+        assert!(verify_package(&path, &file, &asset).is_ok());
+        asset.size += 1;
+        assert!(verify_package(&path, &file, &asset).is_err());
+        asset.size -= 1;
+        asset.sha256 = "0".repeat(64);
+        assert!(verify_package(&path, &file, &asset).is_err());
+    }
 
     #[test]
     fn bundled_copy_with_an_update_script_does_not_offer_installation() {
@@ -164,7 +361,8 @@ mod tests {
             assert!(Version::parse(value).is_none());
         }
         let body = r#"{"draft":false,"prerelease":false,"tag_name":"v2.50.0.windows.2"}"#;
-        assert_eq!(parse_release(body).unwrap(), ver("2.50.0.windows.2"));
-        assert!(parse_release(&body.replace("false", "true")).is_err());
+        let parse = |body: &str| stable_version(&JsonParser::new(body).parse_value(0).unwrap());
+        assert_eq!(parse(body).unwrap(), ver("2.50.0.windows.2"));
+        assert!(parse(&body.replace("false", "true")).is_err());
     }
 }
