@@ -1382,6 +1382,7 @@ fn checked_input(command: &mut Command, input: &[u8], task: &str) -> Result<Vec<
     if !output.status.success() {
         return Err(command_error(task, &output));
     }
+    crate::git::diagnostics::report(command, &output.stderr);
     write.map_err(io_error)?;
     Ok(output.stdout)
 }
@@ -1392,7 +1393,10 @@ fn command_error(task: &str, output: &Output) -> String {
     if stdout.trim().is_empty() {
         error
     } else {
-        format!("{error}\n{}", stdout.trim())
+        format!(
+            "{error}\n{}",
+            crate::git::redact_urls_in_text(stdout.trim())
+        )
     }
 }
 

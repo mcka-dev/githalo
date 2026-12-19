@@ -288,11 +288,7 @@ pub struct BlameLine {
 }
 
 fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = crate::git::run(cmd)?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    Ok(out.stdout)
+    crate::git::checked(cmd, tr!(GIT_HISTORY_READ_FAILED))
 }
 
 fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
@@ -328,8 +324,9 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
         crate::wsl::normalize_failure_output(&mut output);
     }
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err(crate::git::failure(tr!(GIT_HISTORY_READ_FAILED), &output));
     }
+    crate::git::diagnostics::report(cmd, &output.stderr);
     Ok(output.stdout)
 }
 
@@ -451,6 +448,9 @@ pub fn recent_for_branch(
             .git_output()
             .map_err(|e| e.to_string())?;
         if !verified.status.success() {
+            if verified.status.code() != Some(1) {
+                return Err(crate::git::failure(tr!(GIT_HISTORY_READ_FAILED), &verified));
+            }
             return Ok(Vec::new());
         }
         let oid = std::str::from_utf8(&verified.stdout)
@@ -530,20 +530,26 @@ fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
         input.push('\n');
         visible.insert(commit.oid.as_str(), index);
     }
-    let Ok(mut child) = read_command(root)
+    let mut command = read_command(root);
+    let Ok(mut child) = command
         .args(["rev-list", "--not", "--remotes", "--not", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .git_spawn()
+        .inspect_err(|err| {
+            crate::git::diagnostics::background_error(root, &tr_format!(GitFailedRunGit, err))
+        })
     else {
         return;
     };
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut unpushed = Vec::new();
+    let stderr = child.stderr.take().expect("piped Git stderr");
     // The walk can include ancestors beyond the loaded page. Keep only matching rows.
     let succeeded = std::thread::scope(|scope| {
+        let reader_err = scope.spawn(move || crate::git::diagnostics::drain(stderr));
         let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -563,8 +569,23 @@ fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
             }
         };
         let status = child.wait();
-        read && status.is_ok_and(|status| status.success())
-            && writer.join().is_ok_and(|r| r.is_ok())
+        let stderr = reader_err.join().unwrap_or_default();
+        match status {
+            Ok(status) if status.success() => {
+                crate::git::diagnostics::report(&command, &stderr);
+                read && writer.join().is_ok_and(|r| r.is_ok())
+            }
+            other => {
+                let error = match other {
+                    Ok(status) => {
+                        crate::git::failure_detail(tr!(GIT_HISTORY_READ_FAILED), status, &stderr)
+                    }
+                    Err(err) => tr_format!(GitFailedRunGit, err),
+                };
+                crate::git::diagnostics::background_error(root, &error);
+                false
+            }
+        }
     });
     if succeeded {
         for index in unpushed {
@@ -575,24 +596,19 @@ fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
 
 fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
     let mut map: HashMap<String, Vec<CommitRef>> = HashMap::new();
-    let Ok(output) = read_command(root)
-        .args([
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00",
-            "--",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ])
-        .git_output()
-    else {
+    let Ok(output) = run(read_command(root).args([
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00",
+        "--",
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ]))
+    .inspect_err(|error| crate::git::diagnostics::background_error(root, error)) else {
         return map;
     };
-    if !output.status.success() {
-        return map;
-    }
 
-    let mut remaining = output.stdout.as_slice();
+    let mut remaining = output.as_slice();
     while !remaining.is_empty() {
         let Some((refname, tail)) = split_nul(remaining) else {
             break;
@@ -966,7 +982,10 @@ fn empty_tree_oid(root: &Path) -> Result<String, String> {
         .stderr(Stdio::piped());
     let out = cmd.git_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        return Err(crate::git::failure(
+            tr!(REVISION_FAILED_COMPUTE_EMPTY_TREE_ID),
+            &out,
+        ));
     }
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if !is_oid(oid.as_bytes()) {
@@ -1221,43 +1240,15 @@ pub fn changes_for_display(
 // Never install a partial file list. Context actions operate on the complete
 // set of paths, so truncating at an arbitrary record could change their scope.
 fn bounded_changes_output(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    const MAX_BYTES: u64 = 32 * 1024 * 1024;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .git_spawn()
-        .map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().expect("piped Git stdout");
-    let stderr = child.stderr.take().expect("piped Git stderr");
-    let mut bytes = Vec::new();
-    let mut error = Vec::new();
-    let (read, status) = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = stderr.take(64 * 1024).read_to_end(&mut error);
-        });
-        let read = stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes);
-        if read.is_err() || bytes.len() as u64 > MAX_BYTES {
-            let _ = child.kill();
-        }
-        (read, child.wait())
-    });
-    read.map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
+    let (bytes, truncated) = crate::git::read_bounded(
+        cmd.stdin(Stdio::null()),
+        32 * 1024 * 1024,
+        tr!(GIT_HISTORY_READ_FAILED),
+    )?;
+    if truncated {
         return Err(tr!(REVISION_CHANGE_LIST_TOO_LARGE).into());
     }
-    let mut output = std::process::Output {
-        status: status.map_err(|e| e.to_string())?,
-        stdout: bytes,
-        stderr: error,
-    };
-    if crate::wsl::is_wsl_command(cmd) {
-        crate::wsl::normalize_failure_output(&mut output);
-    }
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-    }
-    Ok(output.stdout)
+    Ok(bytes)
 }
 
 /// Speculative reads must never wait indefinitely for partial clones, slow
@@ -1608,8 +1599,13 @@ fn file_diff_from_with_stdin(
             data.extend_from_slice(part.as_bytes());
         }
     } else if !status.success() {
-        return Err(String::from_utf8_lossy(&error).trim().to_owned());
+        return Err(crate::git::failure_detail(
+            tr!(GIT_HISTORY_READ_FAILED),
+            status,
+            &error,
+        ));
     }
+    crate::git::diagnostics::report(cmd, &error);
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
@@ -1711,11 +1707,7 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
     let mut cur_line: usize = 0;
 
     let (status_res, truncated, err_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        });
+        let err_handle = scope.spawn(move || crate::git::diagnostics::drain(stderr));
         let mut reader = std::io::BufReader::new(stdout);
         let mut raw_buf = Vec::new();
         let mut total_bytes = 0usize;
@@ -1800,8 +1792,13 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
 
     let status = status_res.map_err(|e| e.to_string())?;
     if !truncated && !status.success() {
-        return Err(String::from_utf8_lossy(&err_bytes).trim().to_owned());
+        return Err(crate::git::failure_detail(
+            tr!(GIT_HISTORY_READ_FAILED),
+            status,
+            &err_bytes,
+        ));
     }
+    crate::git::diagnostics::report(&cmd, &err_bytes);
     Ok(lines)
 }
 
@@ -2053,49 +2050,23 @@ pub fn file_content_at_revision(
         .git_output()
         .map_err(|e| e.to_string())?;
     if !size_out.status.success() {
-        return Err(tr_format!(
+        let task = tr_format!(
             RevisionDoesNotContainFile,
             value = oid.get(..8).unwrap_or(oid),
             path = path.display()
-        ));
+        );
+        return Err(crate::git::failure(&task, &size_out));
     }
     let total_bytes: u64 = String::from_utf8_lossy(&size_out.stdout)
         .trim()
         .parse()
         .unwrap_or(0);
 
-    let mut cmd = read_command(root);
-    cmd.args(["cat-file", "blob"])
-        .arg(&spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().expect("piped Git stdout");
-    let mut stderr = child.stderr.take().expect("piped Git stderr");
-    let (read_res, err_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || {
-            let mut err = Vec::new();
-            let _ = stderr.read_to_end(&mut err);
-            err
-        });
-        let mut buf = Vec::new();
-        let cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
-        let res = stdout.take(cap).read_to_end(&mut buf);
-        let truncated = buf.len() > MAX_PREVIEW_BYTES;
-        if truncated || res.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let err = err_handle.join().unwrap_or_default();
-        (res.and(status).map(|s| (s, truncated, buf)), err)
-    });
-    let (status, truncated, mut buf) = read_res.map_err(|e| e.to_string())?;
-    if !truncated && !status.success() {
-        return Err(String::from_utf8_lossy(&err_bytes).trim().to_owned());
-    }
-    if truncated {
-        buf.truncate(MAX_PREVIEW_BYTES);
-    }
+    let (buf, truncated) = crate::git::read_bounded(
+        read_command(root).args(["cat-file", "blob"]).arg(&spec),
+        MAX_PREVIEW_BYTES,
+        tr!(GIT_HISTORY_READ_FAILED),
+    )?;
     let sample_len = buf.len().min(8192);
     if buf[..sample_len].contains(&0) {
         return Ok(ProjectFileContent::Binary {
@@ -2115,39 +2086,12 @@ pub(crate) fn read_blob_bounded(
     spec: &OsString,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut cmd = read_command(root);
-    cmd.args(["cat-file", "blob"])
-        .arg(spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().expect("piped Git stdout");
-    let stderr = child.stderr.take().expect("piped Git stderr");
-    let (res, err_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || {
-            let mut err = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut err);
-            err
-        });
-        let mut buf = Vec::new();
-        let cap = (max_bytes as u64).saturating_add(1);
-        let read_res = stdout.take(cap).read_to_end(&mut buf);
-        let truncated = buf.len() > max_bytes;
-        if truncated || read_res.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let err = err_handle.join().unwrap_or_default();
-        (read_res.and(status).map(|s| (s, truncated, buf)), err)
-    });
-    let (status, truncated, mut buf) = res.map_err(|e| e.to_string())?;
-    if !truncated && !status.success() {
-        return Err(String::from_utf8_lossy(&err_bytes).trim().to_owned());
-    }
-    if truncated {
-        buf.truncate(max_bytes);
-    }
-    Ok(buf)
+    crate::git::read_bounded(
+        read_command(root).args(["cat-file", "blob"]).arg(spec),
+        max_bytes,
+        tr!(GIT_HISTORY_READ_FAILED),
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 fn run_no_index_diff(
@@ -2213,8 +2157,13 @@ fn run_no_index_diff(
             data.extend_from_slice(part.as_bytes());
         }
     } else if !matches!(status.code(), Some(0 | 1)) {
-        return Err(String::from_utf8_lossy(&err).trim().to_owned());
+        return Err(crate::git::failure_detail(
+            tr!(GIT_HISTORY_READ_FAILED),
+            status,
+            &err,
+        ));
     }
+    crate::git::diagnostics::report(&cmd, &err);
     let raw = String::from_utf8_lossy(&data).into_owned();
     if raw.trim().is_empty() {
         return Ok(String::new());

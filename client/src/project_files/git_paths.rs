@@ -1,5 +1,7 @@
 //! Bounded, cancellable reads for project path lists.
+use crate::git::diagnostics;
 use crate::git::read_process::ReadProcess;
+use crate::{tr, tr_format};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -22,11 +24,21 @@ pub(super) fn read(
     } else {
         Stdio::null()
     });
-    let mut process = ReadProcess::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
+    let process = ReadProcess::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let report_error = |detail: &str| {
+        if let Some(root) = diagnostics::worktree(&cmd) {
+            diagnostics::background_error(root, detail);
+        }
+    };
+    let mut process = process
+        .inspect_err(|err| report_error(&tr_format!(GitFailedRunGit, err)))
+        .ok()?;
     let stdout = process.child.stdout.take()?;
+    let stderr = process.child.stderr.take()?;
     let stdin = process.child.stdin.take();
     let mut output = Vec::new();
     thread::scope(|scope| {
+        let errors = scope.spawn(move || diagnostics::drain(stderr));
         let writer = input
             .zip(stdin)
             .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data)));
@@ -48,7 +60,7 @@ pub(super) fn read(
                 process.stop();
                 return None;
             }
-            if writer.as_ref().is_none_or(|job| job.is_finished()) {
+            if errors.is_finished() && writer.as_ref().is_none_or(|job| job.is_finished()) {
                 match process.child.try_wait() {
                     Ok(Some(status)) => break status,
                     Ok(None) => {}
@@ -60,13 +72,21 @@ pub(super) fn read(
             }
             thread::sleep(Duration::from_millis(5));
         };
+        let stderr = errors.join().ok()?;
+        // check-ignore returns 1 when none of the input paths match.
+        if !status.success() && !(input.is_some() && size == Some(0) && status.code() == Some(1)) {
+            report_error(&crate::git::failure_detail(
+                tr!(GIT_FAILED_READ_WORKING_TREE_CHANGES),
+                status,
+                &stderr,
+            ));
+            return None;
+        }
+        diagnostics::report(&cmd, &stderr);
         if let Some(writer) = writer {
             writer.join().ok()?.ok()?;
         }
-        // check-ignore returns 1 when none of the input paths match.
-        size.filter(|&n| {
-            status.success() || (input.is_some() && n == 0 && status.code() == Some(1))
-        })
+        size
     })?;
     Some(output)
 }

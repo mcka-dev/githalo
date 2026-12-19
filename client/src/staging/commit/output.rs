@@ -58,7 +58,8 @@ pub(super) fn run_commit(mut command: Command, message: &[u8], task: &str) -> Re
         .stderr(writer)
         .git_spawn()
         .map_err(io_error)?;
-    drop(command);
+    // Release the two pipe writers but keep the worktree context for warnings.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let (write, log) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(message));
@@ -74,6 +75,9 @@ pub(super) fn run_commit(mut command: Command, message: &[u8], task: &str) -> Re
         } else {
             Err(format!("{task}\n{}", redact_urls_in_text(text.trim())))
         };
+    }
+    if let Ok(log) = log {
+        crate::git::diagnostics::report(&command, &log);
     }
     write.map_err(io_error)
 }

@@ -279,13 +279,21 @@ impl CommitGuard {
         let mut name = String::new();
         if let Ok(file) = fs::File::open(&self.hook_failure)
             && file.take(32).read_to_string(&mut name).is_ok()
-            && matches!(
-                name.trim(),
-                "pre-commit" | "prepare-commit-msg" | "commit-msg"
-            )
         {
             let name = name.trim();
-            return tr_format!(CommitCheckCommitStoppedFailed, name, detail);
+            let reason = match name {
+                "pre-commit" | "prepare-commit-msg" | "commit-msg" | "reference-transaction" => {
+                    return tr_format!(CommitCheckCommitStoppedFailed, name, detail);
+                }
+                "guard-ref" => tr!(COMMIT_CHECK_UNEXPECTED_REF),
+                "guard-old" => tr!(COMMIT_CHECK_OLD_TIP),
+                "guard-branch" => tr!(COMMIT_CHECK_BRANCH_CHANGED),
+                "guard-tree" => tr!(COMMIT_CHECK_TREE_CHANGED),
+                "guard-parents" => tr!(COMMIT_CHECK_PARENTS_CHANGED),
+                "guard-read" => tr!(COMMIT_CHECK_CANNOT_INSPECT),
+                _ => return detail,
+            };
+            return tr_format!(CommitCheckBlocked, reason, detail);
         }
         detail
     }
@@ -772,6 +780,9 @@ impl Repo<'_> {
                     "show",
                     "-s",
                     "--no-show-signature",
+                    "--no-notes",
+                    "--no-decorate",
+                    "--no-color",
                     "--format=%P",
                     oid,
                     "--",
@@ -1022,24 +1033,35 @@ if [ -f "$GITHALO_COMMIT_RECEIPT" ]; then
 fi
 cat > "$GITHALO_REF_TRANSACTION"
 reject() {
-    printf '%s\n' "$GITHALO_COMMIT_REJECT" >&2
+    printf 'guard-%s\n' "$1" > "$GITHALO_HOOK_FAILURE" || printf '%s\n' "$GITHALO_COMMIT_REJECT" >&2
+    git --version >&2 || :
     exit 1
 }
 matched=
+zero_head_target=
 while IFS=' ' read -r old new ref; do
     case "$ref" in
         HEAD|refs/heads/*)
             if [ "$phase" = prepared ]; then
-                [ "$ref" = "$GITHALO_COMMIT_REF" ] || [ "$ref" = HEAD ] || reject
-                [ "$old" = "$GITHALO_COMMIT_OLD" ] || reject
+                [ "$ref" = "$GITHALO_COMMIT_REF" ] || [ "$ref" = HEAD ] || reject ref
+                if [ "$old" != "$GITHALO_COMMIT_OLD" ]; then
+                    # Git 2.46.1 can report a zero old ID for symbolic HEAD.
+                    # Only accept it alongside a verified update of its branch.
+                    [ "$ref" = HEAD ] && [ -n "$GITHALO_COMMIT_BRANCH" ] || reject old
+                    [ "${#old}" = "${#GITHALO_COMMIT_OLD}" ] || reject old
+                    case "$old" in *[!0]*) reject old ;; esac
+                    zero_head_target=$new
+                fi
                 branch=$(git symbolic-ref --quiet HEAD) || {
                     status=$?
-                    [ "$status" = 1 ] || reject
+                    [ "$status" = 1 ] || reject read
                     branch=
                 }
-                [ "$branch" = "$GITHALO_COMMIT_BRANCH" ] || reject
-                [ "$(git rev-parse --verify "$new^{tree}")" = "$GITHALO_COMMIT_TREE" ] || reject
-                [ "$(git --no-pager show -s --no-show-signature --format=%P "$new")" = "$GITHALO_COMMIT_PARENT" ] || reject
+                [ "$branch" = "$GITHALO_COMMIT_BRANCH" ] || reject branch
+                tree=$(git rev-parse --verify "$new^{tree}") || reject read
+                [ "$tree" = "$GITHALO_COMMIT_TREE" ] || reject tree
+                parents=$(git --no-pager show -s --no-show-signature --no-notes --no-decorate --no-color --format=%P "$new" --) || reject read
+                [ "$parents" = "$GITHALO_COMMIT_PARENT" ] || reject parents
             fi
             if [ "$ref" = "$GITHALO_COMMIT_REF" ]; then
                 matched=$new
@@ -1047,11 +1069,20 @@ while IFS=' ' read -r old new ref; do
             ;;
     esac
 done < "$GITHALO_REF_TRANSACTION"
+if [ -n "$zero_head_target" ] && [ "$matched" != "$zero_head_target" ]; then
+    reject old
+fi
 if [ "$phase" = committed ] && [ -n "$matched" ]; then
     printf '%s\n' "$matched" > "$GITHALO_COMMIT_RECEIPT"
 fi
 if [ -x "$original" ]; then
-    (unset GIT_CONFIG_PARAMETERS; exec "$original" "$@") < "$GITHALO_REF_TRANSACTION"
+    (unset GIT_CONFIG_PARAMETERS; exec "$original" "$@") < "$GITHALO_REF_TRANSACTION" || {
+        status=$?
+        if [ "$phase" = prepared ]; then
+            printf '%s\n' reference-transaction > "$GITHALO_HOOK_FAILURE"
+        fi
+        exit "$status"
+    }
 fi
 if [ "$phase" = prepared ] && [ -n "$matched" ]; then
     printf '%s\n' "$matched" > "$GITHALO_COMMIT_PREPARED"

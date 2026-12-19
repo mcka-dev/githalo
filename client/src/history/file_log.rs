@@ -15,11 +15,11 @@ pub fn file_log_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<FileL
             .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
             .git_output()
             .map_err(|error| error.to_string())?;
-        if !output.status.success() && output.stderr.is_empty() {
+        if output.status.code() == Some(1) && output.stderr.is_empty() {
             return Ok(Vec::new());
         }
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            return Err(crate::git::failure(tr!(GIT_HISTORY_READ_FAILED), &output));
         }
         head = String::from_utf8_lossy(&output.stdout).into_owned();
         head.trim()

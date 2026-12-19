@@ -1,5 +1,6 @@
 //! Git commands scoped to a registered worktree.
 
+pub mod diagnostics;
 pub(crate) mod read_process;
 
 use crate::tr;
@@ -332,11 +333,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
     let stderr = child.stderr.take().expect("piped Git stderr");
 
     let (read_res, err_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        });
+        let err_handle = scope.spawn(move || diagnostics::drain(stderr));
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut stopped_early = false;
@@ -386,6 +383,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
         }
         return Err(failure(tr!(GIT_FAILED_READ_WORKING_TREE_CHANGES), &fake));
     }
+    diagnostics::report(&command, &err_bytes);
     Ok(parse_porcelain_v1_z_counts(&bytes))
 }
 
@@ -1590,6 +1588,49 @@ pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
     Ok(output)
 }
 
+/// Read a preview without buffering the rest of the blob or blocking on a full stderr pipe.
+pub(crate) fn read_bounded(
+    cmd: &mut Command,
+    limit: usize,
+    task: &str,
+) -> Result<(Vec<u8>, bool), String> {
+    let io_error = |e: std::io::Error| tr_format!(GitTaskMessage, task, message = e);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .git_spawn()
+        .map_err(io_error)?;
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let stderr = child.stderr.take().expect("piped Git stderr");
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || diagnostics::drain(stderr));
+        let mut bytes = Vec::new();
+        let read = stdout
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes);
+        let truncated = bytes.len() > limit;
+        if truncated || read.is_err() {
+            let _ = child.kill();
+        }
+        let status = read.and(child.wait()).map_err(io_error)?;
+        let stderr = reader.join().unwrap_or_default();
+        if !truncated && !status.success() {
+            let mut output = Output {
+                status,
+                stdout: bytes,
+                stderr,
+            };
+            if crate::wsl::is_wsl_command(cmd) {
+                crate::wsl::normalize_failure_output(&mut output);
+            }
+            return Err(failure(task, &output));
+        }
+        diagnostics::report(cmd, &stderr);
+        bytes.truncate(limit);
+        Ok((bytes, truncated))
+    })
+}
+
 pub(crate) fn checked(command: &mut Command, task: &str) -> Result<Vec<u8>, String> {
     let output = run(command)?;
     if output.status.success() {
@@ -1600,12 +1641,20 @@ pub(crate) fn checked(command: &mut Command, task: &str) -> Result<Vec<u8>, Stri
 }
 
 pub(crate) fn failure(task: &str, output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    failure_detail(task, output.status, &output.stderr)
+}
+
+pub(crate) fn failure_detail(
+    task: &str,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
     let message = stderr.trim();
     if message.is_empty() {
-        tr_format!(CommonTaskStatus, task, status = output.status)
+        tr_format!(CommonTaskStatus, task, status)
     } else {
-        tr_format!(GitTaskMessage, task, message)
+        tr_format!(GitTaskMessage, task, message = redact_urls_in_text(message))
     }
 }
 

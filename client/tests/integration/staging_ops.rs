@@ -660,6 +660,8 @@ fn normal_hooks_run_and_cannot_expand_a_confirmed_selection() {
 
     fixture.hook("pre-commit", "#!/bin/sh\ngit add -- other.txt\n");
     let error = staging::commit(&fixture.target, &preview, "unexpected tree").unwrap_err();
+    assert!(error.contains("differ from your selection"), "{error}");
+    assert!(error.contains("git version"), "{error}");
     assert!(error.contains("confirm again"), "{error}");
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), parent);
     assert_eq!(fixture.git(&["write-tree"]), original);
@@ -1776,10 +1778,96 @@ fn amend_rejects_a_hook_that_stages_an_excluded_file() {
         Default::default(),
     )
     .unwrap_err();
+    assert!(error.contains("differ from your selection"), "{error}");
+    assert!(
+        error.contains(fixture.git(&["--version"]).trim()),
+        "{error}"
+    );
     assert!(error.contains("confirm again"), "{error}");
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
     assert_eq!(fixture.read(".git/index"), index);
     assert_eq!(fixture.read("b"), b"not chosen\n");
+}
+
+#[test]
+fn symbolic_head_with_zero_old_id_requires_the_matching_branch_transaction() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("a", "initial\n")]);
+    fixture.write("a", "changed\n");
+    fixture.git(&["add", "a"]);
+    // Replay the Git 2.46.1 input even when the installed Git uses a different format.
+    fixture.hook(
+        "pre-commit",
+        r#"#!/bin/sh
+set -eu
+guard="${GITHALO_REF_TRANSACTION%/*}/hooks/reference-transaction"
+old=$(git rev-parse HEAD)
+zero=$(printf '%040d' 0)
+tree=$(git write-tree)
+new=$(git commit-tree "$tree" -p "$old" -m test)
+other=$(git commit-tree "$tree" -p "$old" -m other)
+probe() {
+    printf '%s\n' "$@" | sh "$guard" prepared
+}
+probe "$zero $new HEAD" && exit 11
+probe "$zero $new HEAD" "$zero $new refs/heads/main" && exit 12
+probe "$zero $new HEAD" "$old $other refs/heads/main" && exit 13
+probe "$other $new HEAD" "$old $new refs/heads/main" && exit 14
+probe "$zero $new HEAD" "$old $new refs/heads/main"
+probe "$old $new refs/heads/main" "$zero $new HEAD"
+"#,
+    );
+    let oid = staging::quick_commit_staged(
+        &fixture.target,
+        &fixture.changes(),
+        "compatible",
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), oid);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD^"]).trim(), head);
+}
+
+#[test]
+fn commit_reports_repository_transaction_rejection_separately_from_guard_checks() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("a", "initial\n")]);
+    fixture.write("a", "change\n");
+    fixture.git(&["add", "a"]);
+    fixture.hook("reference-transaction", "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = prepared ]; then echo rejected-by-project >&2; exit 1; fi\n");
+    let error = staging::quick_commit_staged(
+        &fixture.target,
+        &fixture.changes(),
+        "reject",
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("reference-transaction failed"), "{error}");
+    assert!(error.contains("rejected-by-project"), "{error}");
+    assert!(!error.contains("GitHalo stopped"), "{error}");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
+}
+
+#[test]
+fn successful_commit_reports_hook_warning_without_losing_the_receipt() {
+    let fixture = Fixture::empty("sha1");
+    fixture.write("a", "new\n");
+    fixture.git(&["add", "a"]);
+    fixture.hook("post-commit", "#!/bin/sh\necho 'warning: githalo-test-hook https://user:secret@example.com/path?token=hidden' >&2\n");
+    let messages = githalo::git::diagnostics::subscribe();
+    let oid = staging::quick_commit_staged(
+        &fixture.target,
+        &fixture.changes(),
+        "warn",
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), oid);
+    let warning = std::iter::from_fn(|| messages.try_recv().ok())
+        .find(|m| m.detail.contains("githalo-test-hook"))
+        .expect("missing hook warning");
+    assert!(!warning.error);
+    assert!(!warning.detail.contains("secret") && !warning.detail.contains("hidden"));
 }
 
 #[test]

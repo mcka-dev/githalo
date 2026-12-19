@@ -202,5 +202,6 @@ fn fingerprint(command: &mut Command) -> Result<(u64, u64), String> {
             &output,
         ));
     }
+    crate::git::diagnostics::report(command, &output.stderr);
     signature.map_err(|error| tr_format!(RecoveryFailedVerifyLocalChanges, error))
 }
