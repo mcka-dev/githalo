@@ -12,7 +12,6 @@ use std::{
     fs,
     io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    process::Stdio,
 };
 
 use crate::git::{os_string, read_command};
@@ -624,37 +623,25 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
         return Ok(map);
     }
 
-    let mut child = read_command(root)
-        .args([
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-U0",
-            "HEAD",
-            "--",
-        ])
-        .arg(pathspec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .git_spawn()
-        .map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    let cap = (MAX_GUTTER_DIFF_BYTES as u64).saturating_add(1);
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(cap).read_to_end(&mut buf);
-    }
-    if buf.len() > MAX_GUTTER_DIFF_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(GutterDiffMap::default());
-    }
-    let Ok(status) = child.wait() else {
-        return Ok(GutterDiffMap::default());
-    };
-    if !status.success() {
+    let (buf, truncated) = crate::git::read_bounded(
+        read_command(root)
+            .args([
+                "-c",
+                "diff.suppressBlankEmpty=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-U0",
+                "HEAD",
+                "--",
+            ])
+            .arg(pathspec),
+        MAX_GUTTER_DIFF_BYTES,
+        tr!(GIT_FAILED_READ_WORKING_TREE_CHANGES),
+    )
+    .inspect_err(|error| crate::git::diagnostics::background_error(root, error))?;
+    if truncated {
         return Ok(GutterDiffMap::default());
     }
     let patch = String::from_utf8_lossy(&buf);
@@ -762,31 +749,14 @@ pub fn rollback_hunk_in_text(text: &str, hunk: &GutterDiffHunk) -> String {
 pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
     const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
     let mut map = BTreeMap::new();
-    let Ok(mut child) = read_command(root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .git_spawn()
-    else {
+    let Ok((stdout, _)) = crate::git::read_bounded(
+        read_command(root).args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"]),
+        MAX_STATUS_BYTES,
+        tr!(GIT_FAILED_READ_WORKING_TREE_CHANGES),
+    )
+    .inspect_err(|error| crate::git::diagnostics::background_error(root, error)) else {
         return map;
     };
-    let mut stdout = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        let _ = pipe
-            .take((MAX_STATUS_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut stdout);
-    }
-    let truncated = stdout.len() > MAX_STATUS_BYTES;
-    if truncated {
-        stdout.truncate(MAX_STATUS_BYTES);
-        let _ = child.kill();
-    }
-    let Ok(status) = child.wait() else {
-        return map;
-    };
-    if (!truncated && !status.success()) || stdout.is_empty() {
-        return map;
-    }
     let mut entries = stdout
         .strip_suffix(b"\0")
         .unwrap_or(&stdout)

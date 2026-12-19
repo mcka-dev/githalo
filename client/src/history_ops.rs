@@ -1129,6 +1129,9 @@ fn run_piped(cmd: &mut Command, stdin_bytes: &[u8]) -> Result<Output, String> {
         (status, out, err)
     });
     let status = status.map_err(|e| e.to_string())?;
+    if status.success() {
+        crate::git::diagnostics::report(cmd, &err);
+    }
     Ok(Output {
         status,
         stdout: out,

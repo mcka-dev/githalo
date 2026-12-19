@@ -59,7 +59,11 @@ pub(crate) trait GitCommandExt {
 impl GitCommandExt for Command {
     fn git_output(&mut self) -> std::io::Result<Output> {
         prepare_command_env(self);
-        self.output()
+        let output = self.output()?;
+        if output.status.success() {
+            crate::git::diagnostics::report(self, &output.stderr);
+        }
+        Ok(output)
     }
 
     fn git_spawn(&mut self) -> std::io::Result<Child> {

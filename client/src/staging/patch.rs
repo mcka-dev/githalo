@@ -84,6 +84,7 @@ pub(super) fn read_preview_with_limit(
     {
         return Err(command_error(task, &output));
     }
+    crate::git::diagnostics::report(command, &output.stderr);
     Ok(preview)
 }
 

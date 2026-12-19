@@ -123,7 +123,7 @@ fn read(mut cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, St
     let status = thread::scope(|scope| {
         let stdout = scope.spawn(|| out.take(max as u64 + 1).read_to_end(&mut bytes));
         scope.spawn(|| {
-            let _ = err.take(65536).read_to_end(&mut errors);
+            errors = git::diagnostics::drain(err);
         });
         loop {
             if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(12) {
@@ -175,12 +175,10 @@ fn read(mut cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, St
         if crate::wsl::is_wsl_command(&cmd) {
             crate::wsl::normalize_failure_output(&mut output)
         }
-        return Err(
-            git::redact_urls_in_text(&limited_text(&output.stderr, 2048))
-                .trim()
-                .to_owned(),
-        );
+        let error = git::failure(tr!(GIT_HISTORY_READ_FAILED), &output);
+        return Err(limited_text(error.as_bytes(), 2048));
     }
+    git::diagnostics::report(&cmd, &errors);
     Ok(bytes)
 }
 

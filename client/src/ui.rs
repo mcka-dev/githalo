@@ -405,6 +405,7 @@ pub struct DesktopView {
     popup_ns_window: Option<usize>,
     previous_focus: Option<FocusHandle>,
     notice: Option<String>,
+    git_diagnostics: std::collections::VecDeque<githalo::git::diagnostics::Diagnostic>,
     path_prompt_open: bool,
     sidebar_visible: bool,
     window_placements: BTreeMap<WindowKind, WindowPlacement>,
@@ -669,6 +670,24 @@ impl DesktopView {
             cx.notify();
         })
         .detach();
+        let diagnostics = githalo::git::diagnostics::subscribe();
+        cx.spawn(async move |view, cx| {
+            while let Ok(message) = diagnostics.recv().await {
+                if view
+                    .update(cx, |view, cx| {
+                        if !view.git_diagnostics.contains(&message) {
+                            view.git_diagnostics.push_front(message);
+                            view.git_diagnostics.truncate(16);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |view, cx| {
             while let Ok(first) = updates.recv().await {
                 if view
@@ -851,6 +870,7 @@ impl DesktopView {
             popup_ns_window: None,
             previous_focus: None,
             notice: None,
+            git_diagnostics: Default::default(),
             path_prompt_open: false,
             sidebar_visible: prefs.repo_sidebar_visible,
             window_placements: prefs.window_placements,
@@ -3734,6 +3754,66 @@ impl DesktopView {
         )
     }
 
+    fn git_diagnostic_pill(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.git_diagnostics.is_empty() {
+            return None;
+        }
+        let (label, foreground, background) = if self.git_diagnostics.iter().any(|d| d.error) {
+            (tr!(GIT_DIAGNOSTIC_ERRORS), theme().error, theme().danger_bg)
+        } else {
+            (
+                tr!(GIT_DIAGNOSTIC_WARNINGS),
+                theme().warning,
+                theme().warn_bg,
+            )
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id("git-diagnostics")
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(label)
+                        .rounded(px(4.))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .bg(rgb(background))
+                        .text_color(rgb(foreground))
+                        .button_feedback()
+                        .child(format!("{label} ({})", self.git_diagnostics.len()))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            let content = view
+                                .git_diagnostics
+                                .iter()
+                                .map(|d| d.detail.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            view.open_confirmation(
+                                Dialog::ErrorDetail {
+                                    title: label.into(),
+                                    content,
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    icon_button("clear-git-diagnostics", Icon::Close, tr!(WINDOW_DISMISS))
+                        .size(px(18.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.git_diagnostics.clear();
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.daily;
         let active_write = self
@@ -3785,6 +3865,8 @@ impl DesktopView {
                     .gap(px(5.))
                     .child(div().size(px(6.)).rounded(px(999.)).bg(rgb(if running {
                         active_color
+                    } else if state.error.is_some() {
+                        theme().error
                     } else {
                         theme().brand
                     })))
@@ -3795,11 +3877,14 @@ impl DesktopView {
                             githalo::workspace::WriteKind::Commit => tr!(WINDOW_COMMITTING),
                             githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
                         }
+                    } else if state.error.is_some() {
+                        tr!(GIT_DIAGNOSTIC_ERROR)
                     } else {
                         tr!(WINDOW_READY)
                     }),
             )
             .child(self.hovered_hint_bar.clone())
+            .children(self.git_diagnostic_pill(cx))
             .children(message.map(|(message, color, dismissible, is_error)| {
                 // Keep full Git diagnostics off the status bar and hover layout.
                 let first_line: String = message

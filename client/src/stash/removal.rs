@@ -82,8 +82,8 @@ fn remove_last(
     // commit after the prepared transaction locks the tip and the log still
     // contains exactly the selected entry.
     let mut stderr = tempfile::tempfile().map_err(io_error)?;
-    let mut child = identity
-        .command()
+    let mut command = identity.command();
+    let mut child = command
         .args(["update-ref", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -143,6 +143,15 @@ fn remove_last(
         } else {
             tr_format!(StashRemovalErrorDetails, error, details)
         });
+    }
+    // A diagnostic read must not turn a completed deletion into a failure.
+    let mut details = Vec::new();
+    if stderr
+        .rewind()
+        .and_then(|_| stderr.take(65536).read_to_end(&mut details))
+        .is_ok()
+    {
+        crate::git::diagnostics::report(&command, &details);
     }
     result
 }

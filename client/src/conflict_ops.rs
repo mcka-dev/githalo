@@ -978,40 +978,11 @@ impl Checkout {
                 truncated: false,
             });
         }
-        let mut child = self
-            .command()
-            .args(["cat-file", "blob", oid])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .git_spawn()
-            .map_err(|e| tr_format!(ConflictFailedReadGitObjectContentsE, e))?;
-        let mut buf = Vec::new();
-        let cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
-        if let Some(stdout) = child.stdout.take() {
-            stdout
-                .take(cap)
-                .read_to_end(&mut buf)
-                .map_err(|e| tr_format!(ConflictFailedReadGitObjectContentsE, e))?;
-        }
-        let truncated = buf.len() > MAX_PREVIEW_BYTES;
-        if truncated {
-            buf.truncate(MAX_PREVIEW_BYTES);
-            let _ = child.kill();
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_end(&mut stderr);
-        }
-        let status = child
-            .wait()
-            .map_err(|e| tr_format!(ConflictFailedWaitGitFinishReadingObject, e))?;
-        if !truncated && !status.success() {
-            let msg = String::from_utf8_lossy(&stderr);
-            return Err(tr_format!(
-                ConflictFailedReadGitObjectContentsValue,
-                value = msg.trim()
-            ));
-        }
+        let (buf, truncated) = crate::git::read_bounded(
+            self.command().args(["cat-file", "blob", oid]),
+            MAX_PREVIEW_BYTES,
+            tr!(CONFLICT_FAILED_READ_GIT_OBJECT_CONTENTS),
+        )?;
         let binary = buf.contains(&0) || (!truncated && std::str::from_utf8(&buf).is_err());
         if binary {
             return Ok(ConflictSide {
@@ -1176,6 +1147,9 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
     let status = child
         .wait()
         .map_err(|e| tr_format!(ConflictErrorWaiting, label, e))?;
+    if status.success() {
+        crate::git::diagnostics::report(cmd, &stderr);
+    }
     Ok(Output {
         status,
         stdout,

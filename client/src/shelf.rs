@@ -772,6 +772,9 @@ fn run_input(command: &mut Command, input: &[u8]) -> Result<Output, String> {
     let status = child
         .wait()
         .map_err(|e| tr_format!(ShelfErrorWaitingGitFinish, e))?;
+    if status.success() {
+        crate::git::diagnostics::report(command, &stderr);
+    }
     Ok(Output {
         status,
         stdout,

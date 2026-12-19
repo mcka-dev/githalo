@@ -218,21 +218,27 @@ fn probe_remote(
     apply_proxy_policy_to_git_command(&mut cmd, policy, Some(OsStr::new(remote)));
     cmd.args(["ls-remote", "--heads", "--", remote]);
     let status = run_probe_command(&mut cmd, deadline)?;
-    if status.success() {
-        return Ok(());
-    }
     let mut diagnostics = Vec::new();
-    stderr.rewind().map_err(|err| err.to_string())?;
-    stderr
-        .take(32 * 1024)
-        .read_to_end(&mut diagnostics)
-        .map_err(|err| err.to_string())?;
+    if let Err(err) = stderr
+        .rewind()
+        .and_then(|_| stderr.take(32 * 1024).read_to_end(&mut diagnostics))
+    {
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(err.to_string())
+        };
+    }
     let raw_err = String::from_utf8_lossy(&diagnostics);
     let proxy = match policy {
         EffectiveProxyPolicy::Custom { url, .. } => Some(url.as_str()),
         _ => None,
     };
     let safe_err = redact_proxy_secrets(raw_err.trim(), proxy);
+    if status.success() {
+        crate::git::diagnostics::report(&cmd, safe_err.as_bytes());
+        return Ok(());
+    }
     Err(format!(
         "{} {remote}: {safe_err}",
         tr!(PROXY_PROBE_FAILED_REACH_GIT_REMOTE)

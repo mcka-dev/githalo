@@ -280,7 +280,7 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ## Installation & Quick Start
 
-GitHalo requires **Git 2.43+** (needs `git fetch --porcelain`, `git show-ref --exists`, and `git merge-file --object-id` for partial hunk commits). Download a package from **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)**, launch GitHalo, and press `⌘O` / `Ctrl+O` to add a local repository.
+GitHalo requires **Git 2.43+** for `git fetch --porcelain` and `git merge-file --object-id` (partial hunk commits). Download a package from **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)**, launch GitHalo, and press `⌘O` / `Ctrl+O` to add a local repository.
 
 ### macOS
 
@@ -295,7 +295,7 @@ In-app **Check for Updates** automatically matches and SHA-256 verifies the pack
 
 ### Windows x64 & WSL2
 
-Install Git for Windows and ensure `git` is on PATH. Choose either package:
+Install **Git for Windows 2.43.0 or later** and ensure `git` is on PATH. If you configure a different Git executable for a repository, check its version as well. Choose either package:
 
 - **Installer** `GitHalo-<version>-windows-x86_64-setup.exe`: supports English and Simplified Chinese, installs for the current user without administrator rights, and offers custom destination and optional desktop shortcut. Uninstalling preserves repositories and preferences.
 - **Portable ZIP** `GitHalo-<version>-windows-x86_64.zip`: extract to its own directory, keep all included DLLs together, and run **GitHalo.exe**.

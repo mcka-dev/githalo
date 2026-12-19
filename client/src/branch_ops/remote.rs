@@ -1409,6 +1409,9 @@ fn run_streaming_progress(
 
         let status = child.wait().map_err(|e| e.to_string())?;
         let stdout = stdout_thread.join().unwrap_or_default();
+        if status.success() {
+            crate::git::diagnostics::report(command, &error_stderr);
+        }
         Ok(Output {
             status,
             stdout,
