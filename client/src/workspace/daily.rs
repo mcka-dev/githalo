@@ -178,12 +178,21 @@ impl DailyState {
         self.diff_request
     }
 
-    pub(super) fn cancel_diff(&mut self) {
+    pub(super) fn suspend_diff(&mut self) {
         self.preview_read.cancel();
         self.pending_key = None;
-        self.preview = None;
+        // Keep the selected file visible across panel switches, but require a
+        // fresh read before the patch can be used for staging or committing.
+        if let Some(diff) = self.diff.take() {
+            self.preview = Some(diff);
+        }
         self.diff_loading = false;
         self.diff_request = 0;
+    }
+
+    pub(super) fn clear_diff(&mut self) {
+        self.suspend_diff();
+        self.preview = None;
     }
 }
 
@@ -395,9 +404,8 @@ impl Workspace {
     }
 
     fn close_change(&mut self) {
-        self.daily.cancel_diff();
+        self.daily.clear_diff();
         self.daily.selection = None;
-        self.daily.diff = None;
     }
 
     pub(super) fn open_change(
@@ -425,14 +433,13 @@ impl Workspace {
         if self.daily.diff_loading && self.daily.pending_key.as_ref() == Some(&key) {
             return;
         }
-        let prior = self
-            .daily
-            .diff
-            .take()
-            .filter(|d| d.side == side && d.file.path == path);
+        let prior = self.daily.diff.take().or_else(|| self.daily.preview.take());
         let cached = self.daily.previews.get(&key).cloned().or_else(|| {
             prior.filter(|d| {
-                d.full_context == options.full_context
+                d.worktree == snapshot.worktree
+                    && d.side == side
+                    && d.file.path == path
+                    && d.full_context == options.full_context
                     && d.ignore_whitespace == options.ignore_whitespace
             })
         });
@@ -1199,21 +1206,7 @@ impl Workspace {
                     .map(|(s, c)| (*c, s.staged.len(), s.unstaged.len()));
                 self.daily.display = None;
                 self.daily.previews = Default::default();
-                if let Some(d) = self
-                    .daily
-                    .preview
-                    .as_ref()
-                    .filter(|d| d.text.len() <= 128 * 1024 && d.hunks.len() <= 512)
-                {
-                    let options = crate::history::DiffQueryOptions {
-                        full_context: d.full_context,
-                        ignore_whitespace: d.ignore_whitespace,
-                    };
-                    self.daily
-                        .previews
-                        .put((d.side, d.file.path.clone(), options), d.clone());
-                }
-                self.daily.cancel_diff();
+                self.daily.suspend_diff();
                 match result {
                     Ok((s, summary)) => {
                         let target = s.worktree.clone();
@@ -1236,7 +1229,7 @@ impl Workspace {
             }
             DailyEvent::Diff(tag, result) if tag == self.daily.diff_request => {
                 let key = self.daily.pending_key.take();
-                self.daily.cancel_diff();
+                self.daily.clear_diff();
                 match result {
                     Ok(diff) => {
                         if diff.text.len() <= 128 * 1024
@@ -1251,7 +1244,6 @@ impl Workspace {
                         if let Some(key) = key {
                             self.daily.previews.take(&key);
                         }
-                        self.daily.diff = None;
                         self.daily_error(error);
                     }
                 }

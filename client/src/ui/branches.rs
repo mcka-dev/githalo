@@ -934,7 +934,10 @@ impl DesktopView {
     pub(super) fn jump_to_commit_oid(&mut self, oid: &str, cx: &mut Context<Self>) {
         if let Some(idx) = self.workspace.commits.iter().position(|c| c.oid == oid) {
             self.dispatch(Action::SelectCommit(oid.to_owned()), cx);
-            self.log_scroll.scroll_to_item(idx, ScrollStrategy::Center);
+            self.log_scroll.scroll_to_item(
+                idx + usize::from(self.log_has_worktree(cx)),
+                ScrollStrategy::Center,
+            );
         } else if self.workspace.branch_filter.is_some() {
             // Clear branch filter so the target commit becomes visible in the full log.
             self.dispatch(Action::SetBranchFilter(None), cx);

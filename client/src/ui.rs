@@ -2424,6 +2424,18 @@ impl DesktopView {
     }
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        // The graph borrows the Commit panel for its Working Tree node. Restore
+        // history even when the user reselects the previously cached commit.
+        if self.graph_worktree
+            && matches!(
+                action,
+                Action::SelectCommit(_) | Action::SelectCommits { .. }
+            )
+        {
+            self.workspace.dispatch(action);
+            self.show_repo_view(Panel::Repositories, cx);
+            return;
+        }
         if let Action::ShowPanel(panel) = &action {
             self.graph_worktree = false;
             self.set_hovered_hint(None, cx);
@@ -2464,8 +2476,8 @@ impl DesktopView {
             .as_ref()
             .is_some_and(|target| Some(target) == self.active_worktree())
         {
-            self.workspace.daily.selection = None;
-            self.workspace.daily.diff = None;
+            self.workspace
+                .dispatch(Action::Daily(DailyAction::CloseChange));
             if self.workspace.panel != Panel::Commit {
                 self.task_workspace_active = true;
                 self.compact_history_details = false;
@@ -3954,7 +3966,8 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.search, window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
-                } else if view.history_details.docked_diff_visible.get()
+                } else if !view.working_patch_open()
+                    && view.history_details.docked_diff_visible.get()
                     && view.workspace.selected_file.is_some()
                 {
                     view.close_diff(cx);
@@ -3980,11 +3993,15 @@ impl Render for DesktopView {
                     view.clear_working_group(cx);
                 } else if view.working_patch_open()
                     && view.daily_ui.compact_composer_open
-                    && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)
+                    && (view.graph_worktree
+                        || window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.))
                 {
                     view.daily_ui.compact_composer_open = false;
                     view.focus.focus(window, cx);
                     cx.notify();
+                } else if view.graph_worktree && view.working_patch_open() {
+                    view.show_repo_view(Panel::Repositories, cx);
+                    view.log_focus.focus(window, cx);
                 } else if view.working_patch_open() {
                     view.task_workspace_active = false;
                     view.dispatch_daily(DailyAction::CloseChange, cx);

@@ -328,6 +328,13 @@ fn native_workflow_round_trip() {
                                                 v.test_branch_click("ref:refs/heads/test", 1, w, cx);
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
+                                                // Reselecting the same cached commit must also switch the panes.
+                                                v.select_log_worktree(cx);
+                                                assert!(v.graph_worktree && v.working_patch_open());
+                                                v.dispatch(Action::SelectCommit(original.clone()), cx);
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
+                                                assert!(!v.graph_worktree && !v.working_patch_open());
+                                                assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
                                                 v.branches_click_mode = githalo::i18n::BranchClickMode::Filter;
                                                 v.show_repo_view(Panel::Commit, cx);
                                                 let remote = "ref:refs/remotes/sample/topic";
