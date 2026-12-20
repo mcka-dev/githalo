@@ -994,7 +994,7 @@ impl DesktopView {
                     self.remote_details_expanded = false;
                     self.overlay = Some(Overlay::Dialog(Dialog::GitReview {
                         kind: ReviewDialog::Pull {
-                            strategy: self.default_pull_strategy,
+                            strategy: self.repository_pull_strategy(),
                             branch_ref: None,
                         },
                         target: pending_target.clone(),

@@ -125,8 +125,11 @@ fn capture(input: &mut impl Read, limit: usize) -> Result<Preview, String> {
 }
 
 impl Preview {
-    pub(super) fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+    pub(super) fn codec(&self, root: &std::path::Path) -> crate::text_encoding::Codec {
+        crate::text_encoding::Codec::detect(root, &self.bytes)
+    }
+    pub(super) fn text(&self, codec: crate::text_encoding::Codec) -> String {
+        let mut text = codec.display(&self.bytes);
         if self.truncated() {
             text.extend(crate::diff_apply::truncation_notice(
                 self.limit >= FULL_PREVIEW_LIMIT,
@@ -139,7 +142,11 @@ impl Preview {
         self.length > self.bytes.len() as u64
     }
 
-    pub(super) fn describe(&self, allow_hunks: bool) -> (String, Vec<ChangeHunk>) {
+    pub(super) fn describe(
+        &self,
+        allow_hunks: bool,
+        codec: crate::text_encoding::Codec,
+    ) -> (String, Vec<ChangeHunk>) {
         let hunks = if allow_hunks && !self.truncated() {
             self.text_hunks()
                 .unwrap_or_default()
@@ -147,10 +154,8 @@ impl Preview {
                 .enumerate()
                 .map(|(id, hunk)| ChangeHunk {
                     id,
-                    header: String::from_utf8_lossy(without_lf(&self.bytes[hunk.header.clone()]))
-                        .into_owned(),
-                    text: String::from_utf8_lossy(&self.bytes[hunk.header.start..hunk.body.end])
-                        .into_owned(),
+                    header: codec.display(without_lf(&self.bytes[hunk.header.clone()])),
+                    text: codec.display(&self.bytes[hunk.header.start..hunk.body.end]),
                     old_start: hunk.old.start,
                     old_count: hunk.old.count,
                     new_start: hunk.new.start,
@@ -160,7 +165,7 @@ impl Preview {
         } else {
             Vec::new()
         };
-        (self.text(), hunks)
+        (self.text(codec), hunks)
     }
 
     fn text_hunks(&self) -> Option<Vec<RawHunk>> {

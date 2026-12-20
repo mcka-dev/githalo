@@ -887,8 +887,9 @@ impl Repo<'_> {
         }
         let mut command = self.command(None);
         patch::diff_args(&mut command);
-        let text =
-            patch::read_preview(command.args(["--find-renames", base, tree, "--"]), false)?.text();
+        let preview =
+            patch::read_preview(command.args(["--find-renames", base, tree, "--"]), false)?;
+        let text = preview.text(preview.codec(&self.worktree.root));
         Ok((files, text))
     }
 

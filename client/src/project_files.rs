@@ -266,7 +266,7 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
 
 pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
     let real = resolve_existing(root, relative)?;
-    read_resolved(&real, relative)
+    read_resolved(root, &real, relative, false).map(|(content, _)| content)
 }
 
 pub(crate) struct EditorFile {
@@ -303,8 +303,7 @@ pub(crate) fn read_for_editor(
         let _ = base;
         relative.to_owned()
     };
-    let content = read_resolved(&real, relative)?;
-    let version = FileVersion::for_editor(&content);
+    let (content, version) = read_resolved(root, &real, relative, true)?;
     Ok(EditorFile {
         path,
         content,
@@ -312,7 +311,12 @@ pub(crate) fn read_for_editor(
     })
 }
 
-fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
+fn read_resolved(
+    root: &Path,
+    real: &Path,
+    relative: &Path,
+    for_editor: bool,
+) -> Result<(ProjectFileContent, Option<FileVersion>), String> {
     let meta = fs::metadata(real).map_err(|e| {
         tr_format!(
             FileFailedReadFileInformation,
@@ -321,7 +325,7 @@ fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, Str
         )
     })?;
     if meta.is_dir() {
-        return Ok(ProjectFileContent::Directory);
+        return Ok((ProjectFileContent::Directory, None));
     }
     let total_bytes = meta.len();
     let mut file = fs::File::open(real)
@@ -337,42 +341,49 @@ fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, Str
         buf.truncate(MAX_PREVIEW_BYTES);
     }
     let probe_len = buf.len().min(8192);
-    if buf[..probe_len].contains(&0) {
-        return Ok(ProjectFileContent::Binary { total_bytes });
+    let codec = crate::text_encoding::Codec::detect(root, &buf);
+    if !codec.utf16() && buf[..probe_len].contains(&0) {
+        return Ok((ProjectFileContent::Binary { total_bytes }, None));
     }
-    let content = String::from_utf8_lossy(&buf).into_owned();
-    Ok(ProjectFileContent::Text {
-        content,
-        total_bytes,
-        truncated,
-    })
+    let version = (for_editor && !truncated).then(|| FileVersion::encoded(&buf, codec));
+    let content = if version.is_some() {
+        codec.decode(buf)?
+    } else {
+        codec.display(&buf)
+    };
+    Ok((
+        ProjectFileContent::Text {
+            content,
+            total_bytes,
+            truncated,
+        },
+        version,
+    ))
 }
 
-/// Fingerprint the UTF-8 text, including line endings, before editor normalization.
-/// Lossy previews will not match the original bytes and cannot overwrite them.
+/// Version and encoding of the original bytes, before editor normalization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileVersion {
-    len: u64,
+    codec: crate::text_encoding::Codec,
+    pub(crate) len: u64,
     digest: [u8; 32],
 }
 
 impl FileVersion {
     pub fn of(bytes: &[u8]) -> Self {
+        Self::encoded(bytes, crate::text_encoding::Codec::UTF8)
+    }
+
+    pub(crate) fn encoded(bytes: &[u8], codec: crate::text_encoding::Codec) -> Self {
         Self {
+            codec,
             len: bytes.len() as u64,
             digest: Sha256::digest(bytes).into(),
         }
     }
 
-    fn for_editor(content: &ProjectFileContent) -> Option<Self> {
-        match content {
-            ProjectFileContent::Text {
-                content,
-                truncated: false,
-                ..
-            } => Some(Self::of(content.as_bytes())),
-            _ => None,
-        }
+    pub fn after_edit(self, content: &str) -> Result<Self, String> {
+        Ok(Self::encoded(&self.codec.encode(content)?, self.codec))
     }
 }
 
@@ -402,7 +413,8 @@ impl ProjectFileSave {
         #[cfg(unix)]
         file.try_lock().map_err(|err| failed(err.into()))?;
         let meta = file.metadata().map_err(failed)?;
-        let next = FileVersion::of(self.content.as_bytes());
+        let encoded = self.expected.codec.encode(&self.content)?;
+        let next = FileVersion::encoded(&encoded, self.expected.codec);
         if !meta.is_file() || (meta.len() != self.expected.len && meta.len() != next.len) {
             return Err(conflict());
         }
@@ -410,6 +422,7 @@ impl ProjectFileSave {
         let bytes = std::io::copy(&mut Read::by_ref(&mut file).take(meta.len() + 1), &mut hash)
             .map_err(failed)?;
         let current = FileVersion {
+            codec: self.expected.codec,
             len: bytes,
             digest: hash.finalize().into(),
         };
@@ -421,7 +434,7 @@ impl ProjectFileSave {
             return Err(conflict());
         }
         file.rewind().map_err(failed)?;
-        file.write_all(self.content.as_bytes()).map_err(failed)?;
+        file.write_all(&encoded).map_err(failed)?;
         file.set_len(next.len).map_err(failed)?;
         Ok(next)
     }
@@ -644,7 +657,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
     if truncated {
         return Ok(GutterDiffMap::default());
     }
-    let patch = String::from_utf8_lossy(&buf);
+    let patch = crate::text_encoding::preview(root, &buf);
     Ok(parse_unified_zero_hunks(&patch))
 }
 

@@ -781,7 +781,18 @@ pub(super) fn build_branch_tree_rows(
         if expanded {
             let mut root = DirNode::default();
             for item in tags {
-                if opts.group_by_dir {
+                if let Some(display) = snapshot.tag_groups.get(&item.full_name) {
+                    if let Some(group) = &display.group {
+                        let name = display
+                            .short_name
+                            .as_ref()
+                            .unwrap_or(&item.full_name)
+                            .clone();
+                        root.insert(&[group.as_str(), &name], item);
+                    } else {
+                        root.leaves.push((item.full_name.clone(), item));
+                    }
+                } else if opts.group_by_dir {
                     let path = item.full_name.clone();
                     let segments: Vec<&str> = path.split('/').collect();
                     root.insert(&segments, item);
@@ -1119,6 +1130,12 @@ impl DesktopView {
         cache.favorites = self.favorite_branches.clone();
         cache.rows = Rc::clone(&rows);
         rows
+    }
+
+    pub(super) fn repository_pull_strategy(&self) -> super::PullStrategy {
+        self.active_branch_snapshot()
+            .and_then(|s| s.pull_strategy)
+            .unwrap_or(self.default_pull_strategy)
     }
 
     pub(super) fn active_branch_snapshot(&self) -> Option<Arc<BranchSnapshot>> {

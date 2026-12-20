@@ -69,6 +69,7 @@ mod rebase;
 mod repo_ops;
 mod repo_tabs;
 mod repository_note;
+mod repository_settings;
 mod scrollbar;
 mod search_nav;
 mod shelf;

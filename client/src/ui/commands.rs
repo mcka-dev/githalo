@@ -683,12 +683,7 @@ impl DesktopView {
             RepoLog => self.open_log(cx),
             RepoSettings => {
                 if let Some(id) = self.workspace.selected {
-                    self.open_menu(
-                        MenuKind::RepositorySettings(id),
-                        gpui::point(px(24.), px(52.)),
-                        w,
-                        cx,
-                    );
+                    self.open_repository_config(id, w, cx);
                 }
             }
             Pick | Revert | ResetCommit => {

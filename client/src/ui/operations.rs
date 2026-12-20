@@ -880,10 +880,10 @@ impl DesktopView {
             let dialog_kind = match kind {
                 RemoteOperation::Sync(order) => ReviewDialog::Sync {
                     order,
-                    strategy: self.default_pull_strategy,
+                    strategy: self.repository_pull_strategy(),
                 },
                 RemoteOperation::Pull => ReviewDialog::Pull {
-                    strategy: self.default_pull_strategy,
+                    strategy: self.repository_pull_strategy(),
                     branch_ref: branch_ref.clone(),
                 },
                 RemoteOperation::Push => ReviewDialog::Push {
@@ -1072,8 +1072,13 @@ impl DesktopView {
             }
             ReviewDialog::Pull { strategy, .. } | ReviewDialog::Sync { strategy, .. } => {
                 let effective_strategy = if preview_is_current {
-                    self.default_pull_strategy = strategy;
-                    self.save_preferences();
+                    if self
+                        .active_branch_snapshot()
+                        .is_some_and(|s| s.pull_strategy.is_none())
+                    {
+                        self.default_pull_strategy = strategy;
+                        self.save_preferences();
+                    }
                     strategy
                 } else {
                     PullStrategy::FastForwardOnly
@@ -1515,6 +1520,18 @@ impl DesktopView {
                     url.to_string_lossy().into_owned(),
                 ));
             }
+        }
+        if let Some(mode) = preview.update_modules_label() {
+            body = body.child(review_detail(
+                tr!(REPO_CONFIG_UPDATE_MODULES),
+                mode.to_owned(),
+            ));
+        }
+        if let Some(mode) = preview.push_submodules_label() {
+            body = body.child(review_detail(
+                tr!(REPO_CONFIG_PUSH_MODULES),
+                mode.to_owned(),
+            ));
         }
         if sync || matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
             if let Some(rows) = preview.outgoing() {

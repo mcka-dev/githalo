@@ -1380,7 +1380,7 @@ pub fn file_diff_for_commits_with_options(
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
         let mut cmd = diff_tree(root);
         cmd.args([&base, &oids[0]]);
-        return file_diff_from_with_options(&mut cmd, file, options);
+        return file_diff_from_with_options(root, &mut cmd, file, options);
     }
     // 非连续多提交聚合（每个提交各自独立输出补丁，不适用单一旧/新整文件上下文）。
     let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
@@ -1402,6 +1402,7 @@ pub fn file_diff_for_commits_with_options(
         "--stdin",
     ]);
     let raw = file_diff_from_with_stdin(
+        root,
         &mut cmd,
         file,
         Some(&stdin_data),
@@ -1497,7 +1498,7 @@ pub fn file_diff_with_options(
     file: &ChangedFile,
     options: DiffQueryOptions,
 ) -> Result<String, String> {
-    file_diff_from_with_options(&mut comparison(root, oid)?, file, options)
+    file_diff_from_with_options(root, &mut comparison(root, oid)?, file, options)
 }
 
 // A literal Git path also matches its descendants. Escape the first byte of the basename
@@ -1527,14 +1528,16 @@ fn file_pathspec(path: &Path) -> Result<OsString, String> {
 }
 
 pub(crate) fn file_diff_from_with_options(
+    root: &Path,
     cmd: &mut Command,
     file: &ChangedFile,
     options: DiffQueryOptions,
 ) -> Result<String, String> {
-    file_diff_from_with_stdin(cmd, file, None, options)
+    file_diff_from_with_stdin(root, cmd, file, None, options)
 }
 
 fn file_diff_from_with_stdin(
+    root: &Path,
     cmd: &mut Command,
     file: &ChangedFile,
     stdin_input: Option<&[u8]>,
@@ -1606,7 +1609,7 @@ fn file_diff_from_with_stdin(
         ));
     }
     crate::git::diagnostics::report(cmd, &error);
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    Ok(crate::text_encoding::preview(root, &data))
 }
 
 fn verify_worktree_path(path: &Path) -> Result<(), String> {
@@ -1857,7 +1860,7 @@ pub fn compare_file_diff_with_options(
     }
     let mut cmd = diff_tree(root);
     cmd.args([from_oid, to_oid]);
-    file_diff_from_with_options(&mut cmd, file, options)
+    file_diff_from_with_options(root, &mut cmd, file, options)
 }
 
 fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String> {
@@ -1903,7 +1906,7 @@ pub fn compare_working_tree_file_diff_with_options(
     options: DiffQueryOptions,
 ) -> Result<String, String> {
     let mut cmd = diff_working_tree_cmd(root, from_oid)?;
-    file_diff_from_with_options(&mut cmd, file, options)
+    file_diff_from_with_options(root, &mut cmd, file, options)
 }
 
 /// Return all parents of `oid` in stored commit header order.
@@ -1990,7 +1993,7 @@ pub fn file_diff_to_parent_with_options(
     }
     let mut cmd = diff_tree(root);
     cmd.args([parent_oid, oid]);
-    file_diff_from_with_options(&mut cmd, file, options)
+    file_diff_from_with_options(root, &mut cmd, file, options)
 }
 
 /// Load aggregated changed files with optional per-parent groups for merge commits.
@@ -2068,12 +2071,13 @@ pub fn file_content_at_revision(
         tr!(GIT_HISTORY_READ_FAILED),
     )?;
     let sample_len = buf.len().min(8192);
-    if buf[..sample_len].contains(&0) {
+    let codec = crate::text_encoding::Codec::detect(root, &buf);
+    if !codec.utf16() && buf[..sample_len].contains(&0) {
         return Ok(ProjectFileContent::Binary {
             total_bytes: total_bytes.max(buf.len() as u64),
         });
     }
-    let content = String::from_utf8_lossy(&buf).into_owned();
+    let content = codec.display(&buf);
     Ok(ProjectFileContent::Text {
         content,
         total_bytes: total_bytes.max(buf.len() as u64),
@@ -2164,7 +2168,7 @@ fn run_no_index_diff(
         ));
     }
     crate::git::diagnostics::report(&cmd, &err);
-    let raw = String::from_utf8_lossy(&data).into_owned();
+    let raw = crate::text_encoding::preview(root, &data);
     if raw.trim().is_empty() {
         return Ok(String::new());
     }
@@ -2329,7 +2333,7 @@ pub fn diff_commit_file_with_local_with_options(
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from_with_options(&mut cmd, &probe, options)?
+        file_diff_from_with_options(root, &mut cmd, &probe, options)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,

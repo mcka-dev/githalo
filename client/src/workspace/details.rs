@@ -1452,7 +1452,7 @@ impl Workspace {
                 self.project_file_requests.remove(&path);
                 if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
                     entry.content = Some(ProjectFileContent::Text {
-                        total_bytes: content.len() as u64,
+                        total_bytes: version.len,
                         content,
                         truncated: false,
                     });

@@ -429,7 +429,14 @@ pub fn apply_diff_block_to_local_file(
     };
 
     let current = previous_bytes.as_deref().unwrap_or(&[]);
-    let updated = apply_diff_block_to_bytes(current, raw_diff, block_index, append)?;
+    let codec = crate::text_encoding::Codec::detect(worktree_root, current);
+    if raw_diff.contains('\u{fffd}') {
+        return Err(tr!(REPO_CONFIG_ENCODING_ERROR).into());
+    }
+    let input = codec.decode_checked(current)?;
+    let updated = apply_diff_block_to_bytes(input.as_bytes(), raw_diff, block_index, append)?;
+    let updated = codec
+        .encode(std::str::from_utf8(&updated).map_err(|_| tr!(REPO_CONFIG_ENCODING_ERROR))?)?;
 
     if let Some(parent) = full_path.parent()
         && !parent.exists()

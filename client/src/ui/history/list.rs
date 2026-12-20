@@ -192,7 +192,12 @@ impl LogHost for DesktopView {
         let Some(target) = self.active_worktree() else {
             return;
         };
-        let Some(hidden) = HiddenRefs::new(target, commit, commit.refs.iter(), event.skip) else {
+        let Some(hidden) = HiddenRefs::new(
+            target,
+            commit,
+            commit.refs.iter().take(event.end),
+            event.skip,
+        ) else {
             return;
         };
         self.log_focus.focus(window, cx);

@@ -168,6 +168,7 @@ impl Log {
     }
 
     pub(super) fn update_refs(&mut self, snapshot: &githalo::branch_ops::BranchSnapshot) {
+        self.tag_groups = snapshot.tag_groups.clone();
         self.refs = branches::build_branch_tree_rows(
             snapshot,
             &branches::TreeBuildOptions {
@@ -277,9 +278,12 @@ impl history::LogHost for Inspector {
         let Some(commit) = event.commit(&log.commits) else {
             return;
         };
-        let Some(hidden) =
-            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), event.skip)
-        else {
+        let Some(hidden) = history::HiddenRefs::new(
+            &log.target,
+            commit,
+            log.visible_refs(commit).take(event.end),
+            event.skip,
+        ) else {
             return;
         };
         self.log_graph_focus.focus(w, cx);

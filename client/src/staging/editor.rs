@@ -1,6 +1,6 @@
 use super::*;
 use crate::project_files::{MAX_PREVIEW_BYTES, resolve_existing};
-use sha2::{Digest, Sha256};
+use crate::{project_files::FileVersion, text_encoding::Codec};
 use std::{io::Read, ops::Range};
 
 pub struct IndexDocument {
@@ -30,7 +30,8 @@ pub struct IndexRevision {
     identity: RepoIdentity,
     head: ChangesHead,
     entry: Entry,
-    working_digest: [u8; 32],
+    working_version: FileVersion,
+    staged_codec: Codec,
 }
 
 fn unsupported() -> String {
@@ -51,7 +52,7 @@ fn text(bytes: Vec<u8>) -> Result<String, String> {
     Ok(value)
 }
 
-fn working_text(root: &Path, path: &Path) -> Result<String, String> {
+fn working_text(root: &Path, path: &Path) -> Result<(String, FileVersion), String> {
     let full = resolve_existing(root, path)?;
     if !fs::symlink_metadata(root.join(path))
         .map_err(io_error)?
@@ -65,18 +66,22 @@ fn working_text(root: &Path, path: &Path) -> Result<String, String> {
         .take(MAX_PREVIEW_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
-    text(bytes)
+    let codec = Codec::detect(root, &bytes);
+    let version = FileVersion::encoded(&bytes, codec);
+    Ok((text(codec.decode(bytes)?.into_bytes())?, version))
 }
 
-fn blob(root: &Path, entry: &Entry) -> Result<String, String> {
+fn blob(root: &Path, entry: &Entry) -> Result<(String, Codec), String> {
     if entry.intent_to_add || !matches!(entry.mode.as_str(), "100644" | "100755") {
         return Err(unsupported());
     }
-    text(crate::history::read_blob_bounded(
+    let bytes = crate::history::read_blob_bounded(
         root,
         &OsString::from(&entry.oid),
         MAX_PREVIEW_BYTES + 1,
-    )?)
+    )?;
+    let codec = Codec::detect(root, &bytes);
+    Ok((text(codec.decode(bytes)?.into_bytes())?, codec))
 }
 
 fn check_flags(repo: &Repo<'_>, path: &Path) -> Result<(), String> {
@@ -107,8 +112,8 @@ impl ChangeDiff {
         check_flags(&repo, path)?;
         let entries = repo.entries(None)?;
         let entry = single_entry(&entries, path).ok_or_else(unsupported)?;
-        let index = blob(&self.worktree.root, entry)?;
-        let working = working_text(&self.worktree.root, path)?;
+        let (index, staged_codec) = blob(&self.worktree.root, entry)?;
+        let (working, working_version) = working_text(&self.worktree.root, path)?;
         repo.confirm_diff(&self.worktree, None, &snapshot, self)?;
         if single_entry(&repo.entries(None)?, path) != Some(entry) {
             return Err(STALE_INDEX.get().into());
@@ -120,7 +125,8 @@ impl ChangeDiff {
                 identity: snapshot.identity,
                 head: snapshot.head,
                 entry: entry.clone(),
-                working_digest: Sha256::digest(working.as_bytes()).into(),
+                working_version,
+                staged_codec,
             },
             index,
             working,
@@ -135,7 +141,7 @@ impl ChangeDiff {
             return Err(unsupported());
         }
         let repo = Repo::open(&self.worktree)?;
-        let content = working_text(&self.worktree.root, &self.file.path)?;
+        let (content, _) = working_text(&self.worktree.root, &self.file.path)?;
         repo.confirm_diff(&self.worktree, None, &repo.changes(None)?, self)?;
         Ok(content)
     }
@@ -162,9 +168,9 @@ impl IndexDocument {
         let tree = repo.tree_entries(snapshot.head.oid.as_deref(), &BTreeSet::from([path]))?;
         let original = single_entry(&tree, path).ok_or_else(unsupported)?;
         let root = &snapshot.worktree.root;
-        let head = blob(root, original)?;
-        let staged = blob(root, entry)?;
-        let working = working_text(root, path)?;
+        let (head, _) = blob(root, original)?;
+        let (staged, staged_codec) = blob(root, entry)?;
+        let (working, working_version) = working_text(root, path)?;
         repo.verify_current(&snapshot.head)?;
         Ok(Self {
             revision: IndexRevision {
@@ -173,7 +179,8 @@ impl IndexDocument {
                 path: path.into(),
                 head: snapshot.head.clone(),
                 entry: entry.clone(),
-                working_digest: Sha256::digest(working.as_bytes()).into(),
+                working_version,
+                staged_codec,
             },
             head,
             staged,
@@ -190,10 +197,19 @@ impl IndexRevision {
         &self.path
     }
 
-    /// Adopt the working bytes after the caller's checked working-file save succeeds.
-    /// The next index save still checks these bytes, the index entry and HEAD.
+    pub fn working_version(&self) -> FileVersion {
+        self.working_version
+    }
+
+    /// Legacy text-only callers have no version returned by the file writer.
     pub fn working_saved(&mut self, content: &str) {
-        self.working_digest = Sha256::digest(content.as_bytes()).into();
+        if let Ok(version) = self.working_version.after_edit(content) {
+            self.adopt_working_version(version);
+        }
+    }
+
+    pub fn adopt_working_version(&mut self, version: FileVersion) {
+        self.working_version = version;
     }
 
     pub fn save(&self, content: String) -> Result<Self, String> {
@@ -216,7 +232,7 @@ impl IndexRevision {
             &index,
             &self.path,
             &self.entry.mode,
-            content.as_bytes(),
+            &self.staged_codec.encode(&content)?,
         )?;
         let after = repo.entries(Some(&index))?;
         check_changed_paths(&before, &after, [self.path.as_path()])?;
@@ -225,9 +241,8 @@ impl IndexRevision {
         if single_entry(&after, &self.path) != Some(&next.entry) {
             return Err(STALE_INDEX.get().into());
         }
-        let working = working_text(&self.target.root, &self.path)?;
-        let digest: [u8; 32] = Sha256::digest(working.as_bytes()).into();
-        if self.working_digest != digest {
+        let (_, version) = working_text(&self.target.root, &self.path)?;
+        if self.working_version != version {
             return Err(STALE_DIFF.get().into());
         }
         repo.verify_current(&self.head)?;
@@ -270,7 +285,7 @@ pub fn compare_drafts(
                 .map(|path| crate::platform::git_path_for(&target.root, path)),
         );
     let (_, hunks) = patch::read_preview_with_limit(&mut command, true, patch::FULL_PREVIEW_LIMIT)?
-        .describe(true);
+        .describe(true, Codec::UTF8);
     if hunks.is_empty() {
         return Err(unsupported());
     }

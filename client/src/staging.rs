@@ -406,15 +406,21 @@ pub fn apply_diff_block_to_index(
         }
     };
 
+    if confirmed.text.contains('\u{fffd}') {
+        return Err(tr!(REPO_CONFIG_ENCODING_ERROR).into());
+    }
+    let codec = crate::text_encoding::Codec::detect(&worktree.root, &base_bytes);
+    let base_text = codec.decode(base_bytes)?;
+    let base_bytes = base_text.as_bytes();
     let updated_bytes = match confirmed.side {
         DiffSide::Staged => crate::diff_apply::apply_diff_block_to_bytes(
-            &base_bytes,
+            base_bytes,
             &confirmed.text,
             block_index,
             append,
         )?,
         DiffSide::Unstaged => crate::diff_apply::apply_diff_block_to_left_bytes(
-            &base_bytes,
+            base_bytes,
             &confirmed.text,
             block_index,
         )?,
@@ -436,7 +442,14 @@ pub fn apply_diff_block_to_index(
         let paths: BTreeSet<&Path> = [path.as_path()].into_iter().collect();
         repo.set_paths_from(&index, &Entries::new(), &paths, before.clone())?
     } else {
-        editor::write_blob(&repo, &index, path, &mode, &updated_bytes)?;
+        let updated =
+            std::str::from_utf8(&updated_bytes).map_err(|_| tr!(REPO_CONFIG_ENCODING_ERROR))?;
+        let codec = if base_bytes.is_ascii() {
+            confirmed.patch.codec(&worktree.root)
+        } else {
+            codec
+        };
+        editor::write_blob(&repo, &index, path, &mode, &codec.encode(updated)?)?;
         let after = repo.entries(Some(&index))?;
         check_changed_paths(&before, &after, [path.as_path()])?;
         after
@@ -835,7 +848,10 @@ impl<'a> Repo<'a> {
                 .args(file.paths());
             patch::read_preview_with_limit(&mut command, false, limit)?
         };
-        let (text, hunks) = patch.describe(matches!(file.kind, ChangeKind::Modified));
+        let (text, hunks) = patch.describe(
+            matches!(file.kind, ChangeKind::Modified),
+            patch.codec(&self.worktree.root),
+        );
         Ok(ChangeDiff {
             worktree: self.worktree.clone(),
             head: snapshot.head.clone(),

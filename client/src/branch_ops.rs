@@ -129,6 +129,9 @@ pub struct BranchSnapshot {
     remotes: Vec<String>,
     remote_branches: Vec<RemoteBranch>,
     tags: Vec<TagBranch>,
+    pub pull_strategy: Option<PullStrategy>,
+    pub tag_groups:
+        std::sync::Arc<std::collections::BTreeMap<String, crate::repository_settings::TagDisplay>>,
 }
 
 impl BranchSnapshot {
@@ -282,7 +285,19 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
             });
         }
     }
+    let preferences =
+        crate::repository_settings::Values::for_branches(&target.root).unwrap_or_default();
+    let mut tag_groups = std::collections::BTreeMap::new();
+    if let Some(mut groups) = crate::repository_settings::TagGroups::new(&preferences) {
+        for tag in &tags {
+            if let Some(display) = groups.display(&tag.reference.to_string_lossy()) {
+                tag_groups.insert(tag.name.clone(), display);
+            }
+        }
+    }
     Ok(BranchSnapshot {
+        pull_strategy: preferences.strategy(),
+        tag_groups: std::sync::Arc::new(tag_groups),
         state,
         branches,
         remotes,

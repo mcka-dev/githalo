@@ -45,6 +45,20 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
 
+### Repository settings
+
+Open **Repository → Repository Settings → Edit Repository Settings** or use **Alt+Enter** with SmartGit shortcuts enabled. The repository context menu targets the clicked repository. Check the path at the top of the dialog before saving.
+
+GitHalo loads effective Git values. Save writes edits to the repository by default. **Remember as default** also writes changed values to the user Git configuration. Resetting a tab removes its local overrides and leaves user defaults intact.
+
+- **User & Encoding** sets the Git author name and email. Text files use a Unicode byte order mark or valid UTF-8 first, then the selected fallback. Reopen files after changing this setting. The editor checks that the original encoding can represent your edits before writing.
+- **Pull** sets the strategy for Pull and Sync. Pruning applies to a full Fetch. Submodule fetching and working directory updates are separate options. Initialization can download additional repositories after a successful pull of the checked-out branch.
+- **Push** can ignore submodules, check that their commits are published, or push them on demand.
+- **Signing** configures Git signing for commits and tags. Supply a key identifier or public key path. Set up the signing agent separately. A signed tag without a message uses the tag name.
+- **Tag-Grouping** matches full tag refs with comma-separated Rust regular expressions. For example, `builds:refs/tags/build-(?<name>[0-9]+)` shows `build-123` as `123` under **builds**. The first matching group wins. Single patterns keep other matching tags outside folders. The graph combines adjacent tags from the same group on a commit. Click the group to see the individual tags.
+
+GitHalo stores the fallback encoding, submodule update mode, and tag patterns in the `githalo` section of Git configuration.
+
 ### Git for Windows updates
 
 Open **Preferences → Updates** and select **Check Now** in the Git for Windows section. GitHalo compares the default executable with the [latest stable release](https://github.com/git-for-windows/git/releases), including the Windows build number. Automatic checks run at startup and once a day while the app stays open. The **Automatically Check for Updates** setting controls both GitHalo and Git for Windows checks.

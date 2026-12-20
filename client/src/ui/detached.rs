@@ -341,6 +341,7 @@ const LOG_DETAILS_FRACTION: f32 = 0.34;
 
 struct Log {
     refs: Vec<branches::BranchTreeRow>,
+    tag_groups: Arc<std::collections::BTreeMap<String, githalo::repository_settings::TagDisplay>>,
     revision: Option<String>,
     limit: usize,
     selection: std::collections::BTreeSet<usize>,
@@ -371,6 +372,7 @@ impl Log {
     fn new(target: WorktreeTarget, path: Option<PathBuf>) -> Self {
         Self {
             refs: Vec::new(),
+            tag_groups: Arc::default(),
             revision: None,
             limit: 1000,
             selection: Default::default(),
@@ -1176,7 +1178,8 @@ impl Inspector {
         } else {
             None
         };
-        let columns = history::LogColumns::new(width, graph, format);
+        let mut columns = history::LogColumns::new(width, graph, format);
+        columns.tag_groups = Some(log.tag_groups.clone());
         let header = columns.header(cx, |view, format, cx| {
             let _ = view
                 .owner

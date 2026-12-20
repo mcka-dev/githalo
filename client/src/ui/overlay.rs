@@ -253,6 +253,7 @@ pub(super) enum Dialog {
     RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
+    RepositoryConfig(Box<super::repository_settings::Form>),
     GitPathConfig(GitPathConfigDialog),
     ProxyConfig(ProxyConfigDialog),
     CreateWorktree(CreateWorktreeForm),
@@ -1239,6 +1240,10 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.overlay,Some(Overlay::Dialog(Dialog::RepositoryConfig(form))) if form.saving)
+        {
+            return;
+        }
         if self.close_commit_subdialog(window, cx) {
             return;
         }
@@ -2081,6 +2086,19 @@ impl DesktopView {
                     return vec![];
                 };
                 let mut settings = vec![
+                    self.git_menu_item(
+                        "repository-config",
+                        tr!(REPO_CONFIG_EDIT),
+                        if self.active_worktree() == Some(&repo.target) {
+                            super::commands::Command::RepoSettings.hint(self.workflow_keys)
+                        } else {
+                            ""
+                        },
+                        move |v| v.repo_git_ready(id),
+                        cx,
+                        move |v, _, w, cx| v.open_repository_config(id, w, cx),
+                    ),
+                    menu_rule(),
                     {
                         let repo_name = repo.name.clone();
                         let repo_root = repo.target.root.clone();
@@ -3499,6 +3517,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_MANAGE_REMOTES))
                     .w(px(560.))
                     .child(self.remotes_dialog(form, viewport_height, cx));
+            }
+            Dialog::RepositoryConfig(form) => {
+                container = container
+                    .aria_label(tr!(WORKFLOW_REPO_SETTINGS))
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(624.)))
+                    .child(self.repository_config_dialog(form, viewport_height, cx));
             }
             Dialog::GitPathConfig(dialog) => {
                 container = container

@@ -75,7 +75,7 @@ pub fn diff_with_options(
 ) -> Result<String, String> {
     let parents = StashParents::read(target, entry)?;
     let mut command = parents.comparison(&target.root, &entry.oid, file.part)?;
-    history::file_diff_from_with_options(&mut command, &file.change, options)
+    history::file_diff_from_with_options(&target.root, &mut command, &file.change, options)
 }
 
 impl StashParents {

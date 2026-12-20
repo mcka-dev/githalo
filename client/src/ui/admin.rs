@@ -7637,7 +7637,7 @@ fn settings_toggle_row(
         .on_click(on_click)
 }
 
-fn segmented_option_tab(
+pub(super) fn segmented_option_tab(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     active: bool,

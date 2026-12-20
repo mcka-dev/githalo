@@ -1,7 +1,7 @@
 use super::super::code_editor::CodeEditor;
 use super::*;
 use githalo::{
-    project_files::{FileVersion, GutterDiffKind, GutterDiffMap},
+    project_files::{GutterDiffKind, GutterDiffMap},
     staging::{self, ChangeDiff, DraftBlock, IndexRevision},
 };
 use gpui::WeakEntity;
@@ -538,7 +538,7 @@ impl Inspector {
                     match result {
                         Ok(document) => {
                             let path = edit.diff.file.path.clone();
-                            let version = FileVersion::of(document.working.as_bytes());
+                            let version = document.revision.working_version();
                             let left = cx.new(|cx| {
                                 CodeEditor::new(path.clone(), document.index, 0, None, false, cx)
                             });
@@ -608,6 +608,7 @@ impl Inspector {
             return;
         };
         let diff = edit.diff.clone();
+        let expected = save.expected;
         let content = save.content.clone();
         let Ok(Some(receiver)) = edit.owner.update(cx, |owner, cx| {
             if owner.active_worktree() != Some(&diff.worktree)
@@ -633,15 +634,19 @@ impl Inspector {
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(tr!(WORKFLOW_SAVE_ERROR).into()));
+            let (result, content) = cx
+                .background_spawn(async move {
+                    (result.and_then(|_| expected.after_edit(&content)), content)
+                })
+                .await;
             let _ = weak.update(cx, |v, cx| {
                 let edit = v.edit.as_mut().unwrap();
                 edit.busy = false;
                 match result {
-                    Ok(()) => {
+                    Ok(version) => {
                         if let Some(revision) = &mut edit.revision {
-                            revision.working_saved(&content);
+                            revision.adopt_working_version(version);
                         }
-                        let version = FileVersion::of(content.as_bytes());
                         edit.editor.as_ref().unwrap().update(cx, |e, cx| {
                             e.sync_saved_revision(
                                 &content,

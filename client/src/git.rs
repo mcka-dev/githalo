@@ -731,6 +731,7 @@ fn fetch_all_remotes_inner(
     let mut upstream_remote_ok = false;
     let mut upstream_oid: Option<String> = None;
 
+    let preferences = crate::repository_settings::Values::for_fetch(root)?;
     for remote in &remotes {
         let mut command = read_remote_command(root, remote)?;
         command.args([
@@ -740,8 +741,8 @@ fn fetch_all_remotes_inner(
             "http.lowSpeedTime=30",
             "fetch",
             "--porcelain",
-            "--prune",
-            "--no-recurse-submodules",
+            preferences.prune_arg(),
+            preferences.fetch_modules(),
             "--no-auto-maintenance",
             "--no-write-commit-graph",
         ]);
@@ -1347,6 +1348,30 @@ fn upstream_config(root: &Path, branch_ref: &OsStr) -> Result<Option<UpstreamCon
         (Some(remote), Some(merge_ref)) => Some(UpstreamConfig { remote, merge_ref }),
         _ => None,
     })
+}
+
+pub(crate) fn config_bool(root: &Path, key: &OsStr) -> Result<bool, String> {
+    let output = run(read_command(root)
+        .args(["config", "--bool", "--get", "--"])
+        .arg(key))?;
+    match output.status.code() {
+        Some(0) => Ok(line_content(&output.stdout)? == b"true"),
+        Some(1) if output.stderr.is_empty() => Ok(false),
+        _ => Err(failure(tr!(COMMON_FAILED_READ_GIT_CONFIGURATION), &output)),
+    }
+}
+
+/// Signed tags need a message even when the user requested a lightweight tag.
+pub(crate) fn tag_message<'a>(
+    root: &Path,
+    name: &'a str,
+    message: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let message = message.map(str::trim).filter(|m| !m.is_empty());
+    if message.is_none() && config_bool(root, OsStr::new("tag.gpgsign"))? {
+        return Ok(Some(name));
+    }
+    Ok(message)
 }
 
 pub(crate) fn config_values(root: &Path, key: &OsStr) -> Result<Vec<OsString>, String> {

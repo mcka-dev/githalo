@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{HEADS, STALE, WorktreeState, exact_ref_oid, operation_failure, optional_os};
 use crate::git::{
-    FetchOutcome, checked, commit_oid, config_values, failure, is_oid, line_content, os_string,
-    read_command, ref_exists, refspec_match, run, split_at_byte,
+    FetchOutcome, checked, commit_oid, config_bool, config_values, failure, is_oid, line_content,
+    os_string, read_command, ref_exists, refspec_match, run, split_at_byte,
 };
 use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
@@ -75,6 +75,8 @@ pub struct PushOptions {
 pub struct RemotePreview {
     kind: RemoteOperation,
     sync_push: Option<Box<RemotePreview>>,
+    submodules: &'static str,
+    update_modules: Option<ModuleUpdate>,
     explicit_destination: bool,
     state: WorktreeState,
     branch_ref: OsString,
@@ -90,7 +92,30 @@ pub struct RemotePreview {
     outgoing: Option<Vec<(String, String)>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModuleUpdate {
+    Registered,
+    Initialize,
+}
+
 impl RemotePreview {
+    pub fn update_modules_label(&self) -> Option<&'static str> {
+        self.update_modules.map(|mode| match mode {
+            ModuleUpdate::Registered => tr!(REPO_CONFIG_UPDATE),
+            ModuleUpdate::Initialize => tr!(REPO_CONFIG_INIT),
+        })
+    }
+    pub fn push_submodules_label(&self) -> Option<&'static str> {
+        match self.sync_push.as_deref().unwrap_or(self).submodules {
+            "--recurse-submodules=check" => Some(tr!(REPO_CONFIG_CHECK)),
+            "--recurse-submodules=on-demand"
+                if self.sync_push.is_some() || self.kind == RemoteOperation::Push =>
+            {
+                Some(tr!(REPO_CONFIG_FIRST))
+            }
+            _ => None,
+        }
+    }
     pub fn explicit_destination(&self) -> bool {
         self.explicit_destination
     }
@@ -248,9 +273,17 @@ fn preview_pull_for_branch(
     } else {
         false
     };
+    let settings = crate::repository_settings::Values::for_fetch(root)?;
+    let update_modules = match settings.get(crate::repository_settings::Key::UpdateModules) {
+        Some("update") if is_current_branch => Some(ModuleUpdate::Registered),
+        Some("init") if is_current_branch => Some(ModuleUpdate::Initialize),
+        _ => None,
+    };
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
         sync_push: None,
+        submodules: settings.fetch_modules(),
+        update_modules,
         explicit_destination: false,
         state,
         branch_ref,
@@ -376,6 +409,16 @@ fn preview_push_for_branch(
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
         sync_push: None,
+        update_modules: None,
+        submodules: match preferred_config(&target.root, OsStr::new("push.recurseSubmodules"))?
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("no" | "false" | "off" | "0") => "--no-recurse-submodules",
+            Some("check") => "--recurse-submodules=check",
+            Some("on-demand") => "--recurse-submodules=on-demand",
+            _ => return Err(tr!(REPO_CONFIG_PUSH_ERROR).into()),
+        },
         explicit_destination: destination.is_some(),
         state,
         branch_ref,
@@ -506,17 +549,6 @@ fn config_key(prefix: &str, name: &OsStr, suffix: &str) -> OsString {
 
 fn preferred_config(root: &Path, key: &OsStr) -> Result<Option<OsString>, String> {
     Ok(config_values(root, key)?.pop())
-}
-
-fn config_bool(root: &Path, key: &OsStr) -> Result<bool, String> {
-    let output = run(read_command(root)
-        .args(["config", "--bool", "--get", "--"])
-        .arg(key))?;
-    match output.status.code() {
-        Some(0) => Ok(line_content(&output.stdout)? == b"true"),
-        Some(1) if output.stderr.is_empty() => Ok(false),
-        _ => Err(failure(tr!(COMMON_FAILED_READ_GIT_CONFIGURATION), &output)),
-    }
 }
 
 fn fetch_remote(root: &Path, name: &OsStr) -> Result<OsString, String> {
@@ -1038,6 +1070,43 @@ fn run_pull(
     strategy: PullStrategy,
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<RemoteOutcome, Box<RemoteFailure>> {
+    let result = pull_branch(preview, strategy, on_progress)?;
+    if let Some(mode) = preview.update_modules
+        && let RemoteOutcome::Pulled { head_oid, fetched } = &result
+    {
+        let update = || -> Result<(), String> {
+            let current = preview.state.reread()?;
+            if current.branch_ref.as_ref() != Some(&preview.branch_ref)
+                || current.head_oid.as_ref() != Some(head_oid)
+            {
+                return Err(STALE.get().into());
+            }
+            let mut command = current.command();
+            command.args(["submodule", "update", "--checkout"]);
+            if mode == ModuleUpdate::Initialize {
+                command.arg("--init");
+            }
+            checked(&mut command, tr!(REPO_CONFIG_UPDATE_ERROR)).map(|_| ())
+        };
+        on_progress(RemoteProgress {
+            percent: None,
+            detail: preview.update_modules_label().unwrap().to_owned(),
+        });
+        if let Err(cleanup) = update() {
+            return Err(Box::new(RemoteFailure {
+                message: tr_format!(RemotePulled, oid = head_oid, cleanup),
+                fetched: fetched.clone(),
+            }));
+        }
+    }
+    Ok(result)
+}
+
+fn pull_branch(
+    preview: &RemotePreview,
+    strategy: PullStrategy,
+    on_progress: &mut dyn FnMut(RemoteProgress),
+) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     if preview.endpoint.is_none() {
         on_progress(RemoteProgress {
             percent: None,
@@ -1159,7 +1228,7 @@ fn fetch_for_pull(
             "--no-tags",
             "--no-prune",
             "--no-prune-tags",
-            "--no-recurse-submodules",
+            preview.submodules,
             "--no-update-head-ok",
             "--no-auto-maintenance",
             "--no-write-commit-graph",
@@ -1301,7 +1370,7 @@ fn run_push(
         .args([
             "--no-mirror",
             "--no-follow-tags",
-            "--no-recurse-submodules",
+            preview.submodules,
             "--no-prune",
             "--receive-pack",
         ])

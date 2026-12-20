@@ -1146,7 +1146,8 @@ impl DesktopView {
         } else {
             self.cached_commit_graph(has_worktree)
         };
-        let columns = LogColumns::new(width, graph, self.commit_time_format);
+        let mut columns = LogColumns::new(width, graph, self.commit_time_format);
+        columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
         let graph_width = columns.graph_width;
         let header_row = (count > 0).then(|| columns.header(cx, Self::set_commit_time_format));
 
@@ -2921,7 +2922,13 @@ impl DesktopView {
         let name = &reference.name;
         let full_ref = format!("{prefix}{name}");
         let active = self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
-        let hover_label = tr_format!(LogClickFilterLog, name);
+        let mut hover_label = tr_format!(LogClickFilterLog, name);
+        if reference.kind == CommitRefKind::Tag
+            && let Some(s) = self.active_branch_snapshot()
+            && let Some(group) = s.tag_groups.get(name).and_then(|d| d.group.as_ref())
+        {
+            hover_label = format!("{group} · {hover_label}");
+        }
         div()
             .id(("containing-ref-pill", index))
             .role(Role::Button)
@@ -3795,6 +3802,7 @@ pub(super) struct OpenHiddenRefs {
     pub(super) source: usize,
     oid: String,
     pub(super) skip: usize,
+    pub(super) end: usize,
     pub(super) position: Point<Pixels>,
 }
 
@@ -3868,6 +3876,7 @@ impl HiddenRefs {
 }
 
 pub(super) struct LogColumns {
+    pub(super) tag_groups: Option<Arc<BTreeMap<String, githalo::repository_settings::TagDisplay>>>,
     width: Pixels,
     graph: Option<graph::Graph>,
     graph_width: f32,
@@ -3887,6 +3896,7 @@ impl LogColumns {
             width,
             graph,
             graph_width: natural_width.min(f32::from(width) / 3.2).max(38.),
+            tag_groups: None,
             author_width: if width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH) {
                 Some(px(118.))
             } else if width >= px(500.) {
@@ -4015,7 +4025,7 @@ impl LogColumns {
         &self,
         commit: &Commit,
         source: usize,
-        mut refs: impl Iterator<Item = &'a CommitRef>,
+        refs: impl Iterator<Item = &'a CommitRef>,
         exact_time: String,
         bind_branch: impl Fn(Div, String) -> Div,
         open_more: impl Fn(&OpenHiddenRefs, &mut Window, &mut App) + 'static,
@@ -4037,14 +4047,12 @@ impl LogColumns {
                     .gap(px(5.))
                     .child(commit_subject(commit))
                     .when(width >= px(315.), |mut row| {
-                        for r in refs.by_ref().take(badge_slots) {
-                            let badge = ref_pill_compact(r).max_w(px(92.));
-                            row =
-                                row.child(badge.when_some(GraphBranch::reference(r), &bind_branch));
-                        }
-                        let extra_refs = refs.count();
-                        row.when(extra_refs > 0, |row| {
+                        let mut refs = refs.peekable();
+                        let mut offset = 0;
+                        let open_more = std::cell::LazyCell::new(|| Rc::new(open_more));
+                        let menu = |start: usize, end: usize, label: String| {
                             let oid = commit.oid.clone();
+                            let open_more = Rc::clone(&open_more);
                             let open =
                                 Rc::new(move |position, window: &mut Window, cx: &mut App| {
                                     cx.stop_propagation();
@@ -4052,7 +4060,8 @@ impl LogColumns {
                                         &OpenHiddenRefs {
                                             source,
                                             oid: oid.clone(),
-                                            skip: badge_slots,
+                                            skip: start,
+                                            end,
                                             position,
                                         },
                                         window,
@@ -4060,32 +4069,71 @@ impl LogColumns {
                                     );
                                 });
                             let right = open.clone();
-                            row.child(
-                                pill(
-                                    format!("+{extra_refs}"),
-                                    theme().card,
-                                    theme().border_strong,
-                                    theme().muted,
-                                )
-                                .id(("log-more-refs", source))
-                                .role(Role::Button)
-                                .aria_label(format!(
-                                    "{} +{extra_refs}",
-                                    tr!(BRANCH_MENU_BRANCHES_TAGS)
-                                ))
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .button_feedback()
-                                .on_click(move |event, window, cx| {
-                                    open(event.position(), window, cx);
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    move |event, window, cx| {
-                                        right(event.position, window, cx);
-                                    },
-                                ),
+                            pill(
+                                label.clone(),
+                                theme().card,
+                                theme().border_strong,
+                                theme().muted,
                             )
+                            .id(("log-more-refs", start))
+                            .role(Role::Button)
+                            .aria_label(format!("{} {label}", tr!(BRANCH_MENU_BRANCHES_TAGS)))
+                            .max_w(px(112.))
+                            .overflow_hidden()
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .button_feedback()
+                            .on_click(move |event, w, cx| open(event.position(), w, cx))
+                            .on_mouse_down(MouseButton::Right, move |event, w, cx| {
+                                right(event.position, w, cx)
+                            })
+                        };
+                        for _ in 0..badge_slots {
+                            let Some(r) = refs.next() else { break };
+                            let start = offset;
+                            offset += 1;
+                            if r.kind == CommitRefKind::Tag
+                                && let Some(groups) = &self.tag_groups
+                                && let Some(group) =
+                                    groups.get(&r.name).and_then(|d| d.group.as_ref())
+                            {
+                                while refs
+                                    .next_if(|next| {
+                                        next.kind == CommitRefKind::Tag
+                                            && groups.get(&next.name).and_then(|d| d.group.as_ref())
+                                                == Some(group)
+                                    })
+                                    .is_some()
+                                {
+                                    offset += 1;
+                                }
+                                if offset > start + 1 {
+                                    row = row.child(menu(
+                                        start,
+                                        offset,
+                                        format!("{} ×{}", group, offset - start),
+                                    ));
+                                    continue;
+                                }
+                            }
+                            let badge = if r.kind == CommitRefKind::Tag
+                                && let Some(short) = self
+                                    .tag_groups
+                                    .as_ref()
+                                    .and_then(|tags| tags.get(&r.name))
+                                    .and_then(|d| d.short_name.as_deref())
+                            {
+                                compact_tag(short)
+                            } else {
+                                ref_pill_compact(r)
+                            }
+                            .max_w(px(92.));
+                            row =
+                                row.child(badge.when_some(GraphBranch::reference(r), &bind_branch));
+                        }
+                        let extra_refs = refs.count();
+                        row.when(extra_refs > 0, |row| {
+                            row.child(menu(offset, usize::MAX, format!("+{extra_refs}")))
                         })
                     }),
             )
@@ -4295,15 +4343,19 @@ pub(super) fn ref_pill_compact(reference: &CommitRef) -> Div {
         )
         .max_w(px(220.))
         .truncate(),
-        CommitRefKind::Tag => pill(
-            format!("⚑ {}", middle_truncate_branch(&reference.name, 20)),
-            theme().warn_bg,
-            theme().warn_border,
-            theme().warning,
-        )
-        .max_w(px(170.))
-        .truncate(),
+        CommitRefKind::Tag => compact_tag(&reference.name),
     }
+}
+
+fn compact_tag(name: &str) -> Div {
+    pill(
+        format!("⚑ {}", middle_truncate_branch(name, 20)),
+        theme().warn_bg,
+        theme().warn_border,
+        theme().warning,
+    )
+    .max_w(px(170.))
+    .truncate()
 }
 
 fn containing_refs_summary(branches: usize, tags: usize, locale: githalo::i18n::Locale) -> String {
@@ -9411,6 +9463,7 @@ mod tests {
             source: 0,
             oid: commit.oid.clone(),
             skip: 3,
+            end: usize::MAX,
             position: Default::default(),
         };
         assert_eq!(click.commit(std::slice::from_ref(&commit)), Some(&commit));

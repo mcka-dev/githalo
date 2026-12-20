@@ -154,6 +154,7 @@ fn push_after_pull(
         || current.tracking_ref != pull.tracking_ref
         || current.endpoint != pull.endpoint
         || updated.endpoint != push.endpoint
+        || updated.submodules != push.submodules
     {
         return Err(STALE.get().into());
     }

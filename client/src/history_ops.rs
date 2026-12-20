@@ -728,7 +728,7 @@ pub fn create_tag(
         return Err(tr_format!(HistoryTagAlreadyExists, name));
     }
     let commit = checkout.commit_metadata(commit_oid)?;
-    let trimmed_msg = message.map(str::trim).filter(|m| !m.is_empty());
+    let trimmed_msg = crate::git::tag_message(&target.root, name, message)?;
     let mut cmd = checkout.write_command();
     if let Some(msg) = trimmed_msg {
         cmd.args(["tag", "-a", "-m", msg, "--", name, &commit.oid]);

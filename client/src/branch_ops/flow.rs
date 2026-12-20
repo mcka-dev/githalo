@@ -175,9 +175,15 @@ impl Flow {
                 {
                     return Err(tr!(LOCAL_FLOW_TAG).into());
                 }
+                let message = crate::git::tag_message(&snapshot.worktree().root, &tag, None)?;
                 let merged = merge(snapshot, production, oid)?;
+                let mut command = state.command();
+                command.arg("tag");
+                if let Some(message) = message {
+                    command.args(["-m", message]);
+                }
                 checked(
-                    state.command().args(["tag", "--", &tag, &merged]),
+                    command.args(["--", &tag, &merged]),
                     tr!(LOCAL_FLOW_TAG_FAILED),
                 )?;
                 let next = read_branches(snapshot.worktree())?;
