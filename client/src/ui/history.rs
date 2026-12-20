@@ -42,7 +42,9 @@ use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod list;
 mod preview;
+pub(super) use list::LogHost;
 
 pub(super) fn missing_parent_panel<V: 'static>(
     parent: &MissingCommitParent,
@@ -747,18 +749,12 @@ impl DesktopView {
         indices
     }
 
-    pub(super) fn cached_commit_graph(&self) -> Option<Rc<graph::Graph>> {
-        let commits = &self.workspace.commits;
-        if commits.is_empty() {
-            return None;
-        }
-        let mut cache = self.history_details.log_cache.borrow_mut();
-        Some(
-            cache
-                .graph
-                .get_or_insert_with(|| Rc::new(graph::Graph::from_commits(commits)))
-                .clone(),
-        )
+    pub(super) fn cached_commit_graph(&self, with_worktree: bool) -> Option<graph::Graph> {
+        self.history_details
+            .log_cache
+            .borrow_mut()
+            .graphs
+            .get(&self.workspace.commits, with_worktree)
     }
 
     pub(super) fn log_worktree_selected(&self) -> bool {
@@ -789,15 +785,43 @@ impl DesktopView {
         self.select_log_worktree(cx);
     }
 
+    fn commit_range_action(
+        &self,
+        visible: &[usize],
+        target: usize,
+        fallback: Option<usize>,
+    ) -> Option<Action> {
+        let primary = &self.workspace.commits.get(target)?.oid;
+        let anchor = self
+            .workspace
+            .selection_anchor
+            .as_ref()
+            .or(self.workspace.selected_commit.as_ref())
+            .unwrap_or(primary);
+        let start = self
+            .workspace
+            .commit_position(anchor)
+            .filter(|index| visible.binary_search(index).is_ok())
+            .or(fallback)?;
+        let oids = visible_commit_range(visible, start, target)
+            .iter()
+            .map(|&index| self.workspace.commits[index].oid.clone())
+            .collect();
+        Some(Action::SelectCommits {
+            oids,
+            primary: Some(primary.clone()),
+            anchor: Some(anchor.clone()),
+        })
+    }
+
     fn handle_commit_click(
         &mut self,
-        oid: &str,
+        source: usize,
         shift: bool,
         toggle: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.log_focus.focus(window, cx);
+        let oid = self.workspace.commits[source].oid.as_str();
         if self.log_worktree_selected() {
             // A hidden commit selection must not act as a range or toggle anchor.
             self.dispatch(Action::SelectCommit(oid.to_owned()), cx);
@@ -805,32 +829,10 @@ impl DesktopView {
         }
         if shift {
             let visible = self.visible_commit_indices(cx);
-            let anchor = self
-                .workspace
-                .selection_anchor
-                .as_deref()
-                .or(self.workspace.selected_commit.as_deref())
-                .unwrap_or(oid)
-                .to_owned();
-            let pos_of = |target: &str| {
-                visible
-                    .binary_search(&self.workspace.commit_position(target)?)
-                    .ok()
-            };
-            if let (Some(a), Some(b)) = (pos_of(&anchor), pos_of(oid)) {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                let oids: Vec<String> = visible[lo..=hi]
-                    .iter()
-                    .filter_map(|&idx| self.workspace.commits.get(idx).map(|c| c.oid.clone()))
-                    .collect();
-                self.dispatch(
-                    Action::SelectCommits {
-                        oids,
-                        primary: Some(oid.to_owned()),
-                        anchor: Some(anchor),
-                    },
-                    cx,
-                );
+            if visible.binary_search(&source).is_ok()
+                && let Some(action) = self.commit_range_action(&visible, source, None)
+            {
+                self.dispatch(action, cx);
                 return;
             }
         }
@@ -893,45 +895,17 @@ impl DesktopView {
             self.select_log_worktree(cx);
             return;
         };
-        let Some(next_oid) = self
-            .workspace
-            .commits
-            .get(visible[next_pos])
-            .map(|c| c.oid.clone())
-        else {
-            return;
-        };
-        if extend {
-            let anchor_oid = self
-                .workspace
-                .selection_anchor
-                .clone()
-                .or_else(|| self.workspace.selected_commit.clone())
-                .unwrap_or_else(|| next_oid.clone());
-            let anchor_pos = self
-                .workspace
-                .commit_position(&anchor_oid)
-                .and_then(|index| visible.binary_search(&index).ok())
-                .unwrap_or(cur_pos.unwrap_or(next_pos));
-            let (lo, hi) = if anchor_pos <= next_pos {
-                (anchor_pos, next_pos)
-            } else {
-                (next_pos, anchor_pos)
-            };
-            let oids: Vec<String> = visible[lo..=hi]
-                .iter()
-                .filter_map(|&idx| self.workspace.commits.get(idx).map(|c| c.oid.clone()))
-                .collect();
-            self.dispatch(
-                Action::SelectCommits {
-                    oids,
-                    primary: Some(next_oid),
-                    anchor: Some(anchor_oid),
-                },
-                cx,
-            );
+        let target = visible[next_pos];
+        let action = if extend {
+            let fallback = visible[cur_pos.unwrap_or(next_pos)];
+            self.commit_range_action(&visible, target, Some(fallback))
         } else {
-            self.dispatch(Action::SelectCommit(next_oid), cx);
+            None
+        };
+        if let Some(action) = action {
+            self.dispatch(action, cx);
+        } else if let Some(commit) = self.workspace.commits.get(target) {
+            self.dispatch(Action::SelectCommit(commit.oid.clone()), cx);
         }
         self.log_scroll.scroll_to_item(
             next_pos + usize::from(has_worktree),
@@ -1145,18 +1119,8 @@ impl DesktopView {
         let offset = usize::from(has_worktree);
         let graph = if filtered || count == 0 {
             None
-        } else if has_worktree {
-            let mut cache = self.history_details.log_cache.borrow_mut();
-            Some(
-                cache
-                    .working_tree_graph
-                    .get_or_insert_with(|| {
-                        Rc::new(graph::Graph::with_working_tree(&self.workspace.commits))
-                    })
-                    .clone(),
-            )
         } else {
-            self.cached_commit_graph()
+            self.cached_commit_graph(has_worktree)
         };
         let columns = LogColumns::new(width, graph, self.commit_time_format);
         let graph_width = columns.graph_width;
@@ -1192,133 +1156,33 @@ impl DesktopView {
                 empty(message).into_any_element()
             }
         } else {
-            let view = cx.weak_entity();
-            uniform_list("commit-list", count + offset, move |range, window, cx| {
-                let Some(entity) = view.upgrade() else {
-                    return Vec::new();
-                };
-                let view = entity.read(cx);
-                range
-                    .filter_map(|index| {
+            columns
+                .list(
+                    "commit-list",
+                    &self.workspace.commits,
+                    count + offset,
+                    &self.log_scroll,
+                    cx,
+                    move |view, index, row| {
                         if index < offset {
                             return Some(
-                                view.log_worktree_row(columns.graph.as_deref(), graph_width)
-                                    .on_click(
-                                        window.listener_for(&entity, Self::click_log_worktree),
-                                    ),
+                                view.log_worktree_row(row.columns.graph.as_ref(), graph_width)
+                                    .on_click(row.listener(Self::click_log_worktree)),
                             );
                         }
-                        let source = visible[index - offset];
+                        let source = *visible.get(index - offset)?;
                         let commit = view.workspace.commits.get(source)?;
-                        let selected = if view.log_worktree_selected() {
-                            false
-                        } else if !view.workspace.selected_commits.is_empty() {
-                            view.workspace
-                                .selected_commits
-                                .iter()
-                                .any(|oid| oid == &commit.oid)
-                        } else {
-                            view.workspace.selected_commit.as_deref() == Some(commit.oid.as_str())
-                        };
-                        let oid = commit.oid.clone();
-                        let context_oid = commit.oid.clone();
-                        Some(
-                            columns
-                                .row(
-                                    commit,
-                                    source,
-                                    selected,
-                                    commit.refs.iter(),
-                                    |badge, reference| {
-                                        let oid = commit.oid.clone();
-                                        badge.on_mouse_down(
-                                            MouseButton::Right,
-                                            window.listener_for(
-                                                &entity,
-                                                move |view, event: &MouseDownEvent, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let Some(target) =
-                                                        view.active_worktree().cloned()
-                                                    else {
-                                                        return;
-                                                    };
-                                                    view.log_focus.focus(window, cx);
-                                                    view.dispatch(
-                                                        Action::SelectCommit(oid.clone()),
-                                                        cx,
-                                                    );
-                                                    view.open_menu(
-                                                        MenuKind::GraphBranch(GraphBranch::new(
-                                                            target,
-                                                            oid.clone(),
-                                                            reference.clone(),
-                                                        )),
-                                                        event.position,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                    },
-                                    window.listener_for(&entity, Self::open_hidden_refs),
-                                )
-                                .on_click(window.listener_for(
-                                    &entity,
-                                    move |view, event: &gpui::ClickEvent, window, cx| {
-                                        let mods = event.modifiers();
-                                        let toggle = mods.secondary(cx);
-                                        view.handle_commit_click(
-                                            &oid, mods.shift, toggle, window, cx,
-                                        );
-                                    },
-                                ))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    window.listener_for(
-                                        &entity,
-                                        move |view, event: &gpui::MouseDownEvent, window, cx| {
-                                            view.log_focus.focus(window, cx);
-                                            let in_multi = !view.log_worktree_selected()
-                                                && view.workspace.selected_commits.len() > 1
-                                                && view
-                                                    .workspace
-                                                    .selected_commits
-                                                    .iter()
-                                                    .any(|o| o == &context_oid);
-                                            if in_multi {
-                                                view.open_menu(
-                                                    MenuKind::Commits(
-                                                        view.workspace.selected_commits.clone(),
-                                                    ),
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                view.dispatch(
-                                                    Action::SelectCommit(context_oid.clone()),
-                                                    cx,
-                                                );
-                                                view.open_menu(
-                                                    MenuKind::Commit(context_oid.clone()),
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                            cx.stop_propagation();
-                                        },
-                                    ),
-                                ),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .track_scroll(&self.log_scroll)
-            .flex_1()
-            .min_h_0()
-            .into_any_element()
+                        let selected = !view.log_worktree_selected()
+                            && if view.workspace.selected_commits.is_empty() {
+                                view.workspace.selected_commit.as_deref()
+                                    == Some(commit.oid.as_str())
+                            } else {
+                                view.workspace.selected_commits.contains(&commit.oid)
+                            };
+                        Some(row.commit(commit, source, selected, commit.refs.iter()))
+                    },
+                )
+                .into_any_element()
         };
         div()
             .key_context("CommitLog")
@@ -1364,26 +1228,6 @@ impl DesktopView {
                 )
             })
             .child(content)
-    }
-
-    fn open_hidden_refs(
-        &mut self,
-        event: &OpenHiddenRefs,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(commit) = event.commit(&self.workspace.commits) else {
-            return;
-        };
-        let Some(target) = self.active_worktree() else {
-            return;
-        };
-        let Some(hidden) = HiddenRefs::new(target, commit, commit.refs.iter(), event.skip) else {
-            return;
-        };
-        self.log_focus.focus(window, cx);
-        self.dispatch(Action::SelectCommit(hidden.oid.clone()), cx);
-        self.open_menu(MenuKind::HiddenRefs(hidden), event.position, window, cx);
     }
 
     fn log_worktree_row(&self, graph: Option<&graph::Graph>, width: f32) -> Stateful<Div> {
@@ -3864,7 +3708,13 @@ fn pane_heading(title: &'static str, subtitle: Option<String>) -> Div {
 }
 
 // None represents the Working Tree node, which has no commit OID.
-fn next_log_commit(
+pub(super) fn visible_commit_range(visible: &[usize], anchor: usize, target: usize) -> &[usize] {
+    let start = visible.partition_point(|&i| i < anchor.min(target));
+    let end = visible.partition_point(|&i| i <= anchor.max(target));
+    &visible[start..end]
+}
+
+pub(super) fn next_log_commit(
     current: Option<usize>,
     count: usize,
     delta: isize,
@@ -3983,7 +3833,7 @@ impl HiddenRefs {
 
 pub(super) struct LogColumns {
     width: Pixels,
-    graph: Option<Rc<graph::Graph>>,
+    graph: Option<graph::Graph>,
     graph_width: f32,
     author_width: Option<Pixels>,
     time_format: CommitTimeFormat,
@@ -3993,7 +3843,7 @@ pub(super) struct LogColumns {
 impl LogColumns {
     pub(super) fn new(
         width: Pixels,
-        graph: Option<Rc<graph::Graph>>,
+        graph: Option<graph::Graph>,
         time_format: CommitTimeFormat,
     ) -> Self {
         let natural_width = graph.as_ref().map_or(18., |g| g.width);
@@ -4560,8 +4410,7 @@ struct LogViewCache {
     page: Weak<Vec<Commit>>,
     query: String,
     visible_indices: Option<Rc<Vec<usize>>>,
-    graph: Option<Rc<graph::Graph>>,
-    working_tree_graph: Option<Rc<graph::Graph>>,
+    graphs: graph::CommitGraphs,
 }
 
 #[derive(Default)]
@@ -9528,6 +9377,16 @@ mod tests {
         commit.oid = "d".repeat(40);
         assert!(click.commit(&[commit]).is_none());
         assert!(click.commit(&[]).is_none());
+    }
+
+    #[test]
+    fn shift_range_preserves_graph_order_and_skips_filtered_commits() {
+        let visible = [0, 2, 4, 7, 9];
+        assert_eq!(visible_commit_range(&visible, 2, 7), &[2, 4, 7]);
+        assert_eq!(visible_commit_range(&visible, 7, 2), &[2, 4, 7]);
+        assert_eq!(visible_commit_range(&visible, 4, 4), &[4]);
+        assert_eq!(visible_commit_range(&visible, 1, 5), &[2, 4]);
+        assert!(visible_commit_range(&[], 0, 0).is_empty());
     }
 
     #[test]

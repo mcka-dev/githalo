@@ -45,7 +45,7 @@ struct MessageLog {
     filter: Entity<TextField>,
     scroll: gpui::ScrollHandle,
     rows: Option<Vec<Commit>>,
-    graph: Option<Rc<super::graph::Graph>>,
+    graph: Option<super::graph::Graph>,
     selected: Option<usize>,
     message: Option<String>,
     error: Option<String>,
@@ -358,7 +358,7 @@ impl DesktopView {
                 };
                 match result {
                     Ok(rows) => {
-                        log.graph = Some(Rc::new(super::graph::Graph::from_commits(&rows)));
+                        log.graph = Some(super::graph::Graph::from_commits(&rows));
                         log.rows = Some(rows);
                     }
                     Err(error) => log.error = Some(error),

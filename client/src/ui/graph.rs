@@ -23,10 +23,44 @@ const COLOR_COUNT: usize = 8;
 const SPACING: f32 = 12.;
 const INSET: f32 = 8.;
 
+#[derive(Clone)]
 pub(super) struct Graph {
-    rows: Vec<GraphRow>,
+    rows: Rc<Vec<GraphRow>>,
     working_tree_edge: Option<LaneColor>,
     pub width: f32,
+}
+
+#[derive(Default)]
+pub(super) struct CommitGraphs {
+    history: Option<Graph>,
+    working_tree: Option<Graph>,
+}
+
+impl CommitGraphs {
+    // Owned by one log page. Only a HEAD below other tips needs a separate lane.
+    pub(super) fn get(&mut self, commits: &[Commit], with_worktree: bool) -> Option<Graph> {
+        if commits.is_empty() {
+            return None;
+        }
+        let history = || Graph::from_commits(commits);
+        if !with_worktree {
+            return Some(self.history.get_or_insert_with(history).clone());
+        }
+        let graph = self.working_tree.get_or_insert_with(|| {
+            let head = commits.iter().position(is_head);
+            if let Some(index @ 1..) = head {
+                return Graph::commit_graph(commits, Some(&commits[index]));
+            }
+            let mut graph = self.history.get_or_insert_with(history).clone();
+            graph.working_tree_edge = head.map(|index| graph.rows[index].color);
+            graph
+        });
+        Some(graph.clone())
+    }
+}
+
+fn is_head(commit: &Commit) -> bool {
+    commit.refs.iter().any(|r| r.kind == CommitRefKind::Head)
 }
 
 struct GraphRow {
@@ -59,12 +93,12 @@ impl Graph {
         Self::commit_graph(commits, None)
     }
 
-    pub(super) fn with_working_tree(commits: &[Commit]) -> Self {
-        // A branch filter may exclude HEAD or put another branch first.
-        let head = commits
-            .iter()
-            .find(|c| c.refs.iter().any(|r| r.kind == CommitRefKind::Head));
-        Self::commit_graph(commits, head)
+    fn incoming(&self, index: usize) -> Option<LaneColor> {
+        if index == 0 && self.rows[index].is_head {
+            self.working_tree_edge
+        } else {
+            self.rows[index].incoming
+        }
     }
 
     fn commit_graph(commits: &[Commit], head: Option<&Commit>) -> Self {
@@ -102,7 +136,7 @@ impl Graph {
         let mut width = 1;
         let rows = rows
             .map(|(commit, parents)| {
-                let is_head = commit.refs.iter().any(|r| r.kind == CommitRefKind::Head);
+                let is_head = is_head(commit);
                 let existing = lanes
                     .iter()
                     .position(|lane| lane.is_some_and(|(oid, _)| oid == commit.oid));
@@ -165,7 +199,7 @@ impl Graph {
             })
             .collect();
         Self {
-            rows,
+            rows: Rc::new(rows),
             working_tree_edge,
             width: INSET * 2. + (width - 1) as f32 * SPACING,
         }
@@ -423,7 +457,7 @@ pub(super) fn working_tree_cell(
     .flex_shrink_0()
 }
 
-pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> impl IntoElement {
+pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
@@ -452,7 +486,7 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
                 stroke.paint_vertical(window, at(lane), top, bottom, color.resolve(t));
             }
             let x = at(row.node);
-            if let Some(color) = row.incoming {
+            if let Some(color) = graph.incoming(row_index) {
                 stroke.paint_vertical(window, x, top, mid, color.resolve(t));
             }
             for &(lane, color) in &row.parents {
@@ -503,19 +537,35 @@ mod tests {
             name: "develop".into(),
             kind: CommitRefKind::Head,
         });
-        let graph = Graph::with_working_tree(&commits);
+        let mut cache = CommitGraphs::default();
+        let graph = cache.get(&commits, true).unwrap();
+        let plain = cache.get(&commits, false).unwrap();
+        assert!(!Rc::ptr_eq(&plain.rows, &graph.rows));
+        assert_eq!(plain.rows[0].node, 0);
         assert!(graph.working_tree_edge.unwrap().is_unpushed);
         assert_ne!(graph.rows[0].node, 0);
         assert_eq!(graph.rows[0].through[0].0, 0);
         assert_eq!(graph.rows[1].node, 0);
         assert!(graph.rows[1].incoming.unwrap().is_unpushed);
 
-        let filtered = Graph::with_working_tree(&commits[..1]);
+        let mut cache = CommitGraphs::default();
+        let filtered = cache.get(&commits[..1], true).unwrap();
+        let plain = cache.get(&commits[..1], false).unwrap();
+        assert!(Rc::ptr_eq(&plain.rows, &filtered.rows));
         assert!(filtered.working_tree_edge.is_none());
-        assert!(filtered.rows[0].incoming.is_none());
-        let journal = Graph::from_commits(&commits[1..]);
-        assert!(journal.working_tree_edge.is_none());
-        assert!(journal.rows[0].incoming.is_none());
+        assert!(filtered.incoming(0).is_none());
+
+        for first_with_worktree in [true, false] {
+            let mut cache = CommitGraphs::default();
+            let first = cache.get(&commits[1..], first_with_worktree).unwrap();
+            let journal = cache.get(&commits[1..], false).unwrap();
+            let graph = cache.get(&commits[1..], true).unwrap();
+            assert!(Rc::ptr_eq(&first.rows, &journal.rows));
+            assert!(Rc::ptr_eq(&journal.rows, &graph.rows));
+            assert!(journal.working_tree_edge.is_none());
+            assert!(journal.incoming(0).is_none());
+            assert!(graph.incoming(0).unwrap().is_unpushed);
+        }
     }
 
     #[test]

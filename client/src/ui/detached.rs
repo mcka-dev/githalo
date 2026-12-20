@@ -248,7 +248,7 @@ impl DesktopView {
             // The main list may still show the previous branch while a read is pending.
             if !self.workspace.history_loading {
                 log.commits = self.workspace.commits.clone();
-                log.graph = self.cached_commit_graph();
+                log.graph = self.cached_commit_graph(false);
                 log.selection.extend(
                     self.workspace
                         .selected_commits
@@ -352,7 +352,7 @@ struct Log {
     target: WorktreeTarget,
     selected_file: Option<CommitChangeFileTarget>,
     commits: Arc<Vec<Commit>>,
-    graph: Option<Rc<graph::Graph>>,
+    graph: Option<graph::Graph>,
     selected: Option<usize>,
     files: Vec<ChangedFile>,
     parents: Vec<git_history::ParentChangesGroup>,
@@ -539,7 +539,7 @@ impl Inspector {
                 match result {
                     Ok(LoadedHistory::File(entries)) => {
                         let log = v.log.as_mut().unwrap();
-                        log.graph = Some(Rc::new(graph::Graph::from_file_log(&entries)));
+                        log.graph = Some(graph::Graph::from_file_log(&entries));
                         let (commits, paths) = entries
                             .into_iter()
                             .map(|entry| (entry.commit, entry.change.path))
@@ -550,7 +550,7 @@ impl Inspector {
                     }
                     Ok(LoadedHistory::Repository(commits)) => {
                         let log = v.log.as_mut().unwrap();
-                        log.graph = Some(Rc::new(graph::Graph::from_commits(&commits)));
+                        log.graph = Some(graph::Graph::from_commits(&commits));
                         log.commits = Arc::new(commits);
                         v.filter_log_at(Some(&preferred), cx);
                     }
@@ -1183,69 +1183,29 @@ impl Inspector {
                 .update(cx, |v, cx| v.set_commit_time_format(format, cx));
             cx.notify();
         });
-        let commits = uniform_list(
-            "inspector-history",
-            log.visible.as_ref().map_or(log.commits.len(), Vec::len),
-            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
-                let log = view.log.as_ref().unwrap();
-                range
-                    .map(|i| {
-                        let i = log.visible.as_ref().map_or(i, |v| v[i]);
-                        let commit = &log.commits[i];
-                        columns
-                            .row(
-                                commit,
-                                i,
-                                log.selection.contains(&i),
-                                log.visible_refs(commit),
-                                |badge, reference| {
-                                    badge.on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |v, event: &gpui::MouseDownEvent, w, cx| {
-                                                cx.stop_propagation();
-                                                v.log_graph_focus.focus(w, cx);
-                                                if !v.log.as_ref().is_some_and(|l| {
-                                                    l.selection.len() == 1
-                                                        && l.selection.contains(&i)
-                                                }) {
-                                                    v.select_commit(i, cx);
-                                                }
-                                                v.show_commit_menu(
-                                                    event.position,
-                                                    Some(reference.clone()),
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    )
-                                },
-                                cx.listener(Self::show_hidden_refs),
-                            )
-                            .on_click(cx.listener(move |v, event: &gpui::ClickEvent, w, cx| {
-                                let m = event.modifiers();
-                                v.log_graph_focus.focus(w, cx);
-                                v.select_nodes(i, m.control || m.platform, m.shift, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
-                                    v.log_graph_focus.focus(w, cx);
-                                    if !v.log.as_ref().is_some_and(|l| l.selection.contains(&i)) {
-                                        v.select_commit(i, cx);
-                                    }
-                                    v.show_commit_menu(event.position, None, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.log_scroll)
-        .flex_1()
-        .min_w_0()
-        .h_full();
+        let commits = columns
+            .list(
+                "inspector-history",
+                &log.commits,
+                log.visible.as_ref().map_or(log.commits.len(), Vec::len),
+                &self.log_scroll,
+                cx,
+                |view, index, row| {
+                    let log = view.log.as_ref()?;
+                    let source = match &log.visible {
+                        Some(visible) => *visible.get(index)?,
+                        None => index,
+                    };
+                    let commit = log.commits.get(source)?;
+                    Some(row.commit(
+                        commit,
+                        source,
+                        log.selection.contains(&source),
+                        log.visible_refs(commit),
+                    ))
+                },
+            )
+            .h_full();
         let files = uniform_list(
             "inspector-files",
             log.files().len(),

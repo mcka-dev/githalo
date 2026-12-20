@@ -211,12 +211,11 @@ impl Log {
         let mut cursor = index;
         if extend {
             let anchor = *self.anchor.get_or_insert(index);
-            let range = anchor.min(index)..=anchor.max(index);
             if let Some(visible) = self.visible.as_ref() {
                 self.selection
-                    .extend(visible.iter().copied().filter(|i| range.contains(i)));
+                    .extend(history::visible_commit_range(visible, anchor, index));
             } else {
-                self.selection.extend(range);
+                self.selection.extend(anchor.min(index)..=anchor.max(index));
             }
         } else if toggle && self.selection.len() > 1 && self.selection.remove(&index) {
             cursor = *self.selection.first().unwrap();
@@ -226,6 +225,70 @@ impl Log {
             self.anchor = Some(index);
         }
         self.selected = Some(cursor);
+    }
+}
+
+impl history::LogHost for Inspector {
+    fn log_page(&self) -> Option<&Arc<Vec<Commit>>> {
+        self.log.as_ref().map(|log| &log.commits)
+    }
+
+    fn log_click(
+        &mut self,
+        source: usize,
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.modifiers();
+        self.log_graph_focus.focus(window, cx);
+        self.select_nodes(
+            source,
+            modifiers.control || modifiers.platform,
+            modifiers.shift,
+            cx,
+        );
+    }
+
+    fn log_menu(
+        &mut self,
+        source: usize,
+        branch: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.log_graph_focus.focus(window, cx);
+        if !self.log.as_ref().is_some_and(|log| {
+            log.selection.contains(&source) && (branch.is_none() || log.selection.len() == 1)
+        }) {
+            self.select_commit(source, cx);
+        }
+        self.show_commit_menu(position, branch, cx);
+    }
+
+    fn show_hidden_refs(
+        &mut self,
+        event: &history::OpenHiddenRefs,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(log) = self.log.as_ref() else { return };
+        let Some(commit) = event.commit(&log.commits) else {
+            return;
+        };
+        let Some(hidden) =
+            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), event.skip)
+        else {
+            return;
+        };
+        self.log_graph_focus.focus(w, cx);
+        if log.selection.len() != 1 || !log.selection.contains(&event.source) {
+            self.select_commit(event.source, cx);
+        }
+        self.popup = None;
+        self.menu = Some(window_menu::Popup::for_hidden_refs(event.position, hidden));
+        cx.notify();
     }
 }
 
@@ -321,8 +384,11 @@ impl Inspector {
         let Some(i) = log.filtered_position().or(log.selected) else {
             return;
         };
-        let next = if forward { i + 1 } else { i.saturating_sub(1) };
-        if next != i && next < log.visible.as_ref().map_or(log.commits.len(), Vec::len) {
+        let count = log.visible.as_ref().map_or(log.commits.len(), Vec::len);
+        let delta = if forward { 1 } else { -1 };
+        if let Some(next) = history::next_log_commit(Some(i), count, delta, false)
+            && next != i
+        {
             self.select_nodes(
                 log.visible.as_ref().map_or(next, |v| v[next]),
                 false,
@@ -506,30 +572,6 @@ impl Inspector {
             }
         }
         state
-    }
-
-    pub(super) fn show_hidden_refs(
-        &mut self,
-        event: &history::OpenHiddenRefs,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(log) = self.log.as_ref() else { return };
-        let Some(commit) = event.commit(&log.commits) else {
-            return;
-        };
-        let Some(hidden) =
-            history::HiddenRefs::new(&log.target, commit, log.visible_refs(commit), event.skip)
-        else {
-            return;
-        };
-        self.log_graph_focus.focus(w, cx);
-        if log.selection.len() != 1 || !log.selection.contains(&event.source) {
-            self.select_commit(event.source, cx);
-        }
-        self.popup = None;
-        self.menu = Some(window_menu::Popup::for_hidden_refs(event.position, hidden));
-        cx.notify();
     }
 
     pub(super) fn show_commit_menu(

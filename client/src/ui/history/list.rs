@@ -1,0 +1,220 @@
+use super::*;
+use gpui::{ClickEvent, Entity, UniformList, UniformListScrollHandle};
+
+pub(in crate::ui) trait LogHost: Sized + 'static {
+    fn log_page(&self) -> Option<&Arc<Vec<Commit>>>;
+
+    fn log_click(
+        &mut self,
+        source: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+
+    fn log_menu(
+        &mut self,
+        source: usize,
+        branch: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+
+    fn show_hidden_refs(
+        &mut self,
+        event: &OpenHiddenRefs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+}
+
+pub(in crate::ui) struct LogRow<'a, T: LogHost> {
+    pub(super) columns: &'a LogColumns,
+    entity: &'a Entity<T>,
+    window: &'a Window,
+    page: &'a Weak<Vec<Commit>>,
+}
+
+// A row index is only valid for the page that produced the graph and its listeners.
+fn same_page(page: &Weak<Vec<Commit>>, current: Option<&Arc<Vec<Commit>>>) -> bool {
+    current.is_some_and(|commits| std::ptr::eq(page.as_ptr(), Arc::as_ptr(commits)))
+}
+
+impl LogColumns {
+    pub(in crate::ui) fn list<T: LogHost>(
+        self,
+        id: &'static str,
+        page: &Arc<Vec<Commit>>,
+        count: usize,
+        scroll: &UniformListScrollHandle,
+        cx: &Context<T>,
+        render: impl Fn(&T, usize, &LogRow<'_, T>) -> Option<Stateful<Div>> + 'static,
+    ) -> UniformList {
+        let host = cx.weak_entity();
+        let page = Arc::downgrade(page);
+        uniform_list(id, count, move |range, window, cx| {
+            let Some(entity) = host.upgrade() else {
+                return Vec::new();
+            };
+            let view = entity.read(cx);
+            if !same_page(&page, view.log_page()) {
+                return Vec::new();
+            }
+            let row = LogRow {
+                columns: &self,
+                entity: &entity,
+                window,
+                page: &page,
+            };
+            range
+                .filter_map(|index| render(view, index, &row))
+                .collect()
+        })
+        .track_scroll(scroll)
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+    }
+}
+
+impl<T: LogHost> LogRow<'_, T> {
+    pub(super) fn listener<E: 'static>(
+        &self,
+        action: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let page = self.page.clone();
+        self.window
+            .listener_for(self.entity, move |view, event, window, cx| {
+                if same_page(&page, view.log_page()) {
+                    action(view, event, window, cx);
+                }
+            })
+    }
+
+    fn context_menu(
+        &self,
+        source: usize,
+        branch: Option<String>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        self.listener(move |view, event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            view.log_menu(source, branch.clone(), event.position, window, cx);
+        })
+    }
+
+    pub(in crate::ui) fn commit<'a>(
+        &self,
+        commit: &'a Commit,
+        source: usize,
+        selected: bool,
+        refs: impl Iterator<Item = &'a CommitRef>,
+    ) -> Stateful<Div> {
+        self.columns
+            .row(
+                commit,
+                source,
+                selected,
+                refs,
+                |badge, reference| {
+                    badge.on_mouse_down(
+                        MouseButton::Right,
+                        self.context_menu(source, Some(reference)),
+                    )
+                },
+                self.listener(T::show_hidden_refs),
+            )
+            .on_click(
+                self.listener(move |view, event, window, cx| {
+                    view.log_click(source, event, window, cx)
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, self.context_menu(source, None))
+    }
+}
+
+impl LogHost for DesktopView {
+    fn log_page(&self) -> Option<&Arc<Vec<Commit>>> {
+        Some(&self.workspace.commits)
+    }
+
+    fn log_click(
+        &mut self,
+        source: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.modifiers();
+        self.log_focus.focus(window, cx);
+        self.handle_commit_click(source, modifiers.shift, modifiers.secondary(cx), cx);
+    }
+
+    fn log_menu(
+        &mut self,
+        source: usize,
+        branch: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.log_focus.focus(window, cx);
+        let oid = &self.workspace.commits[source].oid;
+        let menu = if let Some(reference) = branch {
+            let Some(target) = self.active_worktree().cloned() else {
+                return;
+            };
+            let oid = oid.clone();
+            self.dispatch(Action::SelectCommit(oid.clone()), cx);
+            MenuKind::GraphBranch(GraphBranch::new(target, oid, reference))
+        } else if !self.log_worktree_selected()
+            && self.workspace.selected_commits.len() > 1
+            && self.workspace.selected_commits.contains(oid)
+        {
+            MenuKind::Commits(self.workspace.selected_commits.clone())
+        } else {
+            let oid = oid.clone();
+            self.dispatch(Action::SelectCommit(oid.clone()), cx);
+            MenuKind::Commit(oid)
+        };
+        self.open_menu(menu, position, window, cx);
+    }
+
+    fn show_hidden_refs(
+        &mut self,
+        event: &OpenHiddenRefs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commit) = event.commit(&self.workspace.commits) else {
+            return;
+        };
+        let Some(target) = self.active_worktree() else {
+            return;
+        };
+        let Some(hidden) = HiddenRefs::new(target, commit, commit.refs.iter(), event.skip) else {
+            return;
+        };
+        self.log_focus.focus(window, cx);
+        self.dispatch(Action::SelectCommit(hidden.oid.clone()), cx);
+        self.open_menu(MenuKind::HiddenRefs(hidden), event.position, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_events_apply_only_to_the_page_that_created_them() {
+        let current = Arc::new(Vec::new());
+        let page = Arc::downgrade(&current);
+        let replacement = Arc::new(Vec::new());
+        assert!(same_page(&page, Some(&current)));
+        assert!(!same_page(&page, Some(&replacement)));
+        assert!(!same_page(&page, None));
+        drop(current);
+        assert!(page.upgrade().is_none());
+        assert!(!same_page(&page, Some(&replacement)));
+    }
+}
