@@ -982,7 +982,11 @@ impl DesktopView {
                     .tooltip(tooltip(tip))
                     .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
                     .when(layout.width >= 175., |row| {
-                        row.child(icon(Icon::RepoBook, if active { t.brand } else { t.muted }))
+                        row.child(repository_icon(
+                            Icon::RepoBook,
+                            if active { t.brand } else { t.muted },
+                            remote_sync_counts(repo),
+                        ))
                     })
                     .child(elide(name).flex_1().when(!pinned, |l| l.italic()))
                     .when(draft, |row| {

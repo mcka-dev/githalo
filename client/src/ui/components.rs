@@ -1,4 +1,6 @@
 use githalo::theme as app_theme;
+use githalo::workspace::RepoRow;
+use githalo::worktree::SyncCounts;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, FontWeight, Hsla, PathBuilder,
     Pixels, Point, Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems,
@@ -548,14 +550,34 @@ pub(super) enum Icon {
 }
 
 pub(super) fn icon(kind: Icon, color: u32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.25).size(rems(1.0))
+    icon_canvas(kind, color, 1.25, None).size(rems(1.0))
 }
 
 pub(super) fn icon_sized(kind: Icon, color: u32, size_px: f32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.55).size(px(size_px))
+    icon_canvas(kind, color, 1.55, None).size(px(size_px))
 }
 
-fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
+pub(super) fn remote_sync_counts(repo: &RepoRow) -> Option<SyncCounts> {
+    repo.counts
+        .filter(|_| !repo.stale && !repo.upstream_is_local && repo.comparison_issue().is_none())
+}
+
+pub(super) fn repository_icon(
+    kind: Icon,
+    color: u32,
+    counts: Option<SyncCounts>,
+) -> impl IntoElement {
+    icon_canvas(kind, color, 1.25, counts).size(rems(1.0))
+}
+
+fn icon_canvas(
+    kind: Icon,
+    color: u32,
+    base_stroke: f32,
+    counts: Option<SyncCounts>,
+) -> gpui::Canvas<()> {
+    let incoming = counts.is_some_and(|c| c.behind > 0);
+    let outgoing = counts.is_some_and(|c| c.ahead > 0);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -1028,9 +1050,38 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
             for &(x, y) in dots {
                 dot(window, at(x, y), px(2.5 * s), color);
             }
+            // Opposite corners keep both directions legible on a diverged branch.
+            if incoming {
+                paint_sync_arrow(window, at(4., 15.), s, 1., theme().success);
+            }
+            if outgoing {
+                paint_sync_arrow(window, at(12., 1.), s, -1., theme().error);
+            }
         },
     )
     .flex_shrink_0()
+}
+
+fn paint_sync_arrow(
+    window: &mut Window,
+    tip: Point<Pixels>,
+    scale: f32,
+    direction: f32,
+    color: u32,
+) {
+    let at = |x: f32, y: f32| tip + point(px(x * scale), px(-y * direction * scale));
+    // Outline the arrow where it crosses the original repository glyph.
+    for (width, tint) in [(3.5, theme().sidebar_bg), (1.8, color)] {
+        let mut arrow = PathBuilder::stroke(px(width * scale));
+        arrow.move_to(at(0., 7.5));
+        arrow.line_to(at(0., 0.5));
+        arrow.move_to(at(-3., 3.));
+        arrow.line_to(tip);
+        arrow.line_to(at(3., 3.));
+        if let Ok(path) = arrow.build() {
+            window.paint_path(path, rgb(tint));
+        }
+    }
 }
 
 pub(super) fn dot(window: &mut Window, center: Point<Pixels>, diameter: Pixels, color: Hsla) {

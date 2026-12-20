@@ -3141,6 +3141,12 @@ impl DesktopView {
             .as_ref()
             .filter(|w| Some(w.owner_id) == self.workspace.selected);
         let title = selected.map_or(tr!(WINDOW_SELECT_REPOSITORY), |repo| repo.name.as_str());
+        let picker_counts = match active_linked {
+            Some(linked) => linked
+                .counts
+                .filter(|_| !linked.upstream_is_local && linked.issue.is_none()),
+            None => selected.and_then(remote_sync_counts),
+        };
         let has_nested = selected.is_some_and(|repo| {
             self.workspace
                 .nested
@@ -3465,13 +3471,14 @@ impl DesktopView {
                             .rounded(px(6.))
                             .selectable_button_feedback(repo_picker_open)
                             .focus_visible(|s| s.bg(rgb(theme().hover)))
-                            .child(icon(
+                            .child(repository_icon(
                                 if has_nested {
                                     Icon::Stack
                                 } else {
                                     Icon::RepoBook
                                 },
                                 theme().muted,
+                                picker_counts,
                             ))
                             .when(repo_picker_open, |b| b.bg(rgb(theme().hover)))
                             .child(elide(title).font_weight(FontWeight::MEDIUM))

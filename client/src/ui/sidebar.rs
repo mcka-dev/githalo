@@ -16,7 +16,7 @@ use githalo::workspace::{
     Action, ComparisonIssue, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow,
     format_fetch_time,
 };
-use githalo::worktree::WorktreeId;
+use githalo::worktree::{SyncCounts, WorktreeId};
 use gpui::{
     AnyElement, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, Focusable,
     FontWeight, MouseButton, Pixels, Render, Role, Window, div, prelude::*, px, rems, rgb,
@@ -288,6 +288,26 @@ fn repo_is_diverged(repo: &RepoRow) -> bool {
 
 fn repo_is_live_diverged(repo: &RepoRow) -> bool {
     !repo.historical && repo_is_diverged(repo)
+}
+
+fn sync_summary(counts: SyncCounts) -> String {
+    match (counts.behind > 0, counts.ahead > 0) {
+        (true, true) => tr_format!(
+            SidebarPullPush,
+            behind = counts.behind,
+            ahead = counts.ahead
+        ),
+        (true, false) => tr_format!(SidebarPull, behind = counts.behind),
+        (false, true) => tr_format!(SidebarPush, ahead = counts.ahead),
+        (false, false) => String::new(),
+    }
+}
+
+fn append_sync_summary(text: &mut String, counts: Option<SyncCounts>) {
+    if let Some(counts) = counts.filter(|c| c.behind > 0 || c.ahead > 0) {
+        text.push(' ');
+        text.push_str(&sync_summary(counts));
+    }
 }
 
 fn repo_is_dirty(repo: &RepoRow) -> bool {
@@ -2849,7 +2869,7 @@ impl DesktopView {
             repo.issue.clone()
         };
         let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
-        let count_is_historical = repo.historical;
+        let remote_counts = remote_sync_counts(repo);
 
         let wt_count = repo.linked_worktree_count;
         let wt_badge = (wt_count > 0).then(|| {
@@ -2969,8 +2989,10 @@ impl DesktopView {
             .map(|counts| {
                 let mut row = div().flex().items_center().flex_shrink_0().gap(px(3.));
                 if counts.behind > 0 {
-                    let (bg, border, fg) = if count_is_historical {
+                    let (bg, border, fg) = if repo.historical {
                         (theme().warn_bg, theme().warn_border, theme().warning)
+                    } else if remote_counts.is_some() {
+                        (theme().success_bg, theme().success_border, theme().success)
                     } else {
                         (theme().accent_bg, theme().accent_border, theme().link)
                     };
@@ -2990,8 +3012,10 @@ impl DesktopView {
                     );
                 }
                 if counts.ahead > 0 {
-                    let (bg, border, fg) = if count_is_historical {
+                    let (bg, border, fg) = if repo.historical {
                         (theme().warn_bg, theme().warn_border, theme().warning)
+                    } else if remote_counts.is_some() {
+                        (theme().danger_bg, theme().danger_border, theme().error)
                     } else {
                         (theme().success_bg, theme().success_border, theme().success)
                     };
@@ -3041,6 +3065,8 @@ impl DesktopView {
         } else {
             &repo.branch
         };
+        let mut description = format!("{} · {branch_label}", repo.name);
+        append_sync_summary(&mut description, remote_counts);
 
         let more_btn = icon_button(
             ("repo-options", row_key),
@@ -3108,7 +3134,7 @@ impl DesktopView {
             })
             .role(Role::TreeItem)
             .aria_label(repo.name.clone())
-            .aria_description(format!("{} · {branch_label}", repo.name))
+            .aria_description(description)
             .aria_selected(selected)
             .tab_index(0)
             .relative()
@@ -3294,7 +3320,7 @@ impl DesktopView {
                 .flex()
                 .items_center()
                 .gap(px(SIDEBAR_ICON_GAP))
-                .child(icon(
+                .child(repository_icon(
                     Icon::RepoBook,
                     if selected {
                         theme().brand_text
@@ -3303,6 +3329,7 @@ impl DesktopView {
                     } else {
                         theme().muted
                     },
+                    remote_counts,
                 ))
                 .child(
                     elide(repo.name.clone())
@@ -3395,7 +3422,7 @@ impl DesktopView {
             );
         }
         name = name
-            .child(icon(
+            .child(repository_icon(
                 if nested_summary.is_some() {
                     Icon::Stack
                 } else {
@@ -3408,6 +3435,7 @@ impl DesktopView {
                 } else {
                     theme().muted
                 },
+                remote_counts,
             ))
             .child(
                 elide(repo.name.clone())
@@ -3537,21 +3565,8 @@ impl DesktopView {
             && filter_mode == RepoFilterMode::Diverged
             && repo_is_live_diverged(repo)
         {
-            repo.counts.map(|c| {
-                let text = match (c.behind > 0, c.ahead > 0) {
-                    (true, true) => {
-                        tr_format!(SidebarPullPush, behind = c.behind, ahead = c.ahead)
-                    }
-                    (true, false) => {
-                        tr_format!(SidebarPull, behind = c.behind)
-                    }
-                    (false, true) => {
-                        tr_format!(SidebarPush, ahead = c.ahead)
-                    }
-                    (false, false) => String::new(),
-                };
-                (text, theme().brand_text, false)
-            })
+            repo.counts
+                .map(|c| (sync_summary(c), theme().brand_text, false))
         } else {
             None
         };
@@ -4274,10 +4289,12 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
     } else {
         &repo.branch
     };
-    let comparison = match &repo.upstream {
+    let mut comparison = match &repo.upstream {
         Some(upstream) => format!("{branch} → {upstream}"),
         None => branch.to_owned(),
     };
+    let remote_counts = remote_sync_counts(repo);
+    append_sync_summary(&mut comparison, remote_counts);
     let mut parts = vec![repo.name.clone(), comparison];
     if let Some(changes) = repo.local_changes
         && changes.files > 0
@@ -4288,7 +4305,8 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
             tr_format!(SidebarLocalChange, files = changes.files)
         });
     }
-    if let Some(counts) = repo.counts
+    if remote_counts.is_none()
+        && let Some(counts) = repo.counts
         && (counts.behind > 0 || counts.ahead > 0)
     {
         parts.push(format!("↓{} ↑{}", counts.behind, counts.ahead));

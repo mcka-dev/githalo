@@ -571,13 +571,14 @@ impl DesktopView {
                         .to_owned(),
                 )
                 .tooltip(tooltip(format!("{} · {branch}\n{path}", repo.name)))
-                .child(icon(
+                .child(repository_icon(
                     Icon::RepoBook,
                     if current {
                         theme().brand
                     } else {
                         theme().muted
                     },
+                    remote_sync_counts(repo),
                 ))
                 .child(
                     div()
