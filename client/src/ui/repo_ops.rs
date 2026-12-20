@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use githalo::branch_ops::BranchSnapshot;
+use githalo::branch_ops::{BranchSnapshot, DeleteScope};
 use githalo::conflict_ops::{ConflictSide, ConflictStrategy};
 use githalo::history_ops::{ResetMode, RevertOptions, RevertStatus};
 use githalo::merge_ops::{MergeMode, MergeRelation, MergeStatus};
@@ -84,6 +84,7 @@ pub(super) struct DeleteBranchForm {
     pub(super) reference: OsString,
     pub(super) name: String,
     pub(super) force: bool,
+    scope: DeleteScope,
 }
 
 pub(super) struct ResolveConflictDialog {
@@ -389,6 +390,7 @@ impl DesktopView {
                 reference,
                 name,
                 force: false,
+                scope: DeleteScope::Local,
             }),
             window,
             cx,
@@ -2310,68 +2312,126 @@ impl DesktopView {
     pub(super) fn delete_branch_dialog(
         &self,
         form: &DeleteBranchForm,
+        height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let enabled =
-            self.daily_can_write() && self.active_worktree() == Some(form.snapshot.worktree());
         let snapshot = form.snapshot.clone();
         let reference = form.reference.clone();
         let force = form.force;
+        let scope = form.scope;
+        let tracked = snapshot.tracked_branch(&reference);
+        let include_tracking = scope != DeleteScope::Local;
+        let delete_remote = scope == DeleteScope::LocalAndRemote;
+        let current = self
+            .workspace
+            .matches_branch_selection(&snapshot, Some(&reference))
+            && (!include_tracking
+                || self
+                    .workspace
+                    .daily
+                    .branches
+                    .as_ref()
+                    .and_then(|s| s.tracked_branch(&reference))
+                    .is_some_and(|target| Some(target) == tracked));
+        let enabled = self.daily_can_write() && current;
+        let mut body = div().flex().flex_col().gap(px(8.)).child(
+            div()
+                .text_color(rgb(theme().muted))
+                .child(tr!(REPOSITORY_GIT_USES_SAFE_DELETION_D_DEFAULT_WILL)),
+        );
+        if let Some(target) = tracked {
+            let hint = match scope {
+                DeleteScope::Local => tr!(REPOSITORY_DELETE_LOCAL_INFO),
+                DeleteScope::LocalAndTracking => tr!(REPOSITORY_DELETE_TRACKED_INFO),
+                DeleteScope::LocalAndRemote => tr!(REPOSITORY_DELETE_SERVER_WARNING),
+            };
+            body = body
+                .child(
+                    div()
+                        .text_color(rgb(if delete_remote {
+                            theme().warning
+                        } else {
+                            theme().muted
+                        }))
+                        .child(hint),
+                )
+                .child(delete_option(
+                    "delete-tracking-branch",
+                    tr_format!(RepositoryDeleteTracked, tracking = target.tracking.name),
+                    include_tracking,
+                    true,
+                    cx,
+                    |form| {
+                        form.scope = if form.scope == DeleteScope::Local {
+                            DeleteScope::LocalAndTracking
+                        } else {
+                            DeleteScope::Local
+                        };
+                    },
+                ))
+                .child(div().pl(px(24.)).child(delete_option(
+                    "delete-server-branch",
+                    tr_format!(
+                        RepositoryDeleteServer,
+                        branch = target.branch,
+                        remote = target.remote
+                    ),
+                    delete_remote,
+                    include_tracking,
+                    cx,
+                    |form| {
+                        form.scope = match form.scope {
+                            DeleteScope::LocalAndTracking => DeleteScope::LocalAndRemote,
+                            DeleteScope::LocalAndRemote => DeleteScope::LocalAndTracking,
+                            DeleteScope::Local => DeleteScope::Local,
+                        };
+                    },
+                )));
+        }
+        body = body
+            .child(delete_option(
+                "force-delete-branch",
+                tr!(REPOSITORY_FORCE_DELETE_D_REMOVE_BRANCH_EVEN_HAS),
+                force,
+                true,
+                cx,
+                |form| form.force = !form.force,
+            ))
+            .when(!current, |body| {
+                body.child(
+                    div()
+                        .text_color(rgb(theme().error))
+                        .child(tr!(REPOSITORY_DELETE_SCOPE_STALE)),
+                )
+            });
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(dialog_heading(tr_format!(
                 RepositoryDeleteBranch,
                 name = form.name
             )))
             .child(
                 div()
-                    .text_color(rgb(theme().muted))
-                    .child(tr!(REPOSITORY_GIT_USES_SAFE_DELETION_D_DEFAULT_WILL)),
-            )
-            .child(
-                div()
-                    .id("force-delete-branch")
-                    .role(Role::CheckBox)
-                    .aria_label(tr!(REPOSITORY_FORCE_DELETE))
-                    .aria_toggled(if force { Toggled::True } else { Toggled::False })
-                    .tab_index(0)
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .rounded(px(4.))
-                    .p(px(4.))
-                    .button_feedback()
-                    .child(check_indicator(force).mt(px(4.)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(rgb(if force { theme().error } else { theme().text }))
-                            .child(tr!(REPOSITORY_FORCE_DELETE_D_REMOVE_BRANCH_EVEN_HAS)),
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(Overlay::Dialog(Dialog::DeleteBranch(form))) = &mut view.overlay
-                        {
-                            form.force = !form.force;
-                            cx.notify();
-                        }
-                    })),
+                    .id("delete-branch-options")
+                    .max_h((height - px(180.)).max(px(100.)))
+                    .overflow_y_scroll()
+                    .child(body),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-delete-branch", tr!(COMMON_CANCEL), false).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
+                        text_button("cancel-delete-branch", tr!(COMMON_CANCEL), false)
+                            .min_w(px(144.))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                            ),
                     )
                     .child(
                         danger_button(
@@ -2383,6 +2443,7 @@ impl DesktopView {
                             },
                             enabled,
                         )
+                        .min_w(px(144.))
                         .when(enabled, |btn| {
                             btn.on_click(cx.listener(move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
@@ -2391,6 +2452,7 @@ impl DesktopView {
                                         snapshot: snapshot.clone(),
                                         reference: reference.clone(),
                                         force,
+                                        scope,
                                     },
                                     cx,
                                 );
@@ -3263,6 +3325,55 @@ fn conflict_pane(
                 .child(title.to_owned()),
         )
         .child(body)
+}
+
+fn delete_option(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    cx: &mut Context<DesktopView>,
+    toggle: fn(&mut DeleteBranchForm),
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_disabled(!enabled)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .rounded(px(4.))
+        .p(px(4.))
+        .child(check_indicator(checked).mt(px(4.)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(rgb(if checked { theme().error } else { theme().text }))
+                .child(label),
+        )
+        .when(!enabled, |row| row.opacity(0.5))
+        .when(enabled, |row| {
+            row.tab_index(0)
+                .cursor_pointer()
+                .button_feedback()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::DeleteBranch(form))) = &mut view.overlay {
+                        toggle(form);
+                        cx.notify();
+                    }
+                }))
+        })
 }
 
 fn short_branch_label(reference: Option<&std::ffi::OsStr>, oid: Option<&str>) -> String {

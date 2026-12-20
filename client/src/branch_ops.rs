@@ -96,6 +96,8 @@ pub struct LocalBranch {
     pub reference: OsString,
     pub oid: String,
     pub upstream: Option<OsString>,
+    // The fetch refspec can rename the server branch or even the remote prefix.
+    upstream_source: Option<(String, String)>,
     pub ahead: usize,
     pub behind: usize,
     pub upstream_gone: bool,
@@ -113,6 +115,21 @@ pub struct RemoteBranch {
     /// Full reference name, e.g. `refs/remotes/origin/main`.
     pub reference: OsString,
     pub oid: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DeleteScope {
+    #[default]
+    Local,
+    LocalAndTracking,
+    LocalAndRemote,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrackedBranch<'a> {
+    pub tracking: &'a RemoteBranch,
+    pub remote: &'a str,
+    pub branch: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,6 +175,7 @@ impl BranchSnapshot {
                     && b.oid == old.oid
                     && b.worktree_path == old.worktree_path
                     && b.upstream == old.upstream
+                    && b.upstream_source == old.upstream_source
                     && b.upstream_gone == old.upstream_gone
             });
         }
@@ -215,6 +233,27 @@ impl BranchSnapshot {
             })
     }
 
+    pub fn tracked_branch(&self, reference: &OsStr) -> Option<TrackedBranch<'_>> {
+        let local = self.branches.iter().find(|b| b.reference == reference)?;
+        let upstream = local.upstream.as_ref()?;
+        let (remote, branch) = local.upstream_source.as_ref()?;
+        let tracking = self
+            .remote_branches
+            .iter()
+            .find(|b| &b.reference == upstream)?;
+        if local.upstream_gone
+            || !self.remotes.contains(remote)
+            || tracking.reference.to_str().is_none()
+        {
+            return None;
+        }
+        Some(TrackedBranch {
+            tracking,
+            remote,
+            branch,
+        })
+    }
+
     pub fn remote_branches(&self) -> &[RemoteBranch] {
         &self.remote_branches
     }
@@ -239,7 +278,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         state.command().env("LC_ALL", "C").args([
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(upstream:track,nobracket)%00%(worktreepath)%00",
+            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:track,nobracket)%00%(worktreepath)%00",
             "--",
             "refs/heads/",
             "refs/remotes/",
@@ -265,6 +304,8 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         let peeled_raw = next()?;
         let symref = next()?;
         let upstream = next()?;
+        let upstream_remote = next()?;
+        let upstream_ref = next()?;
         let upstream_track = next()?;
         let worktree_path = next()?;
         remaining = remaining
@@ -283,6 +324,17 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
                 reference: os_string(reference)?,
                 oid: object_id(oid_raw)?,
                 upstream: optional_os(upstream)?,
+                upstream_source: match (
+                    std::str::from_utf8(upstream_remote),
+                    upstream_ref.strip_prefix(HEADS),
+                ) {
+                    (Ok(remote), Some(branch)) if !remote.is_empty() && remote != "." => {
+                        std::str::from_utf8(branch)
+                            .ok()
+                            .map(|name| (remote.to_owned(), name.to_owned()))
+                    }
+                    _ => None,
+                },
                 ahead,
                 behind,
                 upstream_gone,
@@ -542,6 +594,99 @@ pub fn delete_branch(
     Ok(())
 }
 
+pub(crate) fn delete_branch_with_scope(
+    snapshot: &BranchSnapshot,
+    reference: &OsStr,
+    force: bool,
+    scope: DeleteScope,
+) -> Result<(), String> {
+    if scope == DeleteScope::Local {
+        return delete_branch(snapshot, reference, force);
+    }
+
+    let selected = snapshot.tracked_branch(reference).ok_or(STALE.get())?;
+    let tracking = selected.tracking;
+    let state = &snapshot.state;
+    let mut push = if scope == DeleteScope::LocalAndRemote {
+        Some(remote::delete_command(
+            state,
+            OsStr::new(selected.remote),
+            selected.branch,
+            Some(tracking),
+        )?)
+    } else {
+        None
+    };
+
+    // The local branch config is removed by git branch -d. Verify its mapping first.
+    let origin = checked(
+        state.command().args([
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            "--",
+        ]).arg(reference),
+        tr!(BRANCH_FAILED_READ_SELECTED_REFERENCE),
+    )?;
+    let mut fields = line_content(&origin)?.split(|&b| b == 0);
+    if fields.next() != Some(reference.as_encoded_bytes())
+        || fields.next() != Some(b"")
+        || fields.next() != Some(tracking.reference.as_encoded_bytes())
+        || fields.next() != Some(selected.remote.as_bytes())
+        || fields.next().and_then(|r| r.strip_prefix(HEADS)) != Some(selected.branch.as_bytes())
+        || fields.next().is_some()
+    {
+        return Err(STALE.get().into());
+    }
+    remote::direct_ref(state, &tracking.reference)?;
+    if exact_ref_oid(state, &tracking.reference)? != tracking.oid {
+        return Err(STALE.get().into());
+    }
+    let local = snapshot
+        .branches
+        .iter()
+        .find(|b| b.reference == reference)
+        .ok_or(STALE.get())?;
+
+    // Keep the upstream available for Git's merge check. A rejected local delete
+    // must not remove the tracking ref or send a push.
+    delete_branch(snapshot, reference, force)?;
+    if let Some(command) = &mut push {
+        run_delete_remote(command).map_err(|reason| {
+            tr_format!(
+                BranchDeleteRemotePartial,
+                name = local.name.to_string_lossy(),
+                oid = local.oid,
+                reason
+            )
+        })?;
+    }
+
+    // A successful named push normally prunes this ref. Never delete a newer fetch.
+    let cleanup = || -> Result<(), String> {
+        if push.is_some() && !ref_exists(&state.target.root, &tracking.reference)? {
+            return Ok(());
+        }
+        checked(
+            state
+                .command()
+                .args(["update-ref", "--no-deref", "-d"])
+                .arg(&tracking.reference)
+                .arg(&tracking.oid),
+            tr!(BRANCH_FAILED_DELETE_TRACKING),
+        )
+        .map(drop)
+    };
+    cleanup().map_err(|reason| {
+        tr_format!(
+            BranchDeleteTrackingPartial,
+            name = local.name.to_string_lossy(),
+            oid = local.oid,
+            tracking = tracking.name,
+            reason
+        )
+    })
+}
+
 /// List remote-tracking branches (excluding symbolic `<remote>/HEAD`) as short names like `origin/main`.
 pub fn list_remote_branches(target: &WorktreeTarget) -> Result<Vec<String>, String> {
     let state = WorktreeState::read(target)?;
@@ -790,16 +935,12 @@ pub fn delete_remote_branch(
         return Err(tr!(BRANCH_REMOTE_BRANCH_NAMES_CANNOT_BE_EMPTY).into());
     }
     let state = WorktreeState::read(target)?;
-    let output = run(state.remote_command(OsStr::new(remote))?.args([
-        "-c",
-        "http.lowSpeedLimit=1000",
-        "-c",
-        "http.lowSpeedTime=30",
-        "push",
-        "--",
-        remote,
-        &format!(":refs/heads/{branch}"),
-    ]))?;
+    let mut command = remote::delete_command(&state, OsStr::new(remote), branch, None)?;
+    run_delete_remote(&mut command)
+}
+
+fn run_delete_remote(command: &mut Command) -> Result<(), String> {
+    let output = run(command)?;
     if !output.status.success() {
         return Err(crate::git::redact_urls_in_text(&operation_failure(
             tr!(BRANCH_FAILED_DELETE_REMOTE_BRANCH),

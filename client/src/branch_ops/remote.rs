@@ -813,7 +813,7 @@ fn check_ref(root: &Path, reference: &OsStr) -> Result<(), String> {
     .map(|_| ())
 }
 
-fn direct_ref(state: &WorktreeState, reference: &OsStr) -> Result<(), String> {
+pub(super) fn direct_ref(state: &WorktreeState, reference: &OsStr) -> Result<(), String> {
     let lookup = run(state
         .command()
         .args(["symbolic-ref", "--quiet", "--no-recurse"])
@@ -1212,7 +1212,13 @@ fn fetch_for_pull(
 ) -> Result<String, String> {
     let endpoint = preview.endpoint.as_ref().expect("remote Pull endpoint");
     let mut command = preview.state.remote_command(&preview.remote)?;
-    pin_endpoint(&mut command, preview, endpoint)?;
+    pin_endpoint(
+        &mut command,
+        &preview.state,
+        &preview.remote,
+        preview.kind,
+        endpoint,
+    )?;
     use_stored_history(&mut command);
     command
         .env("LC_ALL", "C")
@@ -1333,7 +1339,13 @@ fn run_push(
         detail: tr!(COMMON_CONNECTING_REMOTE_ACTION_REMOTE).to_owned(),
     });
     let mut command = preview.state.remote_command(&preview.remote)?;
-    pin_endpoint(&mut command, preview, endpoint)?;
+    pin_endpoint(
+        &mut command,
+        &preview.state,
+        &preview.remote,
+        preview.kind,
+        endpoint,
+    )?;
     use_stored_history(&mut command);
     let mut refspec = OsString::from(&push_oid);
     refspec.push(":");
@@ -1566,9 +1578,56 @@ fn push_url_override(output: &[u8], expected: &[u8]) -> Result<PushUrlOverride, 
     }
 }
 
+pub(super) fn delete_command(
+    state: &WorktreeState,
+    remote: &OsStr,
+    branch: &str,
+    expected: Option<&super::RemoteBranch>,
+) -> Result<Command, String> {
+    let target = format!("refs/heads/{branch}");
+    check_ref(&state.target.root, OsStr::new(&target))?;
+    if config_bool(&state.target.root, &remote_key(remote, ".mirror"))? {
+        return Err(tr!(REMOTE_MIRRORS_PUSHES_CANNOT_DETERMINE_SINGLE_BRANCH_PUSH).into());
+    }
+    let endpoint = remote_endpoint(state, remote, RemoteOperation::Push)?;
+    let tracking = tracking_ref(state, remote, OsStr::new(&target), RemoteOperation::Push)?;
+    if let Some(expected) = expected
+        && tracking.as_deref() != Some(expected.reference.as_os_str())
+    {
+        return Err(STALE.get().into());
+    }
+    let mut command = state.remote_command(remote)?;
+    pin_endpoint(
+        &mut command,
+        state,
+        remote,
+        RemoteOperation::Push,
+        &endpoint,
+    )?;
+    command.args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+        "push",
+        "--no-mirror",
+        "--no-follow-tags",
+        "--no-prune",
+        "--recurse-submodules=no",
+    ]);
+    if let Some(expected) = expected {
+        // Never delete a server tip that advanced after the dialog opened.
+        command.arg(format!("--force-with-lease={target}:{}", expected.oid));
+    }
+    command.arg("--").arg(remote).arg(format!(":{target}"));
+    Ok(command)
+}
+
 fn pin_endpoint(
     command: &mut Command,
-    preview: &RemotePreview,
+    state: &WorktreeState,
+    remote: &OsStr,
+    kind: RemoteOperation,
     endpoint: &RemoteEndpoint,
 ) -> Result<(), String> {
     // Keep the real remote name for hooks and tracking refs. A unique alias
@@ -1576,27 +1635,27 @@ fn pin_endpoint(
     let alias = OsString::from(format!("githalo:preview-{}", operation_id()));
     let rewrite = config_key("url.", &endpoint.url, ".insteadof");
     let url_key = remote_key(
-        &preview.remote,
-        match preview.kind {
+        remote,
+        match kind {
             RemoteOperation::Pull | RemoteOperation::Sync(_) => ".url",
             RemoteOperation::Push => ".pushurl",
         },
     );
-    let mirror = remote_key(&preview.remote, ".mirror");
+    let mirror = remote_key(remote, ".mirror");
     let reset: &[(&OsStr, &OsStr)] = &[
         (&rewrite, &alias),
         (&url_key, OsStr::new("")),
         (&url_key, &alias),
     ];
-    if preview.kind == RemoteOperation::Push {
+    if kind == RemoteOperation::Push {
         // Probe the selected Git locally, before any network traffic. Retrying
         // after a failed push could repeat a push that already reached a URL.
-        let mut probe = preview.state.command();
+        let mut probe = state.command();
         command_config(&mut probe, reset);
         let output = checked(
             probe
                 .args(["remote", "get-url", "--push", "--all", "--"])
-                .arg(&preview.remote),
+                .arg(remote),
             tr!(REMOTE_FAILED_VERIFY_PUSH_URL),
         )
         .map_err(|error| redact_error(&error, endpoint))?;

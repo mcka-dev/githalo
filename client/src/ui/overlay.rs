@@ -3341,8 +3341,8 @@ impl DesktopView {
             Dialog::DeleteBranch(form) => {
                 container = container
                     .aria_label(tr!(COMMON_DELETE_BRANCH))
-                    .w(px(440.))
-                    .child(self.delete_branch_dialog(form, cx));
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(520.)))
+                    .child(self.delete_branch_dialog(form, viewport_height, cx));
             }
             Dialog::CheckoutRemote(form) => {
                 container = container

@@ -127,6 +127,7 @@ pub enum RepoOpAction {
         snapshot: Arc<BranchSnapshot>,
         reference: OsString,
         force: bool,
+        scope: branch_ops::DeleteScope,
     },
     CheckoutRemoteBranch {
         snapshot: Arc<BranchSnapshot>,
@@ -1086,6 +1087,7 @@ impl Workspace {
                 snapshot,
                 reference,
                 force,
+                scope,
             } => {
                 if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
@@ -1096,8 +1098,22 @@ impl Workspace {
                     .trim_start_matches("refs/heads/")
                     .to_owned();
                 self.write(snapshot.worktree().clone(), move || {
-                    branch_ops::delete_branch(&snapshot, &reference, force)?;
-                    Ok(Effect::Changed(tr_format!(OperationDeletedBranch, display)))
+                    branch_ops::delete_branch_with_scope(&snapshot, &reference, force, scope)?;
+                    let message = match (scope, snapshot.tracked_branch(&reference)) {
+                        (branch_ops::DeleteScope::LocalAndRemote, Some(target)) => tr_format!(
+                            OperationDeletedBranchRemote,
+                            display,
+                            remote = target.remote,
+                            branch = target.branch
+                        ),
+                        (branch_ops::DeleteScope::LocalAndTracking, Some(target)) => tr_format!(
+                            OperationDeletedBranchTracking,
+                            display,
+                            tracking = target.tracking.name
+                        ),
+                        _ => tr_format!(OperationDeletedBranch, display),
+                    };
+                    Ok(Effect::Changed(message))
                 });
             }
             RepoOpAction::CheckoutRemoteBranch {
