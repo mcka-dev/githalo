@@ -3205,28 +3205,20 @@ impl DesktopView {
             let sync_counts = raw_counts.filter(|_| sync_issue.is_none() || historical);
             let behind = sync_counts.map_or(0, |counts| counts.behind);
             let ahead = sync_counts.map_or(0, |counts| counts.ahead);
-            let historical = repo.historical;
-
-            let pull_badge = format_sync_badge_count(behind).map(|text| {
-                let (bg, border, fg) = if !writable {
-                    (theme().hover, theme().border, theme().subtle)
-                } else if historical {
-                    (theme().warn_bg, theme().warn_border, theme().warning)
-                } else {
-                    (theme().accent_bg, theme().accent_border, theme().link)
-                };
-                (text, bg, border, fg)
-            });
-            let push_badge = format_sync_badge_count(ahead).map(|text| {
-                let (bg, border, fg) = if !writable {
-                    (theme().hover, theme().border, theme().subtle)
-                } else if historical {
-                    (theme().warn_bg, theme().warn_border, theme().warning)
-                } else {
-                    (theme().success_bg, theme().success_border, theme().success)
-                };
-                (text, bg, border, fg)
-            });
+            let (pull_bg, _, pull_fg) = SyncDirection::Pull.colors();
+            let (push_bg, _, push_fg) = SyncDirection::Push.colors();
+            let sync_badge = |count, direction: SyncDirection| {
+                format_sync_badge_count(count).map(|text| {
+                    let (bg, border, fg) = if historical {
+                        (theme().warn_bg, theme().warn_border, theme().warning)
+                    } else {
+                        direction.colors()
+                    };
+                    (text, bg, border, fg)
+                })
+            };
+            let pull_badge = sync_badge(behind, SyncDirection::Pull);
+            let push_badge = sync_badge(ahead, SyncDirection::Push);
 
             let active_write = self.workspace.active_write(repo_id);
             let pulling =
@@ -3272,26 +3264,14 @@ impl DesktopView {
             );
 
             let pull_icon_tint = if pulling {
-                Some(theme().link)
-            } else if behind > 0 {
-                Some(if historical {
-                    theme().warning
-                } else {
-                    theme().link
-                })
+                Some(pull_fg)
             } else {
-                None
+                pull_badge.as_ref().map(|badge| badge.3)
             };
             let push_icon_tint = if pushing {
-                Some(theme().success)
-            } else if ahead > 0 {
-                Some(if historical {
-                    theme().warning
-                } else {
-                    theme().success
-                })
+                Some(push_fg)
             } else {
-                None
+                push_badge.as_ref().map(|badge| badge.3)
             };
 
             let seg = |id: &'static str,
@@ -3394,8 +3374,8 @@ impl DesktopView {
                         pull_label,
                         pull_tip,
                         writable,
-                        pulling.then_some(theme().accent_bg),
-                        pulling.then_some(theme().link),
+                        pulling.then_some(pull_bg),
+                        pulling.then_some(pull_fg),
                         pull_icon_tint,
                         if pulling { None } else { pull_badge },
                     )
@@ -3413,8 +3393,8 @@ impl DesktopView {
                         push_label,
                         push_tip,
                         writable,
-                        pushing.then_some(theme().success_bg),
-                        pushing.then_some(theme().success),
+                        pushing.then_some(push_bg),
+                        pushing.then_some(push_fg),
                         push_icon_tint,
                         if pushing { None } else { push_badge },
                     )
@@ -3747,22 +3727,14 @@ impl DesktopView {
                 theme().card,
                 Icon::Refresh,
             )
-        } else if is_pull {
-            (
-                theme().accent_bg,
-                theme().accent_border,
-                theme().link,
-                theme().card,
-                Icon::Download,
-            )
         } else {
-            (
-                theme().success_bg,
-                theme().success_border,
-                theme().success,
-                theme().card,
-                Icon::Upload,
-            )
+            let (direction, icon) = if is_pull {
+                (SyncDirection::Pull, Icon::Download)
+            } else {
+                (SyncDirection::Push, Icon::Upload)
+            };
+            let (bg, border, accent) = direction.colors();
+            (bg, border, accent, theme().card, icon)
         };
         let detail = active.progress.as_deref().unwrap_or_else(|| {
             if syncing {
@@ -3927,8 +3899,8 @@ impl DesktopView {
             None => active.label.clone(),
         });
         let active_color = active_write.map_or(theme().brand_text, |active| match active.kind {
-            githalo::workspace::WriteKind::Pull => theme().link,
-            githalo::workspace::WriteKind::Push => theme().success,
+            githalo::workspace::WriteKind::Pull => SyncDirection::Pull.colors().2,
+            githalo::workspace::WriteKind::Push => SyncDirection::Push.colors().2,
             _ => theme().brand_text,
         });
         let message: Option<(String, u32, bool, bool)> = if let Some(text) = active_msg {

@@ -557,6 +557,82 @@ pub(super) fn icon_sized(kind: Icon, color: u32, size_px: f32) -> impl IntoEleme
     icon_canvas(kind, color, 1.55, None).size(px(size_px))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SyncDirection {
+    Pull,
+    Push,
+}
+
+impl SyncDirection {
+    pub fn colors(self) -> (u32, u32, u32) {
+        let t = theme();
+        match self {
+            Self::Pull => (t.success_bg, t.success_border, t.success),
+            Self::Push => (t.danger_bg, t.danger_border, t.error),
+        }
+    }
+
+    pub fn operation(self) -> githalo::branch_ops::RemoteOperation {
+        use githalo::branch_ops::RemoteOperation;
+        match self {
+            Self::Pull => RemoteOperation::Pull,
+            Self::Push => RemoteOperation::Push,
+        }
+    }
+
+    pub fn count(self, counts: SyncCounts) -> u64 {
+        match self {
+            Self::Pull => counts.behind,
+            Self::Push => counts.ahead,
+        }
+    }
+
+    pub fn arrow(self) -> char {
+        match self {
+            Self::Pull => '↓',
+            Self::Push => '↑',
+        }
+    }
+}
+
+pub(super) fn sync_count_badge(
+    id: impl Into<ElementId>,
+    label: String,
+    (bg, border, fg): (u32, u32, u32),
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .text_size(rems(0.66))
+        .line_height(rems(0.9))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(fg))
+        .child(label)
+}
+
+pub(super) fn sync_badge_action(badge: Stateful<Div>, tip: String, enabled: bool) -> Stateful<Div> {
+    badge
+        .role(Role::Button)
+        .aria_label(tip.clone())
+        .aria_disabled(!enabled)
+        .tooltip(tooltip(tip))
+        .when(enabled, |b| {
+            let focus = theme().border_strong;
+            b.block_mouse_except_scroll()
+                .cursor_pointer()
+                .tab_index(0)
+                .hover(|s| s.underline())
+                .active(|s| s.opacity(0.75))
+                .focus_visible(move |s| s.border_color(rgb(focus)))
+        })
+}
+
 pub(super) fn remote_sync_counts(repo: &RepoRow) -> Option<SyncCounts> {
     repo.counts
         .filter(|_| !repo.stale && !repo.upstream_is_local && repo.comparison_issue().is_none())
@@ -1052,10 +1128,10 @@ fn icon_canvas(
             }
             // Opposite corners keep both directions legible on a diverged branch.
             if incoming {
-                paint_sync_arrow(window, at(4., 15.), s, 1., theme().success);
+                paint_sync_arrow(window, at(4., 15.), s, 1., SyncDirection::Pull.colors().2);
             }
             if outgoing {
-                paint_sync_arrow(window, at(12., 1.), s, -1., theme().error);
+                paint_sync_arrow(window, at(12., 1.), s, -1., SyncDirection::Push.colors().2);
             }
         },
     )

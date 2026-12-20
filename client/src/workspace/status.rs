@@ -269,6 +269,13 @@ pub enum ComparisonIssue {
 }
 
 impl RepoRow {
+    pub fn branch_ref(&self) -> Option<&OsStr> {
+        match &self.snapshot.as_ref()?.status {
+            SyncStatus::Branch { branch_ref, .. } => Some(branch_ref),
+            _ => None,
+        }
+    }
+
     pub fn comparison_issue(&self) -> Option<ComparisonIssue> {
         if self.historical || self.failure.is_some() {
             return Some(ComparisonIssue::FetchFailed);

@@ -3890,10 +3890,9 @@ fn render_branch_row(
                         ("bt-pull-badge", index),
                         format!("↓{behind}"),
                         tip,
-                        (theme().accent_bg, theme().accent_border, theme().link),
                         writable,
                         target_branch_arg.clone(),
-                        RemoteOperation::Pull,
+                        SyncDirection::Pull,
                         entity,
                         window,
                     ));
@@ -3921,10 +3920,9 @@ fn render_branch_row(
                         ("bt-push-badge", index),
                         format!("↑{ahead}"),
                         tip,
-                        (theme().success_bg, theme().success_border, theme().success),
                         writable,
                         target_branch_arg.clone(),
-                        RemoteOperation::Push,
+                        SyncDirection::Push,
                         entity,
                         window,
                     ));
@@ -4145,44 +4143,24 @@ fn local_branch_sync_pill(
     id: (&'static str, usize),
     label: String,
     tip: String,
-    colors: (u32, u32, u32),
     writable: bool,
     branch_ref: Option<OsString>,
-    op: RemoteOperation,
+    direction: SyncDirection,
     entity: &Entity<DesktopView>,
     window: &mut Window,
 ) -> AnyElement {
-    let (bg, border, fg) = if writable {
-        colors
-    } else {
-        (theme().hover, theme().border, theme().subtle)
-    };
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(tip.clone())
-        .tooltip(tooltip(tip))
-        .flex_shrink_0()
-        .px(px(4.5))
-        .py(px(0.5))
-        .rounded(px(4.))
-        .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(border))
-        .text_size(rems(0.65))
-        .line_height(rems(0.88))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg))
-        .when(writable, |el| {
-            el.cursor_pointer()
-                .button_feedback()
-                .on_click(window.listener_for(entity, move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.prepare_remote_for_branch(op, branch_ref.clone(), window, cx);
-                }))
-        })
-        .child(label)
-        .into_any_element()
+    sync_badge_action(
+        sync_count_badge(id, label, direction.colors()),
+        tip,
+        writable,
+    )
+    .when(writable, |badge| {
+        badge.on_click(window.listener_for(entity, move |view, _, window, cx| {
+            cx.stop_propagation();
+            view.prepare_remote_for_branch(direction.operation(), branch_ref.clone(), window, cx);
+        }))
+    })
+    .into_any_element()
 }
 
 use super::commands::Command;

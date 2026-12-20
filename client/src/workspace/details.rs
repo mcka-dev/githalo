@@ -142,6 +142,18 @@ impl Workspace {
         selected: Option<String>,
         limit: usize,
     ) -> bool {
+        self.activate_tab_with_auto_fetch(target, panel, filter, selected, limit, true)
+    }
+
+    pub fn activate_tab_with_auto_fetch(
+        &mut self,
+        target: Option<&WorktreeTarget>,
+        panel: Panel,
+        filter: Option<String>,
+        selected: Option<String>,
+        limit: usize,
+        fetch_on_activate: bool,
+    ) -> bool {
         if let Some(t) = target
             && self.repo(t.id).map(|r| &r.target) != Some(t)
         {
@@ -153,7 +165,7 @@ impl Workspace {
         self.active_linked = None;
         self.panel = panel;
         self.reload_tab_context(true, filter, selected, limit);
-        if id.is_some() {
+        if fetch_on_activate && id.is_some() {
             self.maybe_auto_fetch_selected();
         }
         true

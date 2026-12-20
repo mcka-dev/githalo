@@ -18,6 +18,22 @@ pub(super) struct Switch {
     pub closing: Arc<[WorktreeTarget]>,
     pub locate: Option<String>,
     pub panel: Option<Panel>,
+    sync: Option<RepoSyncRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RepoSyncRequest {
+    pub direction: SyncDirection,
+    pub branch_ref: OsString,
+    pub upstream: Option<String>,
+}
+
+impl RepoSyncRequest {
+    fn matches(&self, repo: &githalo::workspace::RepoRow) -> bool {
+        repo.branch_ref() == Some(self.branch_ref.as_os_str())
+            && repo.upstream == self.upstream
+            && remote_sync_counts(repo).is_some_and(|counts| self.direction.count(counts) > 0)
+    }
 }
 
 #[derive(Clone)]
@@ -545,6 +561,7 @@ impl DesktopView {
                     closing: Arc::default(),
                     locate: None,
                     panel: Some(panel),
+                    sync: None,
                 },
                 window,
                 cx,
@@ -569,10 +586,34 @@ impl DesktopView {
             keep,
             locate,
             panel: None,
+            sync: None,
             closing: Arc::default(),
         };
         self.guard_tab_switch(request, window, cx);
     }
+    pub(super) fn request_repo_sync(
+        &mut self,
+        target: WorktreeTarget,
+        group: Option<GroupId>,
+        sync: RepoSyncRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.guard_tab_switch(
+            Switch {
+                target: Some(target),
+                group: Some(group),
+                keep: false,
+                closing: Arc::default(),
+                locate: None,
+                panel: None,
+                sync: Some(sync),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn guard_tab_switch(&mut self, request: Switch, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.active_target() != request.target.as_ref()
             && self.file_viewer_ui.has_dirty_editors(cx)
@@ -664,6 +705,7 @@ impl DesktopView {
                 keep: false,
                 locate: None,
                 panel: None,
+                sync: None,
             },
             window,
             cx,
@@ -682,11 +724,18 @@ impl DesktopView {
             closing,
             locate,
             panel,
+            sync,
         } = request;
         if target
             .iter()
             .chain(closing.iter())
             .any(|t| self.workspace.repo(t.id).is_none_or(|r| r.target != *t))
+            || sync.as_ref().is_some_and(|s| {
+                target
+                    .as_ref()
+                    .and_then(|t| self.workspace.repo(t.id))
+                    .is_none_or(|repo| !s.matches(repo))
+            })
         {
             self.notice = Some(tr!(CROSS_STALE).into());
             cx.notify();
@@ -698,7 +747,8 @@ impl DesktopView {
         }
         self.repo_tabs.pending_file = None;
         let id = target.as_ref().map(|t| t.id);
-        let same = id == old && (self.workspace.active_linked.is_none() || locate.is_none());
+        let same = id == old
+            && (self.workspace.active_linked.is_none() || (locate.is_none() && sync.is_none()));
         let returning = locate.is_some();
         if self.workspace.active_linked.is_none()
             && let Some(previous) = old
@@ -760,12 +810,14 @@ impl DesktopView {
                     state.limit,
                 );
             } else {
-                self.workspace.activate_tab(
+                self.workspace.activate_tab_with_auto_fetch(
                     target.as_ref(),
                     state.panel,
                     state.filter.clone(),
                     state.selected.clone(),
                     state.limit,
+                    // Give the requested Pull or Push preview precedence over auto-fetch.
+                    sync.is_none(),
                 );
             }
             self.stash_sub_tab = state.stash;
@@ -784,6 +836,20 @@ impl DesktopView {
         }
         self.focus.focus(window, cx);
         self.refresh_app_menus(cx);
+        if let Some(sync) = sync
+            && self.active_worktree() == target.as_ref()
+        {
+            if self.daily_can_write() {
+                self.prepare_remote_for_branch(
+                    sync.direction.operation(),
+                    Some(sync.branch_ref),
+                    window,
+                    cx,
+                );
+            } else {
+                self.notice = Some(tr!(WORKFLOW_UNAVAILABLE).into());
+            }
+        }
         cx.notify();
     }
     fn reset_tab_transients(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {

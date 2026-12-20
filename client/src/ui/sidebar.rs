@@ -27,6 +27,7 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::{ProjectEntryFormKind, ProjectEntryMenuTarget};
 use super::overlay::{MenuKind, PathOperation};
+use super::repo_tabs::RepoSyncRequest;
 use super::workflow::OpenProjectFileLog;
 use super::{Confirm, DesktopView, PaletteDown, PaletteUp};
 
@@ -2829,19 +2830,16 @@ impl DesktopView {
                         Some(p) => tr_format!(CommonPullP, p),
                         None => tr!(COMMON_PULLING_ACTION).to_owned(),
                     };
-                    Some((text, theme().accent_bg, theme().accent_border, theme().link))
+                    let (bg, border, fg) = SyncDirection::Pull.colors();
+                    Some((text, bg, border, fg))
                 }
                 githalo::workspace::WriteKind::Push => {
                     let text = match active.percent {
                         Some(p) => tr_format!(CommonPushP, p),
                         None => tr!(COMMON_PUSHING_ACTION).to_owned(),
                     };
-                    Some((
-                        text,
-                        theme().success_bg,
-                        theme().success_border,
-                        theme().success,
-                    ))
+                    let (bg, border, fg) = SyncDirection::Push.colors();
+                    Some((text, bg, border, fg))
                 }
                 githalo::workspace::WriteKind::Commit => Some((
                     tr!(SIDEBAR_COMMITTING_ACTION).to_owned(),
@@ -2983,56 +2981,85 @@ impl DesktopView {
                 .child(badge_text)
         });
 
+        let branch_ref = repo.branch_ref();
+        let can_sync = branch_ref.is_some()
+            && remote_counts.is_some()
+            && !repo.fetching
+            && active_write.is_none()
+            && self.repo_git_ready(id)
+            && (self.active_worktree() != Some(&repo.target) || self.daily_can_write());
         let sync_badges = repo
             .counts
-            .filter(|counts| counts.behind > 0 || counts.ahead > 0)
+            .filter(|c| c.ahead > 0 || c.behind > 0)
             .map(|counts| {
                 let mut row = div().flex().items_center().flex_shrink_0().gap(px(3.));
-                if counts.behind > 0 {
-                    let (bg, border, fg) = if repo.historical {
+                for (direction, key) in [
+                    (SyncDirection::Pull, "repo-pull-badge"),
+                    (SyncDirection::Push, "repo-push-badge"),
+                ] {
+                    let count = direction.count(counts);
+                    if count == 0 {
+                        continue;
+                    }
+                    let colors = if repo.historical || repo.stale {
                         (theme().warn_bg, theme().warn_border, theme().warning)
-                    } else if remote_counts.is_some() {
-                        (theme().success_bg, theme().success_border, theme().success)
-                    } else {
+                    } else if repo.upstream_is_local {
                         (theme().accent_bg, theme().accent_border, theme().link)
-                    };
-                    row = row.child(
-                        div()
-                            .px(px(4.5))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.9))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .child(format!("↓{}", counts.behind)),
-                    );
-                }
-                if counts.ahead > 0 {
-                    let (bg, border, fg) = if repo.historical {
-                        (theme().warn_bg, theme().warn_border, theme().warning)
-                    } else if remote_counts.is_some() {
-                        (theme().danger_bg, theme().danger_border, theme().error)
                     } else {
-                        (theme().success_bg, theme().success_border, theme().success)
+                        direction.colors()
                     };
-                    row = row.child(
-                        div()
-                            .px(px(4.5))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.9))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .child(format!("↑{}", counts.ahead)),
+                    let badge = sync_count_badge(
+                        (key, row_key),
+                        format!("{}{count}", direction.arrow()),
+                        colors,
                     );
+                    if remote_counts.is_none() {
+                        row = row.child(badge);
+                        continue;
+                    }
+                    let full_name = &repo.branch;
+                    let tip = match (direction, repo.upstream.as_deref()) {
+                        (SyncDirection::Pull, Some(up_desc)) => {
+                            tr_format!(BranchMenuPullBehind, full_name, up_desc, behind = count)
+                        }
+                        (SyncDirection::Pull, None) => {
+                            tr_format!(
+                                BranchMenuPullBehindFullNameBehind,
+                                full_name,
+                                behind = count
+                            )
+                        }
+                        (SyncDirection::Push, Some(up_desc)) => {
+                            tr_format!(BranchMenuPushAhead, full_name, up_desc, ahead = count)
+                        }
+                        (SyncDirection::Push, None) => {
+                            tr_format!(BranchMenuPushAheadFullNameAhead, full_name, ahead = count)
+                        }
+                    };
+                    row = row.child(sync_badge_action(badge, tip, can_sync).when_some(
+                        branch_ref.filter(|_| can_sync),
+                        |badge, branch_ref| {
+                            let target = repo.target.clone();
+                            let sync = RepoSyncRequest {
+                                direction,
+                                branch_ref: branch_ref.to_owned(),
+                                upstream: repo.upstream.clone(),
+                            };
+                            badge.on_click(window.listener_for(
+                                entity,
+                                move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.request_repo_sync(
+                                        target.clone(),
+                                        group,
+                                        sync.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                        },
+                    ));
                 }
                 row
             });
@@ -3529,6 +3556,12 @@ impl DesktopView {
         } else {
             px(metrics.leaf_branch_indent)
         };
+        let remote_filter_counts = remote_counts.filter(|counts| {
+            (counts.ahead > 0 || counts.behind > 0)
+                && !is_container_only
+                && filtering
+                && filter_mode == RepoFilterMode::Diverged
+        });
         let filter_reason: Option<(String, u32, bool)> = if is_container_only {
             let text = match filter_mode {
                 RepoFilterMode::Dirty => {
@@ -3564,6 +3597,7 @@ impl DesktopView {
         } else if filtering
             && filter_mode == RepoFilterMode::Diverged
             && repo_is_live_diverged(repo)
+            && remote_filter_counts.is_none()
         {
             repo.counts
                 .map(|c| (sync_summary(c), theme().brand_text, false))
@@ -3571,7 +3605,9 @@ impl DesktopView {
             None
         };
         let visible_status_label = status_label.filter(|_| {
-            filter_reason.is_none() || is_transient_status || repo_has_blocking_issue(repo)
+            (filter_reason.is_none() && remote_filter_counts.is_none())
+                || is_transient_status
+                || repo_has_blocking_issue(repo)
         });
         let second =
             div()
@@ -3613,6 +3649,27 @@ impl DesktopView {
                             .child(reason)
                             .into_any_element()
                     }
+                }))
+                .children(remote_filter_counts.into_iter().flat_map(|counts| {
+                    [SyncDirection::Pull, SyncDirection::Push]
+                        .into_iter()
+                        .filter_map(move |direction| {
+                            let count = direction.count(counts);
+                            if count == 0 {
+                                return None;
+                            }
+                            let text = match direction {
+                                SyncDirection::Pull => tr_format!(SidebarPull, behind = count),
+                                SyncDirection::Push => tr_format!(SidebarPush, ahead = count),
+                            };
+                            Some(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(rems(0.68))
+                                    .text_color(rgb(direction.colors().2))
+                                    .child(text),
+                            )
+                        })
                 }))
                 .children(visible_status_label.map(|status| {
                     div()
