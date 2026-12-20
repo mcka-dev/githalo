@@ -1,6 +1,5 @@
 //! Window-level library, repository selector, and per-worktree controls.
 use super::*;
-use gpui::{Bounds, canvas, fill, point, size};
 use sidebar::SidebarBadgeCounts;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,59 +8,12 @@ enum Placement {
     Beside,
     Hidden,
 }
-impl Placement {
-    fn next(self, reverse: bool) -> Self {
-        match (self, reverse) {
-            (Self::Below, false) | (Self::Hidden, true) => Self::Beside,
-            (Self::Beside, false) | (Self::Below, true) => Self::Hidden,
-            _ => Self::Below,
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Below => tr!(NAV_BELOW),
-            Self::Beside => tr!(NAV_BESIDE),
-            Self::Hidden => tr!(NAV_OFF),
-        }
-    }
-}
-
-fn placement_icon(mode: Placement) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let u = bounds.size.width / 20.;
-            let line = |x: f32, y: f32, w: f32, h: f32, c: u32, window: &mut Window| {
-                window.paint_quad(fill(
-                    Bounds::new(bounds.origin + point(u * x, u * y), size(u * w, u * h)),
-                    rgb(c),
-                ));
-            };
-            let gray = theme().muted;
-            for (x, y, w, h) in [
-                (2., 3., 16., 1.4),
-                (2., 15.6, 16., 1.4),
-                (1.5, 3.5, 1.4, 13.),
-                (17., 3.5, 1.4, 13.),
-                (7.5, 4., 1.3, 12.),
-            ] {
-                line(x, y, w, h, gray, window);
-            }
-            match mode {
-                Placement::Below => line(2.8, 10., 4.8, 5.6, theme().brand, window),
-                Placement::Beside => line(9., 4.5, 3.6, 11., theme().brand, window),
-                Placement::Hidden => {}
-            }
-        },
-    )
-    .size(rems(1.25))
-}
 
 impl DesktopView {
     fn placement(&self) -> Placement {
         if self.show_branches_drawer && !self.show_branches_panel && self.board_visible() {
             Placement::Below
-        } else if self.branch_column_visible() {
+        } else if self.show_branches_panel || self.branch_column_visible() {
             Placement::Beside
         } else {
             Placement::Hidden
@@ -112,9 +64,6 @@ impl DesktopView {
         if placement == Placement::Below {
             self.sidebar_visible = true;
         }
-        if placement == Placement::Beside && self.repo_view_panel() != Panel::Repositories {
-            self.show_repo_view(Panel::Repositories, cx);
-        }
         self.ensure_branches_loaded_if_visible(cx);
         self.save_preferences();
         self.refresh_app_menus(cx);
@@ -128,68 +77,6 @@ impl DesktopView {
             Placement::Hidden => Placement::Below,
         };
         self.set_placement(placement, cx);
-    }
-    pub(super) fn branch_placement_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.placement();
-        let position = state.label();
-        let label = tr_format!(NavLayout, position);
-        div()
-            .id("branch-location")
-            .role(Role::Button)
-            .tab_index(0)
-            .aria_label(label.clone())
-            .tooltip(tooltip(label))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(rems(1.75))
-            .rounded(px(5.))
-            .button_feedback()
-            .focus_visible(|s| s.bg(rgb(theme().hover)))
-            .child(placement_icon(state))
-            .on_key_down(cx.listener(|v, key: &gpui::KeyDownEvent, w, cx| {
-                if key.keystroke.key == "down" {
-                    let x = if v.board_visible() && !v.repo_tabs.narrow {
-                        v.sidebar_width_for(w.viewport_size().width)
-                    } else {
-                        px(0.)
-                    };
-                    v.open_menu(
-                        MenuKind::BranchPlacement,
-                        point(x + px(10.), w.rem_size() * 7.6),
-                        w,
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }
-            }))
-            .on_click(cx.listener(move |v, event: &gpui::ClickEvent, _, cx| {
-                v.set_placement(state.next(event.modifiers().shift), cx)
-            }))
-            .on_aux_click(cx.listener(|v, event: &gpui::ClickEvent, w, cx| {
-                if event.is_right_click() {
-                    v.open_menu(MenuKind::BranchPlacement, event.position(), w, cx);
-                }
-            }))
-    }
-    pub(super) fn placement_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        [Placement::Below, Placement::Beside, Placement::Hidden]
-            .into_iter()
-            .enumerate()
-            .map(|(n, placement)| {
-                overlay::menu_item(
-                    ("branch-placement", n),
-                    checked_option(self.placement() == placement, placement.label()),
-                    None,
-                    cx,
-                    move |v, _, w, cx| {
-                        v.close_overlay(w, cx);
-                        v.set_placement(placement, cx);
-                    },
-                )
-            })
-            .collect()
     }
     pub(super) fn toggle_library(&mut self, cx: &mut Context<Self>) {
         if self.repo_tabs.narrow {
@@ -373,17 +260,5 @@ impl DesktopView {
                 );
         }
         body
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn placements_cycle_and_reverse() {
-        for p in [Placement::Below, Placement::Beside, Placement::Hidden] {
-            assert_eq!(p.next(false).next(false).next(false), p);
-            assert_eq!(p.next(false).next(true), p)
-        }
     }
 }

@@ -74,7 +74,6 @@ pub(super) enum MenuKind {
     #[cfg(windows)]
     Spelling(Rc<super::spelling::Report>),
     RepoTab(githalo::worktree::WorktreeId),
-    BranchPlacement,
     EditorTools,
     HistoryScope,
     WorkingDiffActions,
@@ -2168,7 +2167,6 @@ impl DesktopView {
                 settings
             }
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
-            MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
             MenuKind::HistoryScope => [
                 (true, tr!(COMMON_CURRENT_BRANCH)),

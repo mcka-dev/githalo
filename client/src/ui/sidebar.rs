@@ -1244,8 +1244,6 @@ impl DesktopView {
             .bg(rgb(theme().panel))
             .border_b_1()
             .border_color(rgb(theme().border))
-            .child(self.branch_placement_button(cx))
-            .child(vertical_rule())
             .child(buttons)
             .when(width >= px(700. * scale), |row| {
                 row.child(
