@@ -620,6 +620,38 @@ fn containing_refs_sorts_head_local_branches_remote_branches_and_tags() {
 }
 
 #[test]
+fn local_history_includes_detached_head_and_local_tips_but_not_remote_only_commits() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["commit", "--allow-empty", "-m", "base"]);
+    run_git(root, &["checkout", "-b", "topic"]);
+    run_git(root, &["commit", "--allow-empty", "-m", "local"]);
+    run_git(root, &["checkout", "--detach", "main"]);
+    run_git(root, &["commit", "--allow-empty", "-m", "remote"]);
+    run_git(root, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+    run_git(root, &["checkout", "--detach", "main"]);
+    run_git(root, &["commit", "--allow-empty", "-m", "detached"]);
+    let mut subjects = history::recent_for_branch(root, 100, Some(history::LOCAL_HISTORY))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.subject)
+        .collect::<Vec<_>>();
+    subjects.sort();
+    assert_eq!(subjects, ["base", "detached", "local"]);
+    assert!(
+        history::recent(root)
+            .unwrap()
+            .iter()
+            .any(|c| c.subject == "remote")
+    );
+    assert_eq!(
+        history::toggle_log_ref(Some(history::LOCAL_HISTORY), "refs/heads/topic").as_deref(),
+        Some("refs/heads/topic")
+    );
+}
+
+#[test]
 fn history_marks_commits_until_a_remote_tracking_branch_contains_them() {
     let directory = tempdir().unwrap();
     let root = directory.path();

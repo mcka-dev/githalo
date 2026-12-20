@@ -207,7 +207,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let local = self.search.read(cx).text().trim().to_owned();
+        let local = self.history_search().read(cx).text().trim().to_owned();
         let source = self.workspace.selected.map(|id| (id, local.clone()));
         let first = self.cross.applied.is_none();
         let carry = first || !local.is_empty() && self.cross.origin != source;

@@ -26,6 +26,7 @@ const INSET: f32 = 8.;
 #[derive(Clone)]
 pub(super) struct Graph {
     rows: Rc<Vec<GraphRow>>,
+    pub(super) compact_rows: Option<Rc<Vec<usize>>>,
     working_tree_edge: Option<LaneColor>,
     pub width: f32,
 }
@@ -91,6 +92,14 @@ impl LaneColor {
 impl Graph {
     pub(super) fn from_commits(commits: &[Commit]) -> Self {
         Self::commit_graph(commits, None)
+    }
+
+    pub(super) fn node_x(&self, index: usize, width: f32) -> f32 {
+        INSET + self.spacing(width) * self.rows[index].node as f32
+    }
+
+    fn spacing(&self, width: f32) -> f32 {
+        SPACING * (width - INSET * 2.) / (self.width - INSET * 2.).max(1.)
     }
 
     fn incoming(&self, index: usize) -> Option<LaneColor> {
@@ -200,6 +209,7 @@ impl Graph {
             .collect();
         Self {
             rows: Rc::new(rows),
+            compact_rows: None,
             working_tree_edge,
             width: INSET * 2. + (width - 1) as f32 * SPACING,
         }
@@ -474,7 +484,18 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
                 return;
             };
             let row = &graph.rows[row_index];
-            let spacing = px(SPACING * (width - INSET * 2.) / (graph.width - INSET * 2.).max(1.));
+            let spacing = px(graph.spacing(width));
+            let (above, below) = graph
+                .compact_rows
+                .as_ref()
+                .and_then(|visible| {
+                    let i = visible.binary_search(&row_index).ok()?;
+                    Some((
+                        i > 0 && visible[i - 1] + 1 < row_index,
+                        visible.get(i + 1).is_some_and(|&next| row_index + 1 < next),
+                    ))
+                })
+                .unwrap_or_default();
             // GPUI snaps quads to device pixels and preserves path coordinates.
             // Snap the shared stroke edges before drawing either primitive.
             let stroke = LaneStroke::new(window.scale_factor());
@@ -486,14 +507,25 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
                 stroke.paint_vertical(window, at(lane), top, bottom, color.resolve(t));
             }
             let x = at(row.node);
+            let vertical =
+                |window: &mut Window, mut start: Pixels, end: Pixels, color: u32, dashed: bool| {
+                    if !dashed {
+                        stroke.paint_vertical(window, x, start, end, color);
+                        return;
+                    }
+                    while start < end {
+                        stroke.paint_vertical(window, x, start, (start + px(3.)).min(end), color);
+                        start += px(6.);
+                    }
+                };
             if let Some(color) = graph.incoming(row_index) {
-                stroke.paint_vertical(window, x, top, mid, color.resolve(t));
+                vertical(window, top, mid, color.resolve(t), above);
             }
             for &(lane, color) in &row.parents {
                 let color = color.resolve(t);
                 let parent_x = at(lane);
                 if parent_x == x {
-                    stroke.paint_vertical(window, x, mid, bottom, color);
+                    vertical(window, mid, bottom, color, below);
                 } else {
                     stroke.paint_branch(window, cx, point(x, mid), point(parent_x, bottom), color);
                 }

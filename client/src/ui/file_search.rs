@@ -4,8 +4,11 @@ use super::DesktopView;
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::file_viewer::ProjectEntryMenuTarget;
-use super::overlay::MenuKind;
+use super::overlay::{MenuKind, marked_menu_item, menu_item, menu_rule};
 use super::scrollbar::ListScrollbar;
+use githalo::project_files::search::{
+    FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort,
+};
 use githalo::project_files::search::{FileHit, SearchError, SearchResults};
 use githalo::workspace::{Action, FileGitStatus, Panel};
 use githalo::{tr, tr_format};
@@ -19,6 +22,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct SearchUi {
+    options: FileOptions,
     query: String,
     timer: Option<Task<()>>,
     reset_scroll: bool,
@@ -29,11 +33,85 @@ pub(super) struct SearchUi {
 
 impl SearchUi {
     pub(super) fn active(&self) -> bool {
-        !self.query.is_empty()
+        self.options.indexed(&self.query)
     }
 }
 
 impl DesktopView {
+    pub(super) fn file_tree_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let options = self.file_options;
+        let item =
+            |id: &'static str, label: &'static str, next: FileOptions, cx: &mut Context<Self>| {
+                marked_menu_item(id, label, options == next, None, cx, move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.file_options = next;
+                    v.sync_file_search(cx);
+                    cx.notify();
+                })
+            };
+        let mut menu = Vec::with_capacity(13);
+        for (id, label, filter) in [
+            ("files-all", tr!(FILE_TREE_ALL), FileFilter::All),
+            (
+                "files-changed",
+                tr!(COMMON_CHANGED_FILES),
+                FileFilter::Changed,
+            ),
+            ("files-ignored", tr!(FILE_TREE_IGNORED), FileFilter::Ignored),
+        ] {
+            menu.push(item(id, label, FileOptions { filter, ..options }, cx));
+        }
+        menu.push(menu_rule());
+        for (id, label, sort) in [
+            ("files-default", tr!(FILE_TREE_DEFAULT), FileSort::Default),
+            ("files-path", tr!(FILE_TREE_PATH), FileSort::Path),
+            ("files-name", tr!(FILE_TREE_NAME), FileSort::Name),
+        ] {
+            menu.push(item(id, label, FileOptions { sort, ..options }, cx));
+        }
+        menu.push(menu_rule());
+        for (id, label, group) in [
+            (
+                "files-no-group",
+                tr!(FILE_TREE_UNGROUPED),
+                FileGrouping::None,
+            ),
+            (
+                "files-group-state",
+                tr!(FILE_TREE_STATE),
+                FileGrouping::State,
+            ),
+            (
+                "files-group-ext",
+                tr!(FILE_TREE_EXTENSION),
+                FileGrouping::Extension,
+            ),
+        ] {
+            menu.push(item(id, label, FileOptions { group, ..options }, cx));
+        }
+        menu.push(menu_rule());
+        menu.push(menu_item(
+            "files-reset",
+            tr!(FILE_TREE_RESET),
+            None,
+            cx,
+            |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                v.reset_file_view(w, cx);
+                cx.notify();
+            },
+        ));
+        menu
+    }
+
+    fn reset_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_options = FileOptions::default();
+        self.file_viewer_ui
+            .tree_filter
+            .update(cx, |f, cx| f.clear(window, cx));
+        self.sync_file_search(cx);
+    }
+
     pub(super) fn sync_file_search(&mut self, cx: &mut Context<Self>) {
         if self.workspace.panel != Panel::ProjectFiles || self.workspace.active_target().is_none() {
             if self.file_search_ui.active() || self.file_search_ui.reveal.is_some() {
@@ -54,15 +132,20 @@ impl DesktopView {
             }
         }
         let query = self.file_viewer_ui.tree_filter.read(cx).text().trim();
-        if query == ui.query && (ui.timer.is_some() || query == self.workspace.file_search.query())
+        let options = self.file_options;
+        let search = &self.workspace.file_search;
+        if query == ui.query
+            && options == ui.options
+            && (ui.timer.is_some() || (query == search.query() && options == search.options()))
         {
             return;
         }
-        if query.is_empty() {
+        if !options.indexed(query) {
             self.file_search_ui = Default::default();
             self.workspace.set_file_search("", false);
             return;
         }
+        ui.options = options;
         ui.query = query.to_owned();
         ui.reveal = None;
         self.workspace.file_search.defer_query();
@@ -87,7 +170,8 @@ impl DesktopView {
         let ui = &mut self.file_search_ui;
         ui.timer = None;
         ui.reset_scroll |= ui.query != self.workspace.file_search.query();
-        self.workspace.set_file_search(&ui.query, include);
+        ui.reset_scroll |= ui.options != self.workspace.file_search.options();
+        self.workspace.set_file_view(&ui.query, include, ui.options);
         cx.notify();
     }
 
@@ -96,11 +180,16 @@ impl DesktopView {
     pub(super) fn file_search_published(&mut self, previous_cursor: usize) {
         let ui = &mut self.file_search_ui;
         let cursor = self.workspace.file_search.cursor();
-        if std::mem::take(&mut ui.reset_scroll) {
+        let reset = std::mem::take(&mut ui.reset_scroll);
+        if reset {
             ui.scrollbar = ListScrollbar::default();
             ui.scroll = UniformListScrollHandle::new();
-        } else if cursor != previous_cursor {
-            ui.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+        }
+        if (cursor != previous_cursor || (reset && cursor > 0))
+            && let Some(rows) = self.workspace.file_search.results()
+        {
+            ui.scroll
+                .scroll_to_item(rows.hit_row(cursor), ScrollStrategy::Nearest);
         }
     }
 
@@ -109,6 +198,7 @@ impl DesktopView {
         self.workspace.panel == Panel::ProjectFiles
             && self.file_search_ui.timer.is_none()
             && state.ready()
+            && state.options() == self.file_options
             && state.query() == self.file_search_ui.query
     }
 
@@ -136,7 +226,10 @@ impl DesktopView {
             return;
         };
         self.workspace.file_search.select(cursor);
-        ui.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+        if let Some(rows) = self.workspace.file_search.results() {
+            ui.scroll
+                .scroll_to_item(rows.hit_row(cursor), ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 
@@ -216,10 +309,7 @@ impl DesktopView {
     }
 
     fn reveal_project_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_viewer_ui
-            .tree_filter
-            .update(cx, |field, cx| field.clear(window, cx));
-        self.sync_file_search(cx);
+        self.reset_file_view(window, cx);
         self.file_viewer_ui.selected_tree_path = Some(path.to_owned());
         let parent = path.parent().map(PathBuf::from).unwrap_or_default();
         self.file_search_ui.reveal = Some(path.to_owned());
@@ -269,62 +359,73 @@ impl DesktopView {
                 ))
             })
             .when(!ready, |row| row.child(elide(summary).flex_1()))
-            .child(
-                div()
-                    .id("include-ignored")
-                    .role(Role::Button)
-                    .tab_index(0)
-                    .aria_label(tr!(FILE_SEARCH_INCLUDE_IGNORED))
-                    .aria_selected(include)
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(3.))
-                    .px(px(5.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(if include {
-                        theme().brand
-                    } else {
-                        theme().border
-                    }))
-                    .when(include, |el| {
-                        el.bg(rgb(theme().active))
-                            .text_color(rgb(theme().brand_text))
-                    })
-                    .selectable_button_feedback(include)
-                    .focus_visible(|s| s.border_color(rgb(theme().link)))
-                    .tooltip(tooltip(tr!(FILE_SEARCH_INCLUDE_HINT).into()))
-                    .child(icon_sized(
-                        if include { Icon::Eye } else { Icon::EyeOff },
-                        if include {
-                            theme().brand_text
+            .when(self.file_options.filter != FileFilter::All, |row| {
+                row.child(elide(if self.file_options.filter == FileFilter::Changed {
+                    tr!(COMMON_CHANGED_FILES)
+                } else {
+                    tr!(FILE_TREE_IGNORED)
+                }))
+            })
+            .when(self.file_options.filter == FileFilter::All, |row| {
+                row.child(
+                    div()
+                        .id("include-ignored")
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(tr!(FILE_SEARCH_INCLUDE_IGNORED))
+                        .aria_selected(include)
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(3.))
+                        .px(px(5.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(if include {
+                            theme().brand
                         } else {
-                            theme().muted
-                        },
-                        12.,
-                    ))
-                    .child(tr!(FILE_SEARCH_INCLUDE_IGNORED))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.apply_file_query(!include, cx);
-                        view.file_viewer_ui
-                            .tree_filter
-                            .focus_handle(cx)
-                            .focus(window, cx);
-                    })),
-            );
+                            theme().border
+                        }))
+                        .when(include, |el| {
+                            el.bg(rgb(theme().active))
+                                .text_color(rgb(theme().brand_text))
+                        })
+                        .selectable_button_feedback(include)
+                        .focus_visible(|s| s.border_color(rgb(theme().link)))
+                        .tooltip(tooltip(tr!(FILE_SEARCH_INCLUDE_HINT).into()))
+                        .child(icon_sized(
+                            if include { Icon::Eye } else { Icon::EyeOff },
+                            if include {
+                                theme().brand_text
+                            } else {
+                                theme().muted
+                            },
+                            12.,
+                        ))
+                        .child(tr!(FILE_SEARCH_INCLUDE_IGNORED))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.apply_file_query(!include, cx);
+                            view.file_viewer_ui
+                                .tree_filter
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                        })),
+                )
+            });
         let mut panel = div().flex().flex_col().flex_1().min_h_0().child(header);
         let warning = if ui.timer.is_some() {
             None
         } else if let Some(error) = state.error() {
-            Some(if ready && include {
-                tr!(FILE_SEARCH_EXTRA_FAILED)
-            } else if error == SearchError::Timeout {
-                tr!(FILE_SEARCH_TIMED_OUT)
-            } else {
-                tr!(FILE_SEARCH_FAILED)
-            })
+            Some(
+                if ready && include && self.file_options.filter == FileFilter::All {
+                    tr!(FILE_SEARCH_EXTRA_FAILED)
+                } else if error == SearchError::Timeout {
+                    tr!(FILE_SEARCH_TIMED_OUT)
+                } else {
+                    tr!(FILE_SEARCH_FAILED)
+                },
+            )
         } else if ready && limited {
             Some(tr!(FILE_SEARCH_LIMITED))
         } else {
@@ -357,26 +458,58 @@ impl DesktopView {
             // Only materialize the visible range, even when dragging to the end.
             let rows = Arc::clone(rows);
             let weak = cx.weak_entity();
-            let list =
-                gpui::uniform_list("file-search-results", count, move |range, window, cx| {
+            let list = gpui::uniform_list(
+                "file-search-results",
+                rows.row_count(),
+                move |range, window, cx| {
                     let Some(entity) = weak.upgrade() else {
                         return Vec::new();
                     };
                     let view = entity.read(cx);
                     range
-                        .filter_map(|i| {
-                            let hit = rows.get(i)?;
-                            Some(view.file_result_row(i, hit, &rows, &entity, window))
+                        .filter_map(|i| match rows.row(i)? {
+                            FileRow::Hit(hit) => Some(view.file_result_row(
+                                hit,
+                                rows.get(hit)?,
+                                &rows,
+                                &entity,
+                                window,
+                            )),
+                            FileRow::Header(group, count) => {
+                                let label = match group {
+                                    FileGroup::Modified => tr!(COMMIT_MODIFIED),
+                                    FileGroup::Added => tr!(COMMIT_ADDED),
+                                    FileGroup::Conflicted => tr!(COMMIT_CONFLICTED),
+                                    FileGroup::Untracked => tr!(COMMON_UNTRACKED),
+                                    FileGroup::Ignored => tr!(FILE_TREE_IGNORED),
+                                    FileGroup::Unchanged => tr!(FILE_TREE_UNCHANGED),
+                                    FileGroup::Extension("") => tr!(FILE_TREE_NO_EXTENSION),
+                                    FileGroup::Extension(ext) => ext,
+                                };
+                                Some(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(rems(2.65))
+                                        .px(px(8.))
+                                        .bg(rgb(theme().panel))
+                                        .text_color(rgb(theme().subtle))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(elide(format!("{label} ({count})")))
+                                        .into_any_element(),
+                                )
+                            }
                         })
                         .collect::<Vec<_>>()
-                })
-                .track_scroll(&ui.scroll)
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .when(!ready, |list| {
-                    list.opacity(if state.has_index() { 1. } else { 0.75 })
-                });
+                },
+            )
+            .track_scroll(&ui.scroll)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(!ready, |list| {
+                list.opacity(if state.has_index() { 1. } else { 0.75 })
+            });
             let track = div()
                 .id("file-search-scrollbar")
                 .w(px(12.))

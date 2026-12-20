@@ -410,8 +410,13 @@ pub fn recent_with_limit(root: &Path, limit: usize) -> Result<Vec<Commit>, Strin
     recent_for_branch(root, limit, None)
 }
 
+/// A dynamic log scope. The wildcard cannot collide with a literal Git ref.
+/// Include a detached HEAD, but exclude tips found only on remotes.
+pub const LOCAL_HISTORY: &str = "HEAD\nrefs/heads/*";
+
 // A Git ref cannot contain a newline. Keep a single endpoint compatible with saved tabs.
 pub fn toggle_log_ref(current: Option<&str>, reference: &str) -> Option<String> {
+    let current = current.filter(|&s| s != LOCAL_HISTORY);
     let mut refs: Vec<_> = current.into_iter().flat_map(str::lines).collect();
     if refs.contains(&reference) {
         refs.retain(|r| *r != reference);
@@ -462,6 +467,8 @@ pub fn recent_for_branch(
     .arg(COMMIT_LOG_FORMAT);
 
     let mut endpoints = None;
+    let local = branch_ref == Some(LOCAL_HISTORY);
+    let branch_ref = branch_ref.filter(|_| !local);
     if let Some(refs) = branch_ref.filter(|s| s.contains('\n')) {
         let verified = resolve_log_refs(root, refs)?;
         if verified.is_empty() {
@@ -496,9 +503,13 @@ pub fn recent_for_branch(
         }
         cmd.arg(oid);
     } else {
-        cmd.args(["--branches", "--remotes"]);
+        cmd.arg("--branches");
+        if !local {
+            cmd.arg("--remotes");
+        }
         // Explicit endpoints also include detached HEADs and upstreams mapped outside refs/remotes.
-        for revision in ["HEAD^{commit}", "@{upstream}^{commit}"] {
+        let upstream = (!local).then_some("@{upstream}^{commit}");
+        for revision in std::iter::once("HEAD^{commit}").chain(upstream) {
             let result = read_command(root)
                 .args(["rev-parse", "--verify", "--quiet", revision])
                 .git_output()

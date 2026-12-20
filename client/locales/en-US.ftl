@@ -1697,6 +1697,10 @@ log-commit-diff = Commit Diff
 log-commit-file-diff = Commit File Diff
 log-commits = Commits
 log-commits-combined = { $multi } commits · combined
+log-compact-branches = Compacted my branches
+log-compact-count = { $count } visible · { $total } loaded
+log-expand-run = Show hidden commits (Right)
+log-collapse-run = Collapse commits (Left)
 log-commits-loaded =
     { $total ->
         [1] { $total } commit loaded
@@ -3091,6 +3095,18 @@ sidebar-modified-sub-repo =
     }
 sidebar-nested-repos-found = { $count } nested repos found
 sidebar-no-files-display-repository = No files to display in repository
+file-tree-options = Filter, sort and group files
+file-tree-all = All files
+file-tree-ignored = Ignored files
+file-tree-default = Default order
+file-tree-path = Sort by path
+file-tree-name = Sort by file name
+file-tree-ungrouped = No grouping
+file-tree-state = Group by state
+file-tree-extension = Group by extension
+file-tree-no-extension = No extension
+file-tree-unchanged = Unchanged
+file-tree-reset = Reset file view
 file-search-include-ignored = Include ignored
 file-search-include-hint = Search files ignored by Git. This may take longer.
 file-search-loading = Searching…

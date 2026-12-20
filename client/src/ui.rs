@@ -160,6 +160,8 @@ actions!(
         SaveFile,
         CommitNow,
         CommitAndPushNow,
+        LogExpand,
+        LogCollapse,
         LogSelectPrev,
         LogSelectNext,
         LogExtendPrev,
@@ -350,6 +352,8 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("f2", RenameSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("backspace", DeleteSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("delete", DeleteSelectedBranch, Some("BranchesTree")),
+        KeyBinding::new("right", LogExpand, Some("CommitLog")),
+        KeyBinding::new("left", LogCollapse, Some("CommitLog")),
         KeyBinding::new("up", LogSelectPrev, Some("CommitLog")),
         KeyBinding::new("down", LogSelectNext, Some("CommitLog")),
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
@@ -399,6 +403,8 @@ pub struct DesktopView {
     overlay_focus: FocusHandle,
     log_focus: FocusHandle,
     search: Entity<TextField>,
+    files_search: Entity<TextField>,
+    other_history: history::InactiveHistory,
     repo_filter: Entity<TextField>,
     working_filter: Entity<TextField>,
     shortcut_filter: Entity<TextField>,
@@ -471,6 +477,7 @@ pub struct DesktopView {
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
     file_search_ui: file_search::SearchUi,
+    file_options: githalo::project_files::search::FileOptions,
     history_details: HistoryDetails,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
@@ -683,6 +690,13 @@ impl DesktopView {
         }));
         let search =
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
+        let files_search =
+            cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
+        cx.subscribe(&files_search, |view, _, _: &text_field::Changed, cx| {
+            view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             if view.log_worktree_selected() && !view.log_has_worktree(cx) {
                 view.show_working_patch(false, cx);
@@ -886,6 +900,8 @@ impl DesktopView {
             overlay_focus: cx.focus_handle(),
             log_focus: cx.focus_handle(),
             search,
+            files_search,
+            other_history: Default::default(),
             repo_filter,
             working_filter,
             shortcut_filter,
@@ -960,6 +976,7 @@ impl DesktopView {
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
             file_search_ui: Default::default(),
+            file_options: Default::default(),
             history_details: HistoryDetails::new(prefs.commit_diff_preview_split),
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
@@ -2533,6 +2550,14 @@ impl DesktopView {
             return;
         }
         if let Action::ShowPanel(panel) = &action {
+            if (self.workspace.panel == Panel::ProjectFiles) != (*panel == Panel::ProjectFiles) {
+                let next = self.other_history.switch(
+                    &self.workspace.branch_filter,
+                    &mut self.branches_ui.selected_key,
+                    &mut self.log_scroll,
+                );
+                self.workspace.dispatch(Action::SetBranchFilter(next));
+            }
             self.reset_panel_state(*panel, cx);
         }
         if let Action::SetBranchFilter(filter) = &action
@@ -2775,6 +2800,10 @@ impl DesktopView {
         self.pending_open_new_branch = false;
         self.pending_open_stash_save = false;
         self.custom_tabs.clear();
+        self.other_history = Default::default();
+        self.file_options = Default::default();
+        self.files_search
+            .update(cx, |search, cx| search.clear(window, cx));
         self.search
             .update(cx, |search, cx| search.clear(window, cx));
         self.branches_ui
@@ -4166,8 +4195,8 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.repo_filter, window, cx);
                 } else if view.branches_ui.search.focus_handle(cx).is_focused(window) {
                     view.dismiss_search(&view.branches_ui.search, window, cx);
-                } else if view.search.focus_handle(cx).is_focused(window) {
-                    view.dismiss_search(&view.search, window, cx);
+                } else if view.history_search().focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(view.history_search(), window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
                 } else if !view.working_patch_open()
@@ -4216,8 +4245,8 @@ impl Render for DesktopView {
                 } else if view.commit_diff_expanded && view.workspace.selected_file.is_some() {
                     view.commit_diff_expanded = false;
                     cx.notify();
-                } else if !view.search.read(cx).text().is_empty() {
-                    view.search
+                } else if !view.history_search().read(cx).text().is_empty() {
+                    view.history_search()
                         .update(cx, |search, cx| search.clear(window, cx));
                 } else if view.workspace.selected_file.is_some() {
                     view.close_diff(cx);
@@ -4280,7 +4309,7 @@ impl Render for DesktopView {
             }))
             .on_action(cx.listener(|view, _: &FocusSearch, window, cx| {
                 if view.overlay.is_none() {
-                    view.search.focus_handle(cx).focus(window, cx);
+                    view.history_search().focus_handle(cx).focus(window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &ToggleBranches, _, cx| {

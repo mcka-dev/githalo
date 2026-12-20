@@ -877,7 +877,7 @@ impl DesktopView {
             if view.active_open_project_file().is_some() {
                 view.open_editor_find_bar(false, None, window, cx);
             } else {
-                view.search.focus_handle(cx).focus(window, cx);
+                view.history_search().focus_handle(cx).focus(window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuReplace, window, cx| {

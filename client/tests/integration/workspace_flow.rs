@@ -2916,6 +2916,87 @@ fn wsl_live_project_editor_keeps_case_distinct_files_independent() {
 }
 
 #[test]
+fn files_view_indexes_collapsed_folders_and_preserves_editor_tabs_across_sort_and_refresh() {
+    use githalo::project_files::search::{
+        FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort,
+    };
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "project", "base");
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    fs::write(repo.join(".gitignore"), "*.cache\n").unwrap();
+    fs::write(repo.join("nested/first.rs"), "first").unwrap();
+    fs::write(repo.join("nested/second.rs"), "second").unwrap();
+    fs::write(repo.join("nested/output.cache"), "ignored").unwrap();
+    git(&repo, &["add", "nested/first.rs"]);
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::Select(id));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("tree and index", |w| {
+        !w.tree_loading
+            && w.project_git_status
+                .contains_key(Path::new("nested/first.rs"))
+    });
+    let tree = h.workspace.tree.clone();
+    assert!(!has_tree_entry(&h.workspace, "nested/first.rs"));
+    for file in ["nested/first.rs", "nested/second.rs"] {
+        h.workspace.dispatch(Action::OpenProjectFile(file.into()));
+        h.wait("active editor", |w| {
+            w.active_project_file.as_deref() == Some(Path::new(file))
+        });
+    }
+    let changed = FileOptions {
+        filter: FileFilter::Changed,
+        sort: FileSort::Name,
+        group: FileGrouping::State,
+    };
+    h.workspace.set_file_view("nested/", false, changed);
+    h.workspace.set_file_view("rs", false, changed);
+    h.wait("changed files", |w| {
+        w.file_search.ready() && !w.file_search.busy()
+    });
+    let rows = h.workspace.file_search.results().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.row(0), Some(FileRow::Header(FileGroup::Added, 1)));
+    assert_eq!(rows.row(2), Some(FileRow::Header(FileGroup::Untracked, 1)));
+    h.workspace.file_search.select(1);
+    h.workspace.set_file_view(
+        "",
+        false,
+        FileOptions {
+            filter: FileFilter::Ignored,
+            ..Default::default()
+        },
+    );
+    h.wait("only ignored files", |w| {
+        w.file_search.ready() && !w.file_search.busy()
+    });
+    let rows = h.workspace.file_search.results().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.get(0).unwrap().path, Path::new("nested/output.cache"));
+    h.workspace.set_file_view("", false, changed);
+    h.wait("empty query with state filter", |w| w.file_search.ready());
+    fs::write(repo.join("nested/new.rs"), "new").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    assert!(!h.workspace.file_search.ready());
+    h.wait("refresh keeps blank-query filter", |w| {
+        w.file_search.ready()
+            && w.file_search.results().is_some_and(|r| {
+                (0..r.len()).any(|i| r.get(i).unwrap().path == Path::new("nested/new.rs"))
+            })
+    });
+    h.workspace.set_file_search("", false);
+    assert!(h.workspace.file_search.results().is_none());
+    assert_eq!(h.workspace.tree, tree);
+    assert_eq!(h.workspace.open_project_files.len(), 2);
+    assert_eq!(
+        h.workspace.active_project_file.as_deref(),
+        Some(Path::new("nested/second.rs"))
+    );
+}
+
+#[test]
 fn file_search_uses_a_worktree_snapshot_and_preserves_the_tree_during_refresh() {
     fn hits(w: &Workspace) -> Vec<PathBuf> {
         let rows = w.file_search.results().unwrap();

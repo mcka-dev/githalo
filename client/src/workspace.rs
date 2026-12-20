@@ -1745,6 +1745,7 @@ impl Workspace {
             Event::ProjectIgnores(tag, batch) => self.apply_project_ignores(tag, *batch),
             Event::ProjectGitStatus(tag, map) if tag == self.project_status_request => {
                 self.project_git_status = map;
+                self.refresh_file_states();
             }
             Event::ProjectFileLoaded {
                 request,

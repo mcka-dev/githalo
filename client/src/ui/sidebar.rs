@@ -1230,7 +1230,6 @@ impl DesktopView {
                 stash_badge_style,
                 stash_tip,
             ));
-        let filters = self.history_filters(width, cx);
         let row = div()
             .flex()
             .flex_shrink_0()
@@ -1258,10 +1257,16 @@ impl DesktopView {
                     }),
                 )
             });
-        if panel != Panel::Repositories {
+        let files_history = panel == Panel::ProjectFiles
+            && self.active_open_project_file().is_none()
+            && self.custom_tabs.active().is_none()
+            && !self.commit_diff_expanded;
+        if panel != Panel::Repositories && !files_history {
             return row.child(div().flex_1());
         }
-        if width < px(660. * scale) {
+        let filters = self.history_filters(width, cx);
+        let min_width = if self.compact_scope() { 840. } else { 660. };
+        if width < px(min_width * scale) {
             div()
                 .flex()
                 .flex_col()
@@ -4141,6 +4146,21 @@ impl DesktopView {
                         elide(repo.name.clone())
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        icon_button("file-tree-options", Icon::ListTree, tr!(FILE_TREE_OPTIONS))
+                            .size(px(23.))
+                            .when(self.file_options != Default::default(), |b| {
+                                b.bg(rgb(theme().active)).aria_selected(true)
+                            })
+                            .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                                view.open_menu(
+                                    MenuKind::FileTreeOptions,
+                                    event.position(),
+                                    window,
+                                    cx,
+                                );
+                            })),
                     )
                     .child(
                         icon_button("project-new-file", Icon::Add, tr!(COMMON_NEW_FILE_ACTION))

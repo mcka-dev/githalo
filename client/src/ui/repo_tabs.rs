@@ -44,6 +44,9 @@ struct ViewState {
     selected: Option<String>,
     limit: usize,
     query: String,
+    files_query: String,
+    other_history: super::history::InactiveHistory,
+    file_options: githalo::project_files::search::FileOptions,
     branches: String,
     collapsed: HashSet<String>,
     branch_key: Option<String>,
@@ -75,6 +78,9 @@ impl Default for ViewState {
             selected: None,
             limit: githalo::history::RECENT_LIMIT,
             query: String::new(),
+            files_query: String::new(),
+            other_history: Default::default(),
+            file_options: Default::default(),
             branches: String::new(),
             collapsed: Default::default(),
             branch_key: Some("head".to_owned()),
@@ -456,6 +462,9 @@ impl DesktopView {
             selected: self.workspace.selected_commit.clone(),
             limit: self.workspace.history_limit,
             query: self.search.read(cx).text().to_owned(),
+            files_query: self.files_search.read(cx).text().to_owned(),
+            other_history: self.other_history.clone(),
+            file_options: self.file_options,
             branches: self.branches_ui.search.read(cx).text().to_owned(),
             collapsed: self.branches_ui.collapsed.clone(),
             branch_key: self.branches_ui.selected_key.clone(),
@@ -487,6 +496,10 @@ impl DesktopView {
         self.compact_history_details = false;
         self.search
             .update(cx, |s, cx| s.restore_text(view.query, cx));
+        self.files_search
+            .update(cx, |s, cx| s.restore_text(view.files_query, cx));
+        self.other_history = view.other_history;
+        self.file_options = view.file_options;
         self.branches_ui
             .search
             .update(cx, |s, cx| s.restore_text(view.branches, cx));
@@ -913,7 +926,10 @@ impl DesktopView {
         self.workspace
             .navigate_history(state.filter.clone(), state.selected.clone(), state.limit);
         self.stash_sub_tab = state.stash;
-        self.dispatch(Action::ShowPanel(state.panel), cx);
+        // navigate_history already installed the bookmarked scope.
+        self.reset_panel_state(state.panel, cx);
+        self.workspace.dispatch(Action::ShowPanel(state.panel));
+        self.sync_after_dispatch(cx);
         self.restore_tab_ui(state, cx);
         // The focused return button disappears with the location banner.
         self.focus.focus(window, cx);

@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod options;
+pub(crate) use options::StatusMap;
+pub use options::{FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort};
+
 pub const QUERY_LIMIT: usize = 256;
 const MAX_FILES: usize = 300_000;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -50,6 +54,7 @@ pub struct SearchResults {
     files: Arc<FileIndex>,
     ignored: Option<Arc<FileIndex>>,
     order: Vec<u32>,
+    headers: Vec<(usize, Option<FileGroup<'static>>)>,
     query: String,
     path_query: Option<PathQuery>,
 }
@@ -69,6 +74,9 @@ impl SearchResults {
     // index are not necessarily valid byte offsets in the original UTF-8.
     pub fn highlights(&self, i: usize) -> FileHighlights {
         let mut hits = FileHighlights::default();
+        if self.query.is_empty() {
+            return hits;
+        }
         let Some((index, entry)) = self.entry(i) else {
             return hits;
         };
@@ -328,6 +336,7 @@ impl FileIndex {
             files: self,
             ignored,
             order,
+            headers: Vec::new(),
             query,
             path_query,
         })
@@ -554,6 +563,123 @@ mod tests {
     }
     fn paths(r: &SearchResults) -> Vec<PathBuf> {
         (0..r.len()).map(|i| r.get(i).unwrap().path).collect()
+    }
+
+    #[test]
+    fn file_views_keep_tree_default_and_sort_duplicate_names_by_full_path() {
+        let options = FileOptions::default();
+        assert!(!options.indexed("  "));
+        assert!(options.indexed("a"));
+        let data = b"? z/alpha.rs\0? a/zeta.rs\0? b/ALPHA.rs\0? .gitignore\0";
+        let mut rows = results(data, "rs");
+        rows.arrange(
+            FileOptions {
+                sort: FileSort::Path,
+                ..options
+            },
+            None,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            paths(&rows),
+            ["a/zeta.rs", "b/ALPHA.rs", "z/alpha.rs"].map(PathBuf::from)
+        );
+        rows.arrange(
+            FileOptions {
+                sort: FileSort::Name,
+                ..options
+            },
+            None,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            paths(&rows),
+            ["b/ALPHA.rs", "z/alpha.rs", "a/zeta.rs"].map(PathBuf::from)
+        );
+        assert_eq!(rows.row_count(), 3);
+        assert_eq!(rows.position(Path::new("z/alpha.rs")), Some(1));
+        assert!(!rows.highlights(1).name.is_empty());
+    }
+
+    #[test]
+    fn extension_groups_handle_dotfiles_case_and_cursor_navigation() {
+        let mut rows = results(
+            b"? .gitignore\0? LICENSE\0? a/x.RS\0? b/y.rs\0? archive.tar.gz\0",
+            "",
+        );
+        let options = FileOptions {
+            group: FileGrouping::Extension,
+            ..Default::default()
+        };
+        assert!(options.indexed(""));
+        rows.arrange(options, None, || true).unwrap();
+        assert_eq!(rows.row_count(), 8);
+        for (i, key, count) in [(0, "", 2), (3, "gz", 1), (5, "rs", 2)] {
+            assert_eq!(
+                rows.row(i),
+                Some(FileRow::Header(FileGroup::Extension(key), count))
+            );
+        }
+        for i in 0..rows.len() {
+            assert_eq!(rows.row(rows.hit_row(i)), Some(FileRow::Hit(i)));
+            assert!(rows.highlights(i).name.is_empty());
+        }
+        assert_eq!(rows.row(8), None);
+        assert_eq!(rows.row(usize::MAX), None);
+    }
+
+    #[test]
+    fn changes_filter_and_state_groups_use_exact_git_paths_and_skip_ignored_entries() {
+        use super::super::FileGitStatus;
+        let base = Arc::new(FileIndex::parse(
+            b"H 100644 a 0\tconflict\0H 100644 b 0\tsrc/name\0H 100644 c 0\tadded\0H 100644 d 0\tname\0? nested/new\0",
+            MAX_OUTPUT,false,||true).unwrap());
+        let ignored =
+            Arc::new(FileIndex::parse(b"? target/output\0", MAX_OUTPUT, true, || true).unwrap());
+        let map = StatusMap::from([
+            (b"conflict".to_vec(), FileGitStatus::Conflicted),
+            (b"src/name".to_vec(), FileGitStatus::Modified),
+            (b"added".to_vec(), FileGitStatus::Added),
+        ]);
+        let options = FileOptions {
+            filter: FileFilter::Changed,
+            group: FileGrouping::State,
+            ..Default::default()
+        };
+        let mut rows = base
+            .clone()
+            .matches(Some(ignored.clone()), "", || true)
+            .unwrap();
+        rows.arrange(options, Some(&map), || true).unwrap();
+        assert_eq!(
+            paths(&rows),
+            ["conflict", "src/name", "added", "nested/new"].map(PathBuf::from)
+        );
+        for (i, group) in [
+            FileGroup::Conflicted,
+            FileGroup::Modified,
+            FileGroup::Added,
+            FileGroup::Untracked,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(rows.row(2 * i), Some(FileRow::Header(group, 1)));
+        }
+        let mut rows = base.matches(Some(ignored), "", || true).unwrap();
+        let options = FileOptions {
+            filter: FileFilter::Ignored,
+            ..options
+        };
+        assert_eq!(
+            rows.arrange(options, None, || false),
+            Err(SearchError::Timeout)
+        );
+        rows.arrange(options, None, || true).unwrap();
+        assert_eq!(rows.row(0), Some(FileRow::Header(FileGroup::Ignored, 1)));
+        assert_eq!(paths(&rows), [PathBuf::from("target/output")]);
     }
 
     #[test]

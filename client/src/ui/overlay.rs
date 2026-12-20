@@ -77,6 +77,7 @@ pub(super) enum MenuKind {
     FileTab(Rc<super::file_viewer::FileTabTarget>),
     EditorTools,
     HistoryScope,
+    FileTreeOptions,
     WorkingDiffActions,
     WorkingDiffView,
     CommitDiffOptions(super::history::CommitTools),
@@ -2180,24 +2181,34 @@ impl DesktopView {
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
             MenuKind::FileTab(tab) => self.file_tab_menu(tab, cx),
             MenuKind::EditorTools => self.editor_tools(cx),
+            MenuKind::FileTreeOptions => self.file_tree_options(cx),
             MenuKind::HistoryScope => [
-                (true, tr!(COMMON_CURRENT_BRANCH)),
-                (false, tr!(COMMON_ALL_BRANCHES)),
+                (
+                    "history-head",
+                    tr!(COMMON_CURRENT_BRANCH),
+                    Some("HEAD"),
+                    Some("head"),
+                ),
+                ("history-all", tr!(COMMON_ALL_BRANCHES), None, Some("all")),
+                (
+                    "history-compact",
+                    tr!(LOG_COMPACT_BRANCHES),
+                    Some(githalo::history::LOCAL_HISTORY),
+                    None,
+                ),
             ]
             .into_iter()
-            .map(|(head, label)| {
-                menu_item(
-                    if head { "history-head" } else { "history-all" },
-                    label,
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        view.close_overlay(window, cx);
-                        view.branches_ui.selected_key =
-                            Some(if head { "head" } else { "all" }.to_owned());
-                        view.dispatch(Action::SetBranchFilter(head.then(|| "HEAD".to_owned())), cx);
-                    },
-                )
+            .filter(|&(_, _, scope, _)| {
+                scope != Some(githalo::history::LOCAL_HISTORY)
+                    || self.repo_view_panel() == Panel::ProjectFiles
+            })
+            .map(|(id, label, scope, key)| {
+                let active = self.workspace.branch_filter.as_deref() == scope;
+                marked_menu_item(id, label, active, None, cx, move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.branches_ui.selected_key = key.map(str::to_owned);
+                    view.dispatch(Action::SetBranchFilter(scope.map(str::to_owned)), cx);
+                })
             })
             .collect(),
             MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),

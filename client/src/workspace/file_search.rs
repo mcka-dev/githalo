@@ -1,7 +1,9 @@
 //! Only the active worktree owns a search index. File enumeration survives
 //! query edits, but neither a refresh nor a worktree switch can reuse it.
 use super::{Event, Panel, Workspace, runtime::LatestRead};
-use crate::project_files::search::{FileIndex, SearchError, SearchResults};
+use crate::project_files::search::{
+    FileFilter, FileIndex, FileOptions, SearchError, SearchResults, StatusMap,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +14,8 @@ pub(super) enum SearchUpdate {
 
 #[derive(Default)]
 pub struct FileSearch {
+    options: FileOptions,
+    statuses: Option<Arc<StatusMap>>,
     query: String,
     deferred: bool,
     cursor: usize,
@@ -50,6 +54,9 @@ impl FileSearch {
         }
     }
 
+    pub fn options(&self) -> FileOptions {
+        self.options
+    }
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -80,8 +87,20 @@ impl Workspace {
     /// Empty the UI immediately on clear. Retain only the ordinary path cache
     /// until the next project refresh, never a list of ignored build outputs.
     pub fn set_file_search(&mut self, text: &str, include_ignored: bool) {
+        self.set_file_view(text, include_ignored, FileOptions::default());
+    }
+
+    pub fn set_file_view(&mut self, text: &str, include_ignored: bool, options: FileOptions) {
         let query = text.trim();
-        if query.is_empty() || self.panel != Panel::ProjectFiles || self.active_target().is_none() {
+        let include_ignored = match options.filter {
+            FileFilter::All => include_ignored,
+            FileFilter::Ignored => true,
+            FileFilter::Changed => false,
+        };
+        if !options.indexed(query)
+            || self.panel != Panel::ProjectFiles
+            || self.active_target().is_none()
+        {
             let base = self.file_search.base.take();
             self.file_search = FileSearch {
                 base,
@@ -90,7 +109,11 @@ impl Workspace {
             return;
         }
         let state = &mut self.file_search;
-        if !state.deferred && state.query == query && state.include_ignored == include_ignored {
+        if !state.deferred
+            && state.query == query
+            && state.include_ignored == include_ignored
+            && state.options == options
+        {
             return;
         }
         state.match_read.cancel();
@@ -101,6 +124,7 @@ impl Workspace {
             state.anchor = None;
         }
         state.query = query.to_owned();
+        state.options = options;
         state.include_ignored = include_ignored;
         if !include_ignored {
             if state.searching_ignored() {
@@ -118,7 +142,8 @@ impl Workspace {
 
     pub(super) fn refresh_file_search(&mut self) {
         let prev = std::mem::take(&mut self.file_search);
-        if self.panel == Panel::ProjectFiles && !prev.query.is_empty() {
+        if self.panel == Panel::ProjectFiles && prev.options.indexed(&prev.query) {
+            self.file_search.options = prev.options;
             self.file_search.query = prev.query;
             self.file_search.deferred = prev.deferred;
             self.file_search.anchor = prev.anchor;
@@ -127,6 +152,16 @@ impl Workspace {
             // Display only. The old list cannot be activated until the new
             // worktree snapshot has been searched and published together.
             self.file_search.results = prev.results;
+            self.run_file_search();
+        }
+    }
+
+    pub(super) fn refresh_file_states(&mut self) {
+        self.file_search.statuses = None;
+        if self.file_search.options.needs_status() {
+            self.file_search.ready = false;
+            self.file_search.match_read.cancel();
+            self.file_search.matching = None;
             self.run_file_search();
         }
     }
@@ -164,12 +199,34 @@ impl Workspace {
         };
         // A warm refresh replaces the old combined results atomically,
         // without flashing a regular-only intermediate list.
-        if self.file_search.searching_ignored() && self.file_search.results.is_some() {
+        if self.file_search.searching_ignored()
+            && (self.file_search.results.is_some()
+                || self.file_search.options.filter == FileFilter::Ignored)
+        {
             return;
         }
         let tag = self.next_id();
         let state = &mut self.file_search;
         let current = state.match_read.start();
+        let options = state.options;
+        let statuses = options.needs_status().then(|| {
+            state
+                .statuses
+                .get_or_insert_with(|| {
+                    Arc::new(
+                        self.project_git_status
+                            .iter()
+                            .map(|(path, status)| {
+                                (
+                                    crate::platform::git_path(path).as_encoded_bytes().to_vec(),
+                                    *status,
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .clone()
+        });
         let extra = state.extra.clone();
         let query = state.query.clone();
         let anchor = state.anchor.clone();
@@ -178,12 +235,13 @@ impl Workspace {
             if !current() {
                 return Event::Noop;
             }
-            let result = base.matches(extra, &query, &current).map(|rows| {
+            let result = base.matches(extra, &query, &current).and_then(|mut rows| {
+                rows.arrange(options, statuses.as_deref(), &current)?;
                 let cursor = anchor
                     .as_deref()
                     .and_then(|path| rows.position(path))
                     .unwrap_or(0);
-                (Arc::new(rows), cursor)
+                Ok((Arc::new(rows), cursor))
             });
             if !current() {
                 return Event::Noop;

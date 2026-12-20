@@ -42,6 +42,7 @@ use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod compact;
 mod list;
 mod message;
 mod preview;
@@ -652,55 +653,59 @@ impl DesktopView {
             })
     }
 
-    fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
-        let query = self.search.read(cx).text().trim().to_lowercase();
-        let commits = &self.workspace.commits;
+    pub(super) fn history_search(&self) -> &gpui::Entity<super::TextField> {
+        history_input(self.repo_view_panel(), &self.search, &self.files_search)
+    }
+
+    pub(super) fn compact_scope(&self) -> bool {
+        self.repo_view_panel() == super::Panel::ProjectFiles
+            && self.workspace.branch_filter.as_deref() == Some(githalo::history::LOCAL_HISTORY)
+    }
+
+    fn change_run(&mut self, source: Option<usize>, expand: Option<bool>, cx: &mut Context<Self>) {
+        if self.overlay.is_some()
+            || !self.compact_scope()
+            || !self.history_search().read(cx).text().trim().is_empty()
         {
-            let cache = self.history_details.log_cache.borrow();
-            if cache.query == query
-                && let Some(indices) = &cache.visible_indices
-            {
-                return indices.clone();
-            }
+            return;
         }
-        let query_parts = query.split_whitespace().collect::<Vec<_>>();
-        let indices: Vec<usize> = commits
-            .iter()
-            .enumerate()
-            .filter_map(|(index, commit)| {
-                if query_parts.is_empty() {
-                    return Some(index);
-                }
-                let subject = commit.subject.to_lowercase();
-                let author = commit.author.to_lowercase();
-                let refs_lower: Vec<String> =
-                    commit.refs.iter().map(|r| r.name.to_lowercase()).collect();
-                query_parts
-                    .iter()
-                    .all(|token| {
-                        if let Some(val) = token.strip_prefix("author:") {
-                            author.contains(val)
-                        } else if let Some(val) = token.strip_prefix("branch:") {
-                            refs_lower.iter().any(|r| r.contains(val))
-                        } else if let Some(val) = token.strip_prefix("after:") {
-                            commit.date.as_str() >= val
-                        } else if let Some(val) = token.strip_prefix("before:") {
-                            commit.date.as_str() <= val
-                        } else {
-                            subject.contains(token)
-                                || author.contains(token)
-                                || commit.oid.contains(token)
-                                || refs_lower.iter().any(|r| r.contains(token))
-                        }
-                    })
-                    .then_some(index)
-            })
-            .collect();
-        let indices = Rc::new(indices);
-        let mut cache = self.history_details.log_cache.borrow_mut();
-        cache.query = query;
-        cache.visible_indices = Some(indices.clone());
-        indices
+        let Some(source) = source.or_else(|| {
+            self.workspace
+                .commit_position(self.workspace.selected_commit.as_deref()?)
+        }) else {
+            return;
+        };
+        let Some(target) = self
+            .history_details
+            .log_cache
+            .get_mut()
+            .compact
+            .as_mut()
+            .and_then(|c| c.change(source, expand))
+        else {
+            return;
+        };
+        self.dispatch(
+            Action::SelectCommit(self.workspace.commits[target].oid.clone()),
+            cx,
+        );
+        if let Ok(i) = self.visible_commit_indices(cx).binary_search(&target) {
+            self.log_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+    pub(super) fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
+        let selected = self
+            .workspace
+            .selected_commit
+            .as_deref()
+            .and_then(|oid| self.workspace.commit_position(oid));
+        self.history_details.log_cache.borrow_mut().visible(
+            &self.workspace.commits,
+            self.history_search().read(cx).text(),
+            self.compact_scope(),
+            selected,
+        )
     }
 
     pub(super) fn cached_commit_graph(&self, with_worktree: bool) -> Option<graph::Graph> {
@@ -736,7 +741,8 @@ impl DesktopView {
     }
 
     fn log_shows_checkout(&self, cx: &App) -> bool {
-        self.search.read(cx).text().trim().is_empty() && self.log_scope_includes_worktree()
+        self.history_search().read(cx).text().trim().is_empty()
+            && self.log_scope_includes_worktree()
     }
 
     pub(super) fn log_has_worktree(&self, cx: &App) -> bool {
@@ -934,8 +940,8 @@ impl DesktopView {
 
     fn step_commit_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.overlay.is_some()
-            || self.search.read(cx).is_composing()
-            || self.search.read(cx).text().trim().is_empty()
+            || self.history_search().read(cx).is_composing()
+            || self.history_search().read(cx).text().trim().is_empty()
         {
             return;
         }
@@ -952,6 +958,7 @@ impl DesktopView {
     pub(super) fn history_filters(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let scope = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
+            Some(githalo::history::LOCAL_HISTORY) => tr!(LOG_COMPACT_BRANCHES).to_owned(),
             None => tr!(COMMON_ALL_BRANCHES).to_owned(),
             Some(refs) if refs.contains('\n') => {
                 tr_format!(WorkflowLogRefs, count = refs.lines().count())
@@ -961,7 +968,8 @@ impl DesktopView {
         let scale = self.ui_scale as f32 / 100.;
         let compact = width < px(945. * scale);
         let t = theme();
-        let scope = if self.workspace.branch_filter.as_deref() == Some("HEAD")
+        let scope = if self.compact_scope()
+            || self.workspace.branch_filter.as_deref() == Some("HEAD")
             || self.workspace.branch_filter.is_none()
         {
             scope
@@ -1009,21 +1017,27 @@ impl DesktopView {
                     .tooltip(tooltip(
                         tr!(LOG_FILTERS_AUTHOR_BRANCH_AFTER_BEFORE).to_owned(),
                     ))
-                    .child(self.search.clone()),
+                    .child(self.history_search().clone()),
             )
-            .when(!self.search.read(cx).text().trim().is_empty(), |row| {
-                let hits = self.visible_commit_indices(cx);
-                row.child(super::search_nav::controls(
-                    "history-nav",
-                    super::search_nav::Status::at(self.commit_match_position(&hits), hits.len()),
-                    |v, forward, _, cx| v.step_commit_match(forward, cx),
-                    cx,
-                ))
-            })
+            .when(
+                !self.history_search().read(cx).text().trim().is_empty(),
+                |row| {
+                    let hits = self.visible_commit_indices(cx);
+                    row.child(super::search_nav::controls(
+                        "history-nav",
+                        super::search_nav::Status::at(
+                            self.commit_match_position(&hits),
+                            hits.len(),
+                        ),
+                        |v, forward, _, cx| v.step_commit_match(forward, cx),
+                        cx,
+                    ))
+                },
+            )
             .child(go)
     }
     pub(super) fn log_meta(&self, cx: &mut Context<Self>) -> Div {
-        let filtered = !self.search.read(cx).text().trim().is_empty();
+        let filtered = !self.history_search().read(cx).text().trim().is_empty();
         let commits = &self.workspace.commits;
         let count = self.visible_commit_indices(cx).len();
         let selected_count = if self.log_worktree_selected() {
@@ -1038,6 +1052,7 @@ impl DesktopView {
             _ if total == 0 && self.workspace.history_loading => tr!(LOG_HISTORY).to_owned(),
             (_, true) => tr_format!(LogSelectedLoaded, selected_count, total),
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
+            (false, _) if count < total => tr_format!(LogCompactCount, count, total),
             (_, _) => tr_format!(LogCommitsLoaded, total),
         };
         div()
@@ -1092,7 +1107,7 @@ impl DesktopView {
     }
     pub(super) fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let total = self.workspace.commits.len();
-        let filtered = !self.search.read(cx).text().trim().is_empty();
+        let filtered = !self.history_search().read(cx).text().trim().is_empty();
         let visible = self.visible_commit_indices(cx);
         let count = visible.len();
         let has_worktree = self.log_has_worktree(cx);
@@ -1100,7 +1115,12 @@ impl DesktopView {
         let graph = if filtered || count == 0 {
             None
         } else {
-            self.cached_commit_graph(has_worktree)
+            self.cached_commit_graph(has_worktree).map(|mut graph| {
+                if self.compact_scope() {
+                    graph.compact_rows = Some(visible.clone());
+                }
+                graph
+            })
         };
         let mut columns = LogColumns::new(width, graph, self.commit_time_format);
         columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
@@ -1160,7 +1180,47 @@ impl DesktopView {
                             } else {
                                 view.workspace.selected_commits.contains(&commit.oid)
                             };
-                        Some(row.commit(commit, source, selected, commit.refs.iter()))
+                        let item = row.commit(commit, source, selected, commit.refs.iter());
+                        let Some(graph) = row
+                            .columns
+                            .graph
+                            .as_ref()
+                            .filter(|g| g.compact_rows.is_some())
+                        else {
+                            return Some(item);
+                        };
+                        let cache = view.history_details.log_cache.borrow();
+                        let Some((_, expand)) =
+                            cache.compact.as_ref().and_then(|c| c.action(source, None))
+                        else {
+                            return Some(item);
+                        };
+                        let label = if expand {
+                            tr!(LOG_EXPAND_RUN)
+                        } else {
+                            tr!(LOG_COLLAPSE_RUN)
+                        };
+                        Some(
+                            item.child(
+                                div()
+                                    .id(("compact-node", source))
+                                    .absolute()
+                                    .left(px(10. + graph.node_x(source, graph_width) - 8.))
+                                    .w(px(16.))
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .role(Role::Button)
+                                    .aria_label(label)
+                                    .tooltip(tooltip(label.to_owned()))
+                                    .on_click(row.listener(
+                                        move |view, _: &gpui::ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            view.log_focus.focus(window, cx);
+                                            view.change_run(Some(source), Some(expand), cx);
+                                        },
+                                    )),
+                            ),
+                        )
                     },
                 )
                 .into_any_element()
@@ -1179,6 +1239,12 @@ impl DesktopView {
                 }
             }))
             .track_focus(&self.log_focus)
+            .on_action(cx.listener(|view, _: &super::LogExpand, _, cx| {
+                view.change_run(None, Some(true), cx)
+            }))
+            .on_action(cx.listener(|view, _: &super::LogCollapse, _, cx| {
+                view.change_run(None, Some(false), cx)
+            }))
             .on_action(cx.listener(|view, _: &LogSelectPrev, _, cx| {
                 view.move_commit_selection(-1, false, cx);
             }))
@@ -4459,12 +4525,116 @@ fn file_row(depth: usize) -> Div {
         .rounded(px(4.))
 }
 
+// Files and Log Graph share one loaded Git page. Park the other panel's
+// scope, sidebar selection and scroll handle without duplicating commit data.
+#[derive(Clone)]
+pub(super) struct InactiveHistory {
+    filter: Option<String>,
+    key: Option<String>,
+    scroll: gpui::UniformListScrollHandle,
+}
+
+impl Default for InactiveHistory {
+    fn default() -> Self {
+        Self {
+            filter: Some("HEAD".to_owned()),
+            key: Some("head".to_owned()),
+            scroll: Default::default(),
+        }
+    }
+}
+
+impl InactiveHistory {
+    pub(super) fn switch(
+        &mut self,
+        filter: &Option<String>,
+        key: &mut Option<String>,
+        scroll: &mut gpui::UniformListScrollHandle,
+    ) -> Option<String> {
+        std::mem::swap(key, &mut self.key);
+        std::mem::swap(scroll, &mut self.scroll);
+        std::mem::replace(&mut self.filter, filter.clone())
+    }
+}
+
+fn history_input<'a, T>(panel: super::Panel, log: &'a T, files: &'a T) -> &'a T {
+    if panel == super::Panel::ProjectFiles {
+        files
+    } else {
+        log
+    }
+}
+
 #[derive(Default)]
 struct LogViewCache {
+    compact: Option<compact::Compact>,
     page: Weak<Vec<Commit>>,
     query: String,
     visible_indices: Option<Rc<Vec<usize>>>,
     graphs: graph::CommitGraphs,
+}
+
+impl LogViewCache {
+    fn visible(
+        &mut self,
+        commits: &[Commit],
+        input: &str,
+        compact: bool,
+        selected: Option<usize>,
+    ) -> Rc<Vec<usize>> {
+        let query = input.trim().to_lowercase();
+        if compact && query.is_empty() {
+            let compact = self
+                .compact
+                .get_or_insert_with(|| compact::Compact::new(commits));
+            if let Some(i) = selected {
+                compact.reveal(i);
+            }
+            return compact.visible();
+        }
+        if self.query == query
+            && let Some(indices) = &self.visible_indices
+        {
+            return indices.clone();
+        }
+        let query_parts = query.split_whitespace().collect::<Vec<_>>();
+        let indices: Vec<usize> = commits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, commit)| {
+                if query_parts.is_empty() {
+                    return Some(index);
+                }
+                let subject = commit.subject.to_lowercase();
+                let author = commit.author.to_lowercase();
+                let refs_lower: Vec<String> =
+                    commit.refs.iter().map(|r| r.name.to_lowercase()).collect();
+                query_parts
+                    .iter()
+                    .all(|token| {
+                        if let Some(val) = token.strip_prefix("author:") {
+                            author.contains(val)
+                        } else if let Some(val) = token.strip_prefix("branch:") {
+                            refs_lower.iter().any(|r| r.contains(val))
+                        } else if let Some(val) = token.strip_prefix("after:") {
+                            commit.date.as_str() >= val
+                        } else if let Some(val) = token.strip_prefix("before:") {
+                            commit.date.as_str() <= val
+                        } else {
+                            subject.contains(token)
+                                || author.contains(token)
+                                || commit.oid.contains(token)
+                                || refs_lower.iter().any(|r| r.contains(token))
+                        }
+                    })
+                    .then_some(index)
+            })
+            .collect();
+        let indices = Rc::new(indices);
+        self.query = query;
+        self.visible_indices = Some(indices.clone());
+        indices
+    }
 }
 
 #[derive(Default)]
@@ -9435,6 +9605,26 @@ mod tests {
         commit.oid = "d".repeat(40);
         assert!(click.commit(&[commit]).is_none());
         assert!(click.commit(&[]).is_none());
+    }
+
+    #[test]
+    fn files_and_log_keep_their_own_query_scope_and_sidebar_selection() {
+        use super::super::Panel;
+        let mut other = InactiveHistory::default();
+        let mut key = Some("ref:refs/heads/topic".to_string());
+        let mut scroll = Default::default();
+        let log = Some("refs/heads/topic".to_owned());
+        let files = other.switch(&log, &mut key, &mut scroll);
+        assert_eq!(files.as_deref(), Some("HEAD"));
+        assert_eq!(key.as_deref(), Some("head"));
+        assert!(filter_includes_worktree(files.as_deref(), Some("main")));
+        assert_eq!(history_input(Panel::ProjectFiles, &"topic", &""), &"");
+        assert_eq!(history_input(Panel::Repositories, &"topic", &""), &"topic");
+        let compact = Some(githalo::history::LOCAL_HISTORY.to_owned());
+        assert!(filter_includes_worktree(compact.as_deref(), None));
+        assert_eq!(other.switch(&compact, &mut key, &mut scroll), log);
+        assert_eq!(key.as_deref(), Some("ref:refs/heads/topic"));
+        assert_eq!(other.switch(&log, &mut key, &mut scroll), compact);
     }
 
     #[test]
