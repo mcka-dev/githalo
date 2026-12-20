@@ -488,7 +488,6 @@ impl DesktopView {
     ) -> Div {
         let scale = self.ui_scale as f32 / 100.;
         let top = files_height(self.working_files_height, height, scale);
-        let dock = (width * 0.33).clamp(px(304. * scale), px(520. * scale));
         let collapsed = self.working_journal_collapsed;
         let min_journal = px(100. * scale);
         let header = px(28. * scale);
@@ -498,14 +497,10 @@ impl DesktopView {
             (height * 0.18).clamp(min_journal, px(220. * scale))
         };
         let min_diff_space = px(265. * scale);
-        let top = if self.graph_worktree {
-            top.max(height * 0.45).min(height * 0.62)
-        } else {
-            top.min(
-                (height - default_journal - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
-                    .max(px(148. * scale)),
-            )
-        };
+        let top = top.min(
+            (height - default_journal - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
+                .max(px(148. * scale)),
+        );
         div()
             .flex()
             .flex_col()
@@ -515,35 +510,11 @@ impl DesktopView {
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .h(top)
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(if self.graph_worktree {
-                        self.log(width - dock, cx)
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.commit_panel(cx))
-                    })
-                    .when(self.graph_worktree, |row| {
-                        row.child(
-                            div()
-                                .id("workflow-composer")
-                                .w(dock)
-                                .flex()
-                                .flex_col()
-                                .min_h_0()
-                                .flex_shrink_0()
-                                .border_l_1()
-                                .border_color(rgb(theme().border))
-                                .child(self.commit_composer(cx))
-                                .child(self.commit_panel(cx)),
-                        )
-                    }),
+                    .child(self.commit_panel(cx)),
             )
             .child(horizontal_splitter("working-files-size").on_mouse_down(
                 MouseButton::Left,
@@ -559,7 +530,7 @@ impl DesktopView {
                 }),
             ))
             .child(self.working_patch(width, cx))
-            .when(!self.graph_worktree, |body| {
+            .map(|body| {
                 let max_journal = (height - top - min_diff_space - HORIZONTAL_SPLITTER_HEIGHT)
                     .max(default_journal);
                 let journal = if collapsed {
@@ -635,7 +606,17 @@ impl DesktopView {
                                 ))
                                 .child(tr!(WORKFLOW_JOURNAL)),
                         )
-                        .when(!collapsed, |panel| panel.child(self.log(width, cx))),
+                        .when(!collapsed, |panel| {
+                            panel
+                                .child(
+                                    div()
+                                        .flex()
+                                        .h(rems(1.9))
+                                        .flex_shrink_0()
+                                        .child(self.log_meta(cx)),
+                                )
+                                .child(self.log(width, cx))
+                        }),
                 )
             })
     }

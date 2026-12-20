@@ -216,9 +216,6 @@ impl DesktopView {
                     CommitDetailsPosition::Right => CommitDetailsPosition::Bottom,
                     CommitDetailsPosition::Bottom => CommitDetailsPosition::Right,
                 };
-                if !self.show_commit_details {
-                    self.show_commit_details = true;
-                }
                 self.set_commit_details_position(next, cx);
             }
             ToolbarAction::ToggleDiffMode => {

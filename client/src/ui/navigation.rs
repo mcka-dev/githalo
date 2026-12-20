@@ -74,9 +74,18 @@ impl DesktopView {
             self.sidebar_visible
         }
     }
+    // The Working Tree row uses the Commit data model inside the Log Graph tab.
+    pub(super) fn repo_view_panel(&self) -> Panel {
+        if self.log_worktree_selected() {
+            Panel::Repositories
+        } else {
+            self.workspace.panel
+        }
+    }
+
     pub(super) fn branch_column_visible(&self) -> bool {
         (self.show_branches_panel || self.show_branches_drawer && !self.board_visible())
-            && self.workspace.panel == Panel::Repositories
+            && self.repo_view_panel() == Panel::Repositories
     }
     fn set_placement(&mut self, placement: Placement, cx: &mut Context<Self>) {
         if placement != Placement::Hidden {
@@ -88,7 +97,7 @@ impl DesktopView {
         if placement == Placement::Below {
             self.sidebar_visible = true;
         }
-        if placement == Placement::Beside && self.workspace.panel != Panel::Repositories {
+        if placement == Placement::Beside && self.repo_view_panel() != Panel::Repositories {
             self.show_repo_view(Panel::Repositories, cx);
         }
         self.ensure_branches_loaded_if_visible(cx);
@@ -195,7 +204,7 @@ impl DesktopView {
         self.refresh_app_menus(cx);
     }
     pub(super) fn task_width(&self, available: Pixels) -> Pixels {
-        if self.workspace.panel == Panel::Repositories {
+        if self.repo_view_panel() == Panel::Repositories {
             return px(0.);
         }
         let scale = self.ui_scale as f32 / 100.;
@@ -271,6 +280,7 @@ impl DesktopView {
                 );
             }
             let wide_working = self.working_patch_open()
+                && self.repo_view_panel() == Panel::Commit
                 && project >= px(860. * scale)
                 && height >= px(640. * scale);
             center = center.child(if wide_working {

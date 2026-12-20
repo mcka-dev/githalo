@@ -596,11 +596,7 @@ impl DesktopView {
             code_font_size: self.code_font_size,
             diff_ignore_whitespace: self.diff_ignore_whitespace,
             diff_show_whitespace: self.diff_show_whitespace,
-            panel: if self.graph_worktree && self.workspace.panel == Panel::Commit {
-                Panel::Repositories
-            } else {
-                self.workspace.panel
-            },
+            panel: self.repo_view_panel(),
         }
     }
 

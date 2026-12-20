@@ -50,6 +50,12 @@ GitHalo shows initials by default. To load photos, enable **Edit → Preferences
 
 GitHalo uses the system `curl` to request photos over HTTPS. Gravatar receives a SHA-256 hash of the author's trimmed, lowercase email address and the requesting IP address. If no photo is available, GitHalo keeps the initials. Disabling the option cancels pending requests and clears the in-memory photo cache.
 
+### Reviewing local changes in Log Graph
+
+Select **Working Tree** at the top of the unfiltered graph to review local changes. Use **Up** and **Down** to move between that row and the first commit. The commit count, search box and **Details** controls stay in place as you switch rows.
+
+Use **Details** to hide or show the selected row's files and preview. Dock the panel on the right or at the bottom. Narrow windows place it below the graph. Drag the divider above the diff to resize the preview for both local changes and commits.
+
 ### Using the separate Log Graph window
 
 Open **Window → Open Log Window**. Press **F10** or click a menu heading, then move the pointer across headings to switch menus. Use the arrow keys to navigate, **Enter** to run a command, and **Esc** to dismiss the menu.

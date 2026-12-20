@@ -154,6 +154,8 @@ impl DesktopView {
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        let panel = self.repo_view_panel();
+        let graph_worktree = self.log_worktree_selected();
         let working_diff = self.working_patch_open();
         let stash_diff = self.stash_patch_open();
         let shelf_diff = self.shelf_patch_open();
@@ -174,16 +176,11 @@ impl DesktopView {
             && !shelf_diff
             && !commit_diff;
         let log_active = !custom_tab_active
-            && !working_diff
+            && (!working_diff || graph_worktree)
             && !stash_diff
             && !shelf_diff
             && !commit_diff
             && !project_file_active;
-        let docked_diff = self
-            .workspace
-            .selected_file
-            .as_deref()
-            .filter(|_| log_active);
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
@@ -193,15 +190,25 @@ impl DesktopView {
             px(0.)
         };
         let log_and_details_width = (available - branches_occupied).max(px(280.));
+        let graph = panel == super::Panel::Repositories;
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
-            || (show_branch_column && log_and_details_width < px(804. * scale));
-        let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
+            || (show_branch_column && log_and_details_width < px(804. * scale))
+            || (graph && log_and_details_width < px(680. * scale));
+        let details_width =
+            (log_and_details_width * 0.33).clamp(px(304. * scale), px(432. * scale));
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         let details_visible = if compact_history {
             self.compact_history_details
         } else {
             self.show_commit_details
         };
+        let docked_diff = self
+            .workspace
+            .selected_file
+            .as_deref()
+            .filter(|_| log_active && !graph_worktree && (!graph || details_visible));
+        let working_preview =
+            graph_worktree && details_visible && self.workspace.daily.selection.is_some();
         self.history_details
             .docked_diff_visible
             .set(docked_diff.is_some());
@@ -210,7 +217,7 @@ impl DesktopView {
             || !self.workspace.open_project_files.is_empty()
             || !self.custom_tabs.tabs.is_empty()
             || has_commit_file
-            || self.workspace.panel != super::Panel::Repositories;
+            || !graph;
         div()
             .flex()
             .flex_col()
@@ -227,6 +234,7 @@ impl DesktopView {
                 if log_active
                     && details_visible
                     && view.overlay.is_none()
+                    && !graph_worktree
                     && view.workspace.selected_file.is_some()
                     && is_file_double_click(first, ev)
                 {
@@ -245,7 +253,13 @@ impl DesktopView {
                     .bg(rgb(theme().sidebar_bg))
                     .border_b_1()
                     .border_color(rgb(theme().border))
-                    .when(!has_documents, |row| row.child(self.log_meta(cx)))
+                    .when(log_active, |row| {
+                        row.child(
+                            self.log_meta(cx)
+                                .pl(px(2.))
+                                .when(has_documents, |meta| meta.flex_none().max_w(relative(0.42))),
+                        )
+                    })
                     .when(has_documents, |row| {
                         row.child(
                             div()
@@ -443,7 +457,7 @@ impl DesktopView {
                                     )
                                 })
                                 .when_some(
-                                    match self.workspace.panel {
+                                    match panel {
                                         githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
                                         githalo::workspace::Panel::Stash => {
                                             Some(match self.stash_sub_tab {
@@ -515,7 +529,7 @@ impl DesktopView {
                                         },
                                     )),
                                 )
-                                .when(!compact_history && details_shown, |bar| {
+                                .when(graph || (!compact_history && details_shown), |bar| {
                                     let t = theme();
                                     bar.child(
                                         div()
@@ -546,8 +560,8 @@ impl DesktopView {
                                                 ]
                                                 .into_iter()
                                                 .map(|(pos, id, kind, tip)| {
-                                                    let active =
-                                                        self.commit_details_position == pos;
+                                                    let active = details_shown
+                                                        && self.commit_details_position == pos;
                                                     div()
                                                         .id(id)
                                                         .role(Role::Button)
@@ -594,28 +608,17 @@ impl DesktopView {
                         )
                     }),
             )
-            .child(if working_diff && self.graph_worktree {
-                // Compact windows keep the changed files in the task sidebar.
-                // Keep the graph reachable above the working diff here too.
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(self.log(available, cx))
-                    .child(self.changes_workspace(available, viewport_height * 0.5, cx))
-            } else if working_diff {
+            .child(if working_diff && !graph_worktree {
                 self.changes_workspace(available, viewport_height, cx)
             } else if stash_diff {
                 self.stash_patch(available, cx)
             } else if shelf_diff {
                 self.shelf_patch(available, cx)
-            } else if let Some(tab) = self.custom_tabs.active() {
+            } else if custom_tab_active && let Some(tab) = self.custom_tabs.active() {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
                 self.expanded_commit_patch(path, available, cx)
-            } else if let Some(open) = active_project_file {
+            } else if project_file_active && let Some(open) = active_project_file {
                 self.project_file_viewer(open, available, cx)
             } else {
                 let mut row = div().flex().flex_1().min_h_0().min_w_0();
@@ -665,7 +668,7 @@ impl DesktopView {
                         .child(resize_handle)
                         .child(
                             self.details_bottom(log_and_details_width, bottom_h, cx)
-                                .when(docked_diff.is_some(), |details| {
+                                .when(docked_diff.is_some() || working_preview, |details| {
                                     details.max_h(relative(0.52)).overflow_hidden()
                                 }),
                         )
@@ -680,11 +683,16 @@ impl DesktopView {
                 } else {
                     self.log(log_and_details_width, cx)
                 };
-                if let Some(path) = docked_diff {
-                    row.child(self.with_commit_diff_preview(upper, path, log_and_details_width, cx))
+                let preview = if working_preview {
+                    Some(self.working_patch(log_and_details_width, cx))
                 } else {
-                    row.child(upper)
-                }
+                    docked_diff
+                        .map(|path| self.docked_commit_patch(path, log_and_details_width, cx))
+                };
+                row.child(match preview {
+                    Some(patch) => self.with_diff_preview(upper, patch, cx),
+                    None => upper,
+                })
             })
     }
 
@@ -753,12 +761,12 @@ impl DesktopView {
         )
     }
 
-    fn log_worktree_selected(&self) -> bool {
+    pub(super) fn log_worktree_selected(&self) -> bool {
         self.graph_worktree && self.working_patch_open()
     }
 
     pub(super) fn log_has_worktree(&self, cx: &App) -> bool {
-        (self.workspace.panel == super::Panel::Repositories || self.graph_worktree)
+        self.repo_view_panel() == super::Panel::Repositories
             && self.search.read(cx).text().trim().is_empty()
     }
 
@@ -1060,7 +1068,7 @@ impl DesktopView {
             })
             .child(go)
     }
-    fn log_meta(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn log_meta(&self, cx: &mut Context<Self>) -> Div {
         let filtered = !self.search.read(cx).text().trim().is_empty();
         let commits = &self.workspace.commits;
         let count = self.visible_commit_indices(cx).len();
@@ -1091,7 +1099,7 @@ impl DesktopView {
                 elide(meta.clone())
                     .id("history-count")
                     .tooltip(tooltip(meta))
-                    .flex_1()
+                    .flex_grow(1.)
                     .min_w_0()
                     .text_size(rems(0.73))
                     .text_color(rgb(theme().muted)),
@@ -1346,21 +1354,6 @@ impl DesktopView {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .when(
-                !self.workspace.open_project_files.is_empty()
-                    || !self.custom_tabs.tabs.is_empty()
-                    || self.workspace.selected_file.is_some()
-                    || self.workspace.panel != super::Panel::Repositories,
-                |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .h(rems(1.9))
-                            .flex_shrink_0()
-                            .child(self.log_meta(cx)),
-                    )
-                },
-            )
             .children(self.ongoing_operation_banner(cx))
             .children(header_row)
             .when(has_worktree && count == 0, |col| {
@@ -1475,6 +1468,51 @@ impl DesktopView {
             )
     }
 
+    fn working_details(&self, width: Pixels, bottom: bool, cx: &mut Context<Self>) -> Div {
+        let scale = self.ui_scale as f32 / 100.;
+        let inline = !bottom || width >= px(760. * scale);
+        let files = div()
+            .id("graph-working-files")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(self.commit_panel(cx).min_h(px(216. * scale)));
+        let panel = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(theme().panel))
+            .when(!bottom || !inline, |panel| panel.flex_col())
+            .child(files);
+        if !inline {
+            return panel.child(div().flex().justify_end().p(px(4.)).child(
+                text_button("graph-compose", tr!(COMMIT_COMPOSE_COMMIT_ACTION), true).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.open_commit_dialog(window, cx);
+                    }),
+                ),
+            ));
+        }
+        panel.child(
+            div()
+                .id("graph-commit-message")
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .when(bottom, |pane| {
+                    pane.w(relative(0.46))
+                        .border_l_1()
+                        .border_color(rgb(theme().border))
+                })
+                .when(!bottom, |pane| pane.max_h(relative(0.48)))
+                .child(self.commit_composer(cx)),
+        )
+    }
+
     fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let panel = div()
             .w(width)
@@ -1486,6 +1524,9 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border));
+        if self.log_worktree_selected() {
+            return panel.child(self.working_details(width, false, cx));
+        }
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
             return panel.child(pending_rows(7));
@@ -1611,6 +1652,15 @@ impl DesktopView {
 
     /// Dock commit details and the changed files below the log in the bottom layout.
     fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+        if self.log_worktree_selected() {
+            return div()
+                .w(width)
+                .h(height)
+                .flex()
+                .min_h_0()
+                .flex_shrink_0()
+                .child(self.working_details(width, true, cx));
+        }
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
             return div()

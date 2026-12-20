@@ -58,13 +58,7 @@ impl PreviewState {
 }
 
 impl DesktopView {
-    pub(super) fn with_commit_diff_preview(
-        &self,
-        upper: Div,
-        path: &Path,
-        width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn with_diff_preview(&self, upper: Div, patch: Div, cx: &mut Context<Self>) -> Div {
         let available_height = Rc::new(Cell::new(None));
         let measured = available_height.clone();
         let fraction = self.history_details.preview.fraction();
@@ -113,7 +107,7 @@ impl DesktopView {
                     .min_h_0()
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(self.docked_commit_patch(path, width, cx)),
+                    .child(patch),
             )
     }
 }

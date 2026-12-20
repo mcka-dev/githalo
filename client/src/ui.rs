@@ -1216,7 +1216,8 @@ impl DesktopView {
         pos: CommitDetailsPosition,
         cx: &mut Context<Self>,
     ) {
-        if self.commit_details_position != pos {
+        if self.commit_details_position != pos || !self.show_commit_details {
+            self.show_commit_details = true;
             self.commit_details_position = pos;
             self.save_preferences();
             self.refresh_app_menus(cx);
@@ -2467,6 +2468,7 @@ impl DesktopView {
             return;
         }
         if let Action::ShowPanel(panel) = &action {
+            self.active_diff_patch = None;
             self.graph_worktree = false;
             self.set_hovered_hint(None, cx);
             self.dismiss_group_inspection(cx);
@@ -4105,8 +4107,8 @@ impl Render for DesktopView {
                     view.clear_working_group(cx);
                 } else if view.working_patch_open()
                     && view.daily_ui.compact_composer_open
-                    && (view.graph_worktree
-                        || window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.))
+                    && !view.graph_worktree
+                    && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)
                 {
                     view.daily_ui.compact_composer_open = false;
                     view.focus.focus(window, cx);

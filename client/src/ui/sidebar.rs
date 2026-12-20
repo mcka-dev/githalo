@@ -1016,7 +1016,7 @@ impl DesktopView {
         counts: SidebarBadgeCounts,
         cx: &mut Context<Self>,
     ) -> Div {
-        let panel = self.workspace.panel;
+        let panel = self.repo_view_panel();
         let scale = self.ui_scale as f32 / 100.;
         let stash_total = counts.stash_entries.saturating_add(counts.shelf_entries);
         let compact = width < px(840. * scale);
@@ -1106,11 +1106,7 @@ impl DesktopView {
                        badge_count: usize,
                        badge_style: TabBadgeStyle,
                        tip: Option<String>| {
-            let active = if self.graph_worktree && panel == Panel::Commit {
-                target == Panel::Repositories
-            } else {
-                target == panel
-            };
+            let active = target == panel;
             div()
                 .id(id)
                 .role(Role::Tab)

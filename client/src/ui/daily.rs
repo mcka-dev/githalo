@@ -2022,8 +2022,8 @@ impl DesktopView {
     }
 
     pub(super) fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.daily_ui.compact_composer_open =
-            window.viewport_size().height < px(600. * self.ui_scale as f32 / 100.);
+        self.daily_ui.compact_composer_open = !self.log_worktree_selected()
+            && window.viewport_size().height < px(600. * self.ui_scale as f32 / 100.);
         if let Some(draft) = self.draft() {
             draft.focus_handle(cx).focus(window, cx);
         }
@@ -4207,6 +4207,11 @@ impl DesktopView {
     }
 
     pub(super) fn show_working_patch(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active && self.graph_worktree {
+            self.dispatch(Action::ShowPanel(Panel::Repositories), cx);
+            self.refresh_app_menus(cx);
+            return;
+        }
         self.task_workspace_active = active && self.working_patch_available();
         cx.notify();
     }

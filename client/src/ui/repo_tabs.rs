@@ -42,6 +42,7 @@ struct ViewState {
     split_scroll: [UniformListScrollHandle; 2],
     stash: StashSubTab,
     task_active: bool,
+    graph_worktree: bool,
     project_path: Option<PathBuf>,
     project_filter: String,
     project_scroll: UniformListScrollHandle,
@@ -72,6 +73,7 @@ impl Default for ViewState {
             split_scroll: Default::default(),
             stash: Default::default(),
             task_active: false,
+            graph_worktree: false,
             project_path: None,
             project_filter: String::new(),
             project_scroll: Default::default(),
@@ -435,6 +437,7 @@ impl DesktopView {
             split_scroll: self.daily_ui.split_files_scroll.clone(),
             stash: self.stash_sub_tab,
             task_active: self.task_workspace_active,
+            graph_worktree: self.graph_worktree,
             project_path: self.workspace.active_project_file.clone(),
             project_filter: self.file_viewer_ui.tree_filter.read(cx).text().to_owned(),
             project_scroll: self.project_scroll.clone(),
@@ -445,6 +448,7 @@ impl DesktopView {
     }
     fn restore_tab_ui(&mut self, view: ViewState, cx: &mut Context<Self>) {
         self.task_workspace_active = view.task_active;
+        self.graph_worktree = view.graph_worktree;
         self.stash_sub_tab = view.stash;
         self.compact_history_details = false;
         self.search
@@ -766,6 +770,7 @@ impl DesktopView {
             }
             self.stash_sub_tab = state.stash;
             self.task_workspace_active = state.task_active;
+            self.graph_worktree = state.graph_worktree;
             self.sync_after_dispatch(cx);
             self.restore_tab_ui(state, cx);
         }

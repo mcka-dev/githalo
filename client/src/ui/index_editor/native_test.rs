@@ -114,6 +114,7 @@ fn native_workflow_round_trip() {
                 let mut phase = 0;
                 let mut undo_step = 0;
                 let mut branch_step = 0;
+                let mut graph_bounds = None;
                 let mut menu_scales = [90, 100, 110, 130].into_iter();
                 let mut check_menu_at: Option<(gpui::Point<gpui::Pixels>, u16, u16)> = None;
                 let mut staged = false;
@@ -182,7 +183,7 @@ fn native_workflow_round_trip() {
                                     v.show_repo_view(Panel::Commit, cx);
                                     "repo"
                                 }
-                                2 if v.workspace.daily.diff.is_some()
+                                2 if (v.workspace.daily.diff.is_some() || v.workspace.panel == Panel::Repositories)
                                     && !v.workspace.daily.diff_loading
                                     && !v.workspace.daily.changes_loading
                                     && v.daily_can_write()
@@ -229,7 +230,7 @@ fn native_workflow_round_trip() {
                                     if v.workspace.daily.changes.as_ref().and_then(|s| s.head.oid.as_ref()) != Some(&original) {
                                         return false;
                                     }
-                                    if branch_step < 9 {
+                                    if branch_step < 14 {
                                         if v.workspace.daily.branches_loading || !v.can_start_repo_op() {
                                             return false;
                                         }
@@ -328,13 +329,46 @@ fn native_workflow_round_trip() {
                                                 v.test_branch_click("ref:refs/heads/test", 1, w, cx);
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
-                                                // Reselecting the same cached commit must also switch the panes.
+                                            }
+                                            7 => {
+                                                let bounds = v.log_scroll.0.borrow().base_handle.bounds();
+                                                assert!(bounds.size.height > px(0.));
+                                                graph_bounds = Some(bounds);
                                                 v.select_log_worktree(cx);
                                                 assert!(v.graph_worktree && v.working_patch_open());
+                                                assert_eq!(v.repo_view_panel(), Panel::Repositories);
+                                                assert_eq!(v.task_width(w.viewport_size().width), px(0.));
+                                            }
+                                            8 | 9 => {
+                                                let before = graph_bounds.unwrap();
+                                                let after = v.log_scroll.0.borrow().base_handle.bounds();
+                                                assert_eq!(before.origin, after.origin);
+                                                assert!(after.size.height > px(0.));
+                                                if branch_step == 8 {
+                                                    assert_eq!(before.size.width, after.size.width);
+                                                    v.set_commit_details_position(githalo::i18n::CommitDetailsPosition::Bottom, cx);
+                                                    branch_step += 1;
+                                                    return false;
+                                                }
+                                                assert!(after.size.width >= before.size.width);
+                                                // Reselecting the same cached commit must also switch the panes.
                                                 v.dispatch(Action::SelectCommit(original.clone()), cx);
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert!(!v.graph_worktree && !v.working_patch_open());
                                                 assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
+                                            }
+                                            10 => {
+                                                if v.workspace.changes_loading {
+                                                    return false;
+                                                }
+                                                assert_eq!(v.log_scroll.0.borrow().base_handle.bounds().origin, graph_bounds.unwrap().origin);
+                                                v.dispatch(Action::SelectFile("file.txt".into()), cx);
+                                            }
+                                            11 => {
+                                                // Opening the file tab must not add another row above the graph.
+                                                assert!(v.history_details.docked_diff_visible.get());
+                                                assert_eq!(v.log_scroll.0.borrow().base_handle.bounds().origin, graph_bounds.unwrap().origin);
+                                                v.close_diff(cx);
                                                 v.branches_click_mode = githalo::i18n::BranchClickMode::Filter;
                                                 v.show_repo_view(Panel::Commit, cx);
                                                 let remote = "ref:refs/remotes/sample/topic";
@@ -350,7 +384,7 @@ fn native_workflow_round_trip() {
                                                 assert_eq!(form.remote_display, "sample/topic");
                                                 v.close_overlay(w, cx);
                                             }
-                                            7 => {
+                                            12 => {
                                                 let local = "ref:refs/heads/test";
                                                 v.test_branch_click(local, 2, w, cx);
                                                 assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
@@ -362,7 +396,7 @@ fn native_workflow_round_trip() {
                                                 v.test_branch_click(local, 2, w, cx);
                                                 assert!(v.workspace.writing(v.active_worktree().unwrap().id));
                                             }
-                                            8 => {
+                                            13 => {
                                                 if v.workspace.active_branch() != Some("test") {
                                                     return false;
                                                 }
