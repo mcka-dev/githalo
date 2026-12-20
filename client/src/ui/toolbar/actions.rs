@@ -201,10 +201,7 @@ impl DesktopView {
                 self.refresh_app_menus(cx);
             }
             ToolbarAction::ToggleBranchesDrawer => {
-                self.show_branches_drawer = !self.show_branches_drawer;
-                self.ensure_branches_loaded_if_visible(cx);
-                self.save_preferences();
-                cx.notify();
+                self.set_branches_drawer(!self.branches_drawer_visible(), cx);
             }
             ToolbarAction::ToggleCommitDetails => {
                 self.show_commit_details = !self.show_commit_details;

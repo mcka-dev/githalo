@@ -1678,11 +1678,7 @@ impl DesktopView {
                     None,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.show_branches_drawer = false;
-                    view.show_branches_panel = false;
-                    view.save_preferences();
-                    view.refresh_app_menus(cx);
-                    cx.notify();
+                    view.set_branches_drawer(false, cx);
                 })),
             )
     }

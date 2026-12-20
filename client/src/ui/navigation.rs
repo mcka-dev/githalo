@@ -87,13 +87,28 @@ impl DesktopView {
         (self.show_branches_panel || self.show_branches_drawer && !self.board_visible())
             && self.repo_view_panel() == Panel::Repositories
     }
+    pub(super) fn branches_drawer_visible(&self) -> bool {
+        self.placement() == Placement::Below && self.workspace.selected.is_some()
+    }
+
+    pub(super) fn set_branches_drawer(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.set_placement(
+            if visible {
+                Placement::Below
+            } else {
+                Placement::Hidden
+            },
+            cx,
+        );
+    }
+
     fn set_placement(&mut self, placement: Placement, cx: &mut Context<Self>) {
         if placement != Placement::Hidden {
             self.repo_tabs.prefer_column = placement == Placement::Beside;
+            self.repo_tabs.drawer = placement == Placement::Below && self.repo_tabs.narrow;
         }
         self.show_branches_drawer = placement == Placement::Below;
         self.show_branches_panel = placement == Placement::Beside;
-        self.repo_tabs.drawer = placement == Placement::Below && self.repo_tabs.narrow;
         if placement == Placement::Below {
             self.sidebar_visible = true;
         }
@@ -221,6 +236,7 @@ impl DesktopView {
         if narrow != self.repo_tabs.narrow {
             self.repo_tabs.drawer = false;
             self.repo_tabs.narrow = narrow;
+            self.refresh_app_menus(cx);
         }
         let side = if narrow {
             px(340. * scale).min(viewport * 0.75)
@@ -337,9 +353,8 @@ impl DesktopView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|v, _, _, cx| {
-                                v.repo_tabs.drawer = false;
+                                v.toggle_library(cx);
                                 cx.stop_propagation();
-                                cx.notify()
                             }),
                         ),
                 )

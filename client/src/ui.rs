@@ -4117,8 +4117,7 @@ impl Render for DesktopView {
                 {
                     view.dismiss_search(&view.file_viewer_ui.tree_filter, window, cx);
                 } else if view.repo_tabs.drawer {
-                    view.repo_tabs.drawer = false;
-                    cx.notify();
+                    view.toggle_library(cx);
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
                 } else if view.working_filter.focus_handle(cx).is_focused(window) {

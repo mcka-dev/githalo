@@ -1389,9 +1389,7 @@ impl DesktopView {
             let changes = tr_format!(SidebarLocalChanges, dirty_repos = health.dirty_repos);
             tr_format!(SidebarRepositories, value = format!("{sync} · {changes}"))
         };
-        let drawer_shown = self.workspace.selected.is_some()
-            && self.show_branches_drawer
-            && !self.show_branches_panel;
+        let drawer_shown = self.branches_drawer_visible();
         let inspecting = cache.inspection.is_some();
         let short_search =
             (has_query || inspecting) && viewport_height < px(400. * self.ui_scale as f32 / 100.);
@@ -1441,10 +1439,7 @@ impl DesktopView {
                     )
                     .size(rems(1.5))
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.show_branches_drawer = true;
-                        view.ensure_branches_loaded_if_visible(cx);
-                        view.save_preferences();
-                        cx.notify();
+                        view.set_branches_drawer(true, cx);
                     })),
                 )
             })

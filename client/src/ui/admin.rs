@@ -7137,21 +7137,7 @@ impl DesktopView {
                                 self.show_branches_drawer,
                                 false,
                                 cx.listener(|view, _, _, cx| {
-                                    view.show_branches_drawer = !view.show_branches_drawer;
-                                    if view.show_branches_drawer {
-                                        view.show_branches_panel = false;
-                                    }
-                                    if view.show_branches_drawer
-                                        && view.active_branch_snapshot().is_none()
-                                        && !view.workspace.daily.branches_loading
-                                    {
-                                        view.dispatch_daily(
-                                            githalo::workspace::DailyAction::LoadBranches,
-                                            cx,
-                                        );
-                                    }
-                                    view.save_preferences();
-                                    cx.notify();
+                                    view.set_branches_drawer(!view.show_branches_drawer, cx);
                                 }),
                             )
                             .rounded_t(px(7.)),

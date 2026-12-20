@@ -59,6 +59,7 @@ actions!(
         MenuGotoLine,
         // View menu
         ToggleSidebar,
+        ToggleBranchesDrawer,
         ToggleWorkflowToolbar,
         ToggleStagedFiles,
         PreviousChange,
@@ -120,6 +121,7 @@ actions!(
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct AppMenuState {
     pub(super) sidebar_visible: bool,
+    pub(super) branches_drawer_visible: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_commit_details: bool,
     pub(super) separate_staged_files: bool,
@@ -139,6 +141,7 @@ impl Default for AppMenuState {
     fn default() -> Self {
         Self {
             sidebar_visible: true,
+            branches_drawer_visible: true,
             show_branches_panel: false,
             show_commit_details: true,
             separate_staged_files: true,
@@ -399,6 +402,8 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         MenuItem::action(tr!(MENU_FIND_ACTION_ACTION), OpenCommandPalette),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_SIDEBAR), ToggleSidebar).checked(state.sidebar_visible),
+        MenuItem::action(tr!(SETTINGS_SIDEBAR_BRANCHES_TAGS_DRAWER), ToggleBranchesDrawer)
+            .checked(state.branches_drawer_visible),
         MenuItem::action(tr!(MENU_STANDALONE_BRANCHES_COLUMN), ToggleBranches)
             .checked(state.show_branches_panel),
         MenuItem::action(tr!(MENU_COMMIT_DETAILS), ToggleCommitDetails)
@@ -641,6 +646,7 @@ impl DesktopView {
     pub(super) fn menu_state(&self) -> AppMenuState {
         AppMenuState {
             sidebar_visible: self.board_visible(),
+            branches_drawer_visible: self.branches_drawer_visible(),
             show_branches_panel: self.show_branches_panel,
             separate_staged_files: self.commit_staging_view,
             show_toolbar: self.show_workflow_toolbar,
@@ -888,6 +894,11 @@ impl DesktopView {
                 view.toggle_library(cx);
                 view.refresh_app_menus(cx);
                 cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|view, _: &ToggleBranchesDrawer, _, cx| {
+            if view.overlay.is_none() {
+                view.set_branches_drawer(!view.branches_drawer_visible(), cx);
             }
         }))
         .on_action(cx.listener(|view, _: &ToggleCommitDetails, _, cx| {
