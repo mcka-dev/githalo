@@ -152,6 +152,16 @@ pub fn clone_repository_with_proxy(
     branch: Option<&str>,
     proxy_override: Option<&EffectiveProxyPolicy>,
 ) -> Result<PathBuf, String> {
+    clone_repository_with_options(url, destination, branch, proxy_override, false)
+}
+
+pub(crate) fn clone_repository_with_options(
+    url: &str,
+    destination: &Path,
+    branch: Option<&str>,
+    proxy_override: Option<&EffectiveProxyPolicy>,
+    include_submodules: bool,
+) -> Result<PathBuf, String> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') {
         return Err(tr!(REPO_ENTER_VALID_REMOTE_REPOSITORY_URL).into());
@@ -220,6 +230,15 @@ pub fn clone_repository_with_proxy(
     let root = git::discover(destination)?;
     if let Some(origin) = &origin {
         restore_clone_remote_name(&root, origin)?;
+    }
+    if include_submodules {
+        // Do not inherit the parent clone's local transport exception.
+        let mut command = git::read_command(&root);
+        apply_proxy_policy_to_git_command(&mut command, policy, None);
+        git::checked(
+            command.args(["submodule", "update", "--init", "--checkout"]),
+            tr!(SUBMODULE_CLONE_FAILED),
+        )?;
     }
     Ok(root)
 }

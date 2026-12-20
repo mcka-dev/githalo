@@ -1081,12 +1081,11 @@ fn run_pull(
             {
                 return Err(STALE.get().into());
             }
-            let mut command = current.command();
-            command.args(["submodule", "update", "--checkout"]);
-            if mode == ModuleUpdate::Initialize {
-                command.arg("--init");
-            }
-            checked(&mut command, tr!(REPO_CONFIG_UPDATE_ERROR)).map(|_| ())
+            crate::submodule::update_after_pull(
+                &current.target.root,
+                current.command(),
+                mode == ModuleUpdate::Initialize,
+            )
         };
         on_progress(RemoteProgress {
             percent: None,

@@ -1,6 +1,51 @@
 ### GitHalo · en-US
 ### Keep message IDs and variable names stable. See CONTRIBUTING.md.
 
+## Submodules
+submodule-title = Submodule
+submodule-initialize = Initialize
+submodule-sync = Synchronize
+submodule-reset = Reset
+submodule-add = Add
+submodule-deactivate = Deactivate
+submodule-deinit = Deinit
+submodule-unregister = Unregister
+submodule-open = Open Submodule
+submodule-pin = Add Submodule to Repositories
+submodule-register = Register Submodule…
+submodule-all = Select all
+submodule-inactive = Inactive
+submodule-populated = Checked out
+submodule-initialized = Initialized
+submodule-uninitialized = Not initialized
+submodule-local-url = Local URL
+submodule-init-info = Register the selected submodules locally. Select Pull to also check out the commits recorded in the parent index.
+submodule-sync-info = Replace local submodule URLs with the URLs from .gitmodules. This may also change the remote URL in each checked out submodule.
+submodule-reset-info = Check out the commit recorded in the parent index. This can detach HEAD in the selected submodules. Save any local work first.
+submodule-add-info = Clone a repository or register an existing repository at the specified path. Git stages .gitmodules and the submodule for your next commit.
+submodule-deactivate-info = Mark empty submodules as inactive locally. Initialize them again to enable automatic updates. Files are preserved.
+submodule-deinit-info = Remove the selected working copies and their local configuration. Git keeps the registration in .gitmodules and the stored repository history.
+submodule-unregister-info = Remove the local registration and stage removal of the submodule links and .gitmodules entries. Files stay on disk. Review and commit the changes in the parent repository.
+submodule-url = Repository URL or local path
+submodule-path = Relative path inside the parent repository
+submodule-branch = Branch (optional, defaults to HEAD)
+submodule-stored-url = URL for .gitmodules (optional)
+submodule-override = Local URL override (optional)
+submodule-update = Pull and check out the recorded commits
+submodule-init-pull = Initialize & Pull
+submodule-include = Include submodules (first level)
+submodule-clone-failed = The parent repository was cloned. Submodule checkout failed. Open the repository and retry from Remote → Submodule.
+submodule-invalid = Cannot read submodules. Check .gitmodules and resolve conflicts in the parent index.
+submodule-path-error = Use a relative directory inside this repository without parent components, links or nested repository boundaries.
+submodule-dirty = Save local changes and move untracked or ignored files out of the submodule before continuing.
+submodule-detached = Create a branch or tag for the current submodule commit before continuing.
+submodule-nested = Deinitialize nested submodules first.
+submodule-stale = The submodule selection has changed. Refresh the repository and try again.
+submodule-config-dirty = Commit or restore changes to .gitmodules and any staged changes to the selected submodule links first.
+submodule-save = Save open files before changing submodules.
+submodule-failed = Submodule operation failed. Review the current state before retrying.
+submodule-done = Submodule operation completed
+
 ## Workflow
 workflow-review = Review
 workflow-go-to = Go To

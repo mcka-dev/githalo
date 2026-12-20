@@ -2734,6 +2734,7 @@ impl DesktopView {
                 ));
             }
             ProjectEntryMenuTarget::Dir(dir_path) => {
+                self.submodule_menu(dir_path, &mut items, cx);
                 let p_new_file = dir_path.clone();
                 let p_new_dir = dir_path.clone();
                 let p_rename = dir_path.clone();

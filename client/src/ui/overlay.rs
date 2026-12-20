@@ -253,6 +253,7 @@ pub(super) enum Dialog {
     RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
+    Submodule(Box<super::submodule::Form>),
     RepositoryConfig(Box<super::repository_settings::Form>),
     GitPathConfig(GitPathConfigDialog),
     ProxyConfig(ProxyConfigDialog),
@@ -3432,6 +3433,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_ROLLBACK_LOCAL_CHANGES))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
+            }
+            Dialog::Submodule(form) => {
+                container = container
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(584.)))
+                    .aria_label(tr!(SUBMODULE_TITLE))
+                    .child(self.submodule_dialog(form, viewport_height, cx));
             }
             Dialog::Local(form) => {
                 container = container

@@ -47,6 +47,17 @@ impl RefStamp {
             return None;
         }
         let mut files = BTreeMap::new();
+        // Branch snapshots include .gitmodules and the gitlinks recorded in the index.
+        let modules = root.join(".gitmodules");
+        if modules.try_exists().ok()? {
+            for path in [modules, git.join("index")] {
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                files.insert(path, (meta.modified().ok()?, meta.len()));
+            }
+        }
         let mut pending = Vec::new();
         for name in [
             "HEAD",

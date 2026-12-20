@@ -31,6 +31,10 @@ pub enum DailyAction {
         operation: staging::FileOperation,
         message: String,
     },
+    Submodule {
+        snapshot: Arc<BranchSnapshot>,
+        request: crate::submodule::Request,
+    },
     GitFlow {
         snapshot: Arc<BranchSnapshot>,
         flow: branch_ops::flow::Flow,
@@ -766,6 +770,20 @@ impl Workspace {
                     self.write_index(target, execute);
                 }
             }
+            DailyAction::Submodule { snapshot, request } => {
+                if self.active_target() != Some(snapshot.worktree()) {
+                    return;
+                }
+                self.write_with_progress(
+                    snapshot.worktree().clone(),
+                    WriteKind::Other,
+                    request.operation.label().to_owned(),
+                    move |mut progress| {
+                        crate::submodule::execute(&snapshot, request, &mut progress)?;
+                        Ok(Effect::Changed(tr!(SUBMODULE_DONE).into()))
+                    },
+                );
+            }
             DailyAction::GitFlow {
                 snapshot,
                 flow,
@@ -1414,6 +1432,7 @@ impl Workspace {
                         if !same(&self.daily.branches, &b) {
                             self.daily.branch_checked = Some(std::time::Instant::now());
                         }
+                        self.refresh_discovered_modules(&b);
                         self.daily.branches = Some(b);
                     }
                     Err(error) => {

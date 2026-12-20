@@ -130,6 +130,7 @@ pub struct BranchSnapshot {
     remote_branches: Vec<RemoteBranch>,
     tags: Vec<TagBranch>,
     pub pull_strategy: Option<PullStrategy>,
+    pub submodules: Result<Vec<crate::submodule::Module>, String>,
     pub tag_groups:
         std::sync::Arc<std::collections::BTreeMap<String, crate::repository_settings::TagDisplay>>,
 }
@@ -188,6 +189,14 @@ impl BranchSnapshot {
 
     pub fn remote_branches(&self) -> &[RemoteBranch] {
         &self.remote_branches
+    }
+
+    pub fn submodule_at(&self, path: &std::path::Path) -> Option<&crate::submodule::Module> {
+        let modules = self.submodules.as_ref().ok()?;
+        let i = modules
+            .binary_search_by(|m| std::path::Path::new(&m.path).cmp(path))
+            .ok()?;
+        modules.get(i)
     }
 
     pub fn tags(&self) -> &[TagBranch] {
@@ -297,6 +306,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
     }
     Ok(BranchSnapshot {
         pull_strategy: preferences.strategy(),
+        submodules: crate::submodule::read(&target.root),
         tag_groups: std::sync::Arc::new(tag_groups),
         state,
         branches,

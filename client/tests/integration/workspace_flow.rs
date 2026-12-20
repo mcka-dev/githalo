@@ -2658,6 +2658,7 @@ fn repository_notes_are_bound_to_the_clone_and_only_repaint_the_sidebar() {
     let second = root.join("second");
     let clone = |note: &str| {
         Action::RepoOp(Box::new(RepoOpAction::CloneRepository {
+            include_submodules: false,
             url: remote.to_string_lossy().into_owned(),
             destination: second.clone(),
             branch: Some("local".into()),

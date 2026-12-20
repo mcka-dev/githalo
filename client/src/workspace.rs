@@ -2054,6 +2054,66 @@ impl Workspace {
         }
     }
 
+    // The directory scanner intentionally skips vendor and other large trees.
+    // Known gitlinks are authoritative even when they are outside its scan limits.
+    fn refresh_discovered_modules(&mut self, snapshot: &crate::branch_ops::BranchSnapshot) {
+        let target = snapshot.worktree();
+        let Ok(modules) = &snapshot.submodules else {
+            return;
+        };
+        if modules.is_empty()
+            || self
+                .repo(target.id)
+                .is_none_or(|repo| repo.target != *target)
+        {
+            return;
+        }
+        let dismissed = self.dismissed_nested.get(&target.id);
+        let registered = self
+            .repos
+            .iter()
+            .filter_map(|r| r.target.root.strip_prefix(&target.root).ok())
+            .collect::<BTreeSet<_>>();
+        let repos = self.discovered_nested.entry(target.id).or_default();
+        let previous = repos.len();
+        repos.retain(|repo| {
+            let path = Path::new(&repo.relative_path);
+            snapshot
+                .submodule_at(path)
+                .is_none_or(|m| m.populated && !registered.contains(path))
+        });
+        let known = repos
+            .iter()
+            .map(|r| Path::new(&r.relative_path))
+            .collect::<BTreeSet<_>>();
+        let added = modules
+            .iter()
+            .filter_map(|module| {
+                let path = Path::new(&module.path);
+                if !module.populated || known.contains(path) || registered.contains(path) {
+                    return None;
+                }
+                let root = target.root.join(path);
+                if dismissed.is_some_and(|set| set.contains(&root)) {
+                    return None;
+                }
+                Some(DiscoveredNestedRepo {
+                    root,
+                    name: path.file_name()?.to_str()?.to_owned(),
+                    relative_path: module.path.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let changed = previous != repos.len() || !added.is_empty();
+        repos.extend(added);
+        if repos.is_empty() {
+            self.discovered_nested.remove(&target.id);
+        }
+        if changed {
+            self.bump_board_version();
+        }
+    }
+
     fn apply_nested_scan(
         &mut self,
         target: WorktreeTarget,
@@ -2085,11 +2145,19 @@ impl Workspace {
             .collect();
         if fresh.is_empty() {
             self.discovered_nested.remove(&target.id);
-            if manual {
-                self.message = Some(tr!(WORKSPACE_NO_NEW_NESTED_GIT_REPOSITORIES_FOUND).to_owned());
-            }
         } else {
             self.discovered_nested.insert(target.id, fresh);
+        }
+        if let Some(snapshot) = self
+            .daily
+            .branches
+            .clone()
+            .filter(|s| s.worktree() == &target)
+        {
+            self.refresh_discovered_modules(&snapshot);
+        }
+        if manual && !self.discovered_nested.contains_key(&target.id) {
+            self.message = Some(tr!(WORKSPACE_NO_NEW_NESTED_GIT_REPOSITORIES_FOUND).to_owned());
         }
         self.bump_board_version();
     }

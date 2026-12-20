@@ -36,6 +36,7 @@ pub mod repository_settings;
 pub mod shelf;
 pub mod staging;
 pub mod stash;
+pub mod submodule;
 pub mod syntax;
 mod text_encoding;
 pub mod theme;

@@ -204,6 +204,7 @@ pub enum RepoOpAction {
         status: Arc<RebaseStatus>,
     },
     CloneRepository {
+        include_submodules: bool,
         url: String,
         destination: PathBuf,
         branch: Option<String>,
@@ -1451,6 +1452,7 @@ impl Workspace {
                 });
             }
             RepoOpAction::CloneRepository {
+                include_submodules,
                 url,
                 destination,
                 branch,
@@ -1484,11 +1486,12 @@ impl Workspace {
                         }
                         None => None,
                     };
-                    let result = repo_admin::clone_repository_with_proxy(
+                    let result = repo_admin::clone_repository_with_options(
                         &url,
                         &destination,
                         branch.as_deref(),
                         effective_policy.as_ref(),
+                        include_submodules,
                     )
                     .map(|root| {
                         let msg = tr_format!(OperationClonedRepositoryInto, root = root.display());

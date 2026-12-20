@@ -3917,6 +3917,15 @@ impl DesktopView {
                                 let entry_path = entry.path.clone();
                                 let name = entry.name.clone();
                                 let folder = entry.is_dir;
+                                let module = view
+                                    .workspace
+                                    .daily
+                                    .branches
+                                    .as_ref()
+                                    .filter(|s| {
+                                        folder && Some(s.worktree()) == view.active_worktree()
+                                    })
+                                    .and_then(|s| s.submodule_at(&entry_path));
                                 let expanded = entry.expanded;
                                 let is_selected = selected_tree_path.as_ref() == Some(&entry_path);
                                 let (status, ignored) = if folder {
@@ -3931,7 +3940,8 @@ impl DesktopView {
                                         tr!(EDITOR_GIT_IGNORED_FILE)
                                     }
                                 });
-                                let dimmed = ignored && !is_selected;
+                                let dimmed =
+                                    (ignored || module.is_some_and(|m| m.inactive)) && !is_selected;
                                 let status_color = match status {
                                     Some(FileGitStatus::Modified) => theme().link,
                                     Some(FileGitStatus::Added | FileGitStatus::Untracked) => {
@@ -3998,6 +4008,27 @@ impl DesktopView {
                                     ))
                                     .child(entry_icon)
                                     .child(elide(name).flex_1().text_color(rgb(status_color)))
+                                    .when_some(module, |row, m| {
+                                        row.child(
+                                            div()
+                                                .id("module-state")
+                                                .flex_shrink_0()
+                                                .tooltip(tooltip(format!(
+                                                    "{} · {} · {}",
+                                                    tr!(SUBMODULE_TITLE),
+                                                    m.state_label(),
+                                                    m.url
+                                                )))
+                                                .child(icon(
+                                                    Icon::RepoBook,
+                                                    if m.inactive {
+                                                        theme().subtle
+                                                    } else {
+                                                        theme().brand_text
+                                                    },
+                                                )),
+                                        )
+                                    })
                                     .when_some(ignored_hint.filter(|_| is_selected), |row, hint| {
                                         row.child(
                                             div()

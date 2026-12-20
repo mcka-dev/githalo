@@ -1,3 +1,4 @@
+use githalo::submodule::Operation as ModuleOp;
 use githalo::tr;
 use githalo::tr_format;
 use std::path::PathBuf;
@@ -481,6 +482,7 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         MenuItem::action(tr!(MENU_TOGGLE_FULL_SCREEN), ToggleFullScreen),
     ]);
 
+    let module_item = |op: ModuleOp| MenuItem::action(format!("{}…", op.label()), Submodule(op));
     let remote_menu = Menu::new(tr!(COMMON_REMOTE)).items([
         command(Command::Pull),
         command(Command::Sync),
@@ -489,6 +491,17 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         command(Command::Fetch),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_MANAGE_REMOTES_ACTION), MenuManageRemotes),
+        MenuItem::submenu(Menu::new(tr!(SUBMODULE_TITLE)).items([
+            module_item(ModuleOp::Initialize),
+            module_item(ModuleOp::Synchronize),
+            module_item(ModuleOp::Reset),
+            MenuItem::separator(),
+            module_item(ModuleOp::Add),
+            MenuItem::separator(),
+            module_item(ModuleOp::Deactivate),
+            module_item(ModuleOp::Deinit),
+            module_item(ModuleOp::Unregister),
+        ])),
         MenuItem::action(
             tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
             MenuConfigureProxy,
@@ -602,6 +615,7 @@ fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
         || a.is::<MenuCreateTag>()
         || a.is::<MenuManageTags>()
         || a.is::<MenuManageRemotes>()
+        || a.is::<Submodule>()
         || a.is::<MenuManageWorktrees>()
         || a.is::<MenuOpenStash>()
         || a.is::<MenuOpenShelf>()
@@ -611,9 +625,17 @@ fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
     GitRequirement::None
 }
 
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+struct Submodule(ModuleOp);
+
 impl DesktopView {
     pub(super) fn git_menu_action_enabled(&self, action: &dyn gpui::Action) -> bool {
         git_requirement(action).met(self)
+            && action
+                .as_any()
+                .downcast_ref::<Submodule>()
+                .is_none_or(|a| self.submodule_enabled(a.0))
     }
 
     pub(super) fn menu_state(&self) -> AppMenuState {
@@ -1037,6 +1059,11 @@ impl DesktopView {
                 && let Some(target) = view.active_worktree().cloned()
             {
                 view.open_tags_dialog(target, None, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|view, action: &Submodule, window, cx| {
+            if view.overlay.is_none() && view.git_menu_action_enabled(action) {
+                view.open_submodule(action.0, None, window, cx);
             }
         }))
         .on_action(cx.listener(|view, action: &MenuManageRemotes, window, cx| {

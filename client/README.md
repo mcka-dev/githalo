@@ -45,6 +45,19 @@ GitHalo also includes project file search and editing, cross-repository commit s
 
 On Windows, **Ctrl+Insert** copies and **Shift+Insert** pastes in input fields and code editors. **Ctrl+C** and **Ctrl+V** still work.
 
+### Submodules
+
+Use **Remote → Submodule** to manage first-level submodules. You can also right-click a submodule in **Files** or **Working Tree**. Open a populated submodule as its own repository to commit and push changes there. Then stage and commit the updated link in the parent.
+
+- **Initialize** sets up local configuration. For one submodule you can override the URL. **Initialize & Pull** also checks out the commit recorded in the parent index. **Include submodules** in Clone does this for the first level.
+- **Synchronize** copies URLs from `.gitmodules` to local configuration. Select **Pull** to check out the recorded commits as well.
+- **Reset** returns the working copy to the commit in the parent index. This can detach HEAD.
+- **Add** clones a repository or registers an existing nested repository. Specify a relative destination, an optional branch and an optional different URL for `.gitmodules`.
+- **Deactivate** marks an empty submodule inactive locally. **Initialize** enables it again.
+- **Deinit** removes a clean working copy and local configuration. The parent still tracks the submodule. **Unregister** keeps the files and stages removal of the gitlink and the entry in `.gitmodules`.
+
+Review and commit Add and Unregister changes yourself. Operations run sequentially. If Git reports an error, check the refreshed state before retrying. GitHalo does not force checkouts or deletion.
+
 ### Repository settings
 
 Open **Repository → Repository Settings → Edit Repository Settings** or use **Alt+Enter** with SmartGit shortcuts enabled. The repository context menu targets the clicked repository. Check the path at the top of the dialog before saving.

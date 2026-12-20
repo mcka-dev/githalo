@@ -77,6 +77,7 @@ mod sidebar;
 #[cfg(windows)]
 mod spelling;
 mod stash;
+mod submodule;
 mod text_field;
 mod toolbar;
 mod updater_ui;

@@ -143,6 +143,7 @@ pub(super) struct CloneRepoForm {
     pub(super) proxy_mode: CloneProxyMode,
     pub(super) proxy_url_input: Entity<TextField>,
     pub(super) save_proxy_for_repo: bool,
+    pub(super) include_submodules: bool,
     /// 最近一次由默认目录自动填入 `dest_input` 的文本，用于区分自动同步与手动修改。
     pub(super) last_auto_dest: Option<String>,
     /// 用户是否已手动编辑或浏览指定目标目录；为 true 时不再随 URL 变动覆写。
@@ -602,6 +603,7 @@ impl DesktopView {
                 proxy_mode: CloneProxyMode::Inherit,
                 proxy_url_input,
                 save_proxy_for_repo: true,
+                include_submodules: false,
                 last_auto_dest,
                 dest_customized: false,
                 error: None,
@@ -940,6 +942,30 @@ impl DesktopView {
                     .child(tr!(COMMON_BRANCH_NAME)),
             )
             .child(form.branch_input.clone())
+            .child(
+                div()
+                    .id("clone-submodules")
+                    .role(Role::CheckBox)
+                    .aria_toggled(if form.include_submodules {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .selectable_button_feedback(form.include_submodules)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut view.overlay {
+                            form.include_submodules = !form.include_submodules;
+                            cx.notify();
+                        }
+                    }))
+                    .child(checkbox_mark(form.include_submodules))
+                    .child(tr!(SUBMODULE_INCLUDE)),
+            )
             .child(Self::clone_note_section(form.note_input.as_ref(), cx))
             .child(self.clone_proxy_section(form, cx));
 
@@ -1144,6 +1170,7 @@ impl DesktopView {
             }
         };
         let action = RepoOpAction::CloneRepository {
+            include_submodules: form.include_submodules,
             url,
             destination: PathBuf::from(dest),
             branch: (!branch.is_empty()).then_some(branch),
