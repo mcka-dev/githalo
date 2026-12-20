@@ -666,28 +666,11 @@ impl Checkout {
                 .next()
                 .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())?,
         )?;
-        let mut next = || {
-            parts
-                .next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())
-        };
-        let parents = next()?.split_whitespace().map(String::from).collect();
-        let author = next()?;
-        let date = next()?;
-        let timestamp = next()?.trim().parse::<i64>().ok();
-        let subject = next()?;
-        Ok(Commit {
-            oid: resolved_oid,
-            parents,
-            subject,
-            author,
-            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
-            date,
-            timestamp,
-            refs: Vec::new(),
-            is_unpushed: false,
-        })
+        Commit::from_log_fields(
+            resolved_oid,
+            &mut parts,
+            tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS),
+        )
     }
 }
 

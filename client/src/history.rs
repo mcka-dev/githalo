@@ -50,6 +50,7 @@ pub struct Commit {
     pub parents: Vec<String>,
     pub subject: String,
     pub author: String,
+    pub author_email: String,
     pub gravatar: Option<crate::gravatar::GravatarId>,
     pub date: String,
     /// 提交作者 Unix 时间戳（秒，来自 Git `%at`；缺省时回退到 `date`）。
@@ -57,6 +58,40 @@ pub struct Commit {
     pub refs: Vec<CommitRef>,
     /// True when no locally known remote-tracking branch contains this commit.
     pub is_unpushed: bool,
+}
+
+impl Commit {
+    /// Consume the fields following the object ID in COMMIT_LOG_FORMAT.
+    pub(crate) fn from_log_fields<'a>(
+        oid: String,
+        fields: &mut impl Iterator<Item = &'a [u8]>,
+        incomplete: &str,
+    ) -> Result<Self, String> {
+        let mut next = || {
+            fields
+                .next()
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .ok_or_else(|| incomplete.to_owned())
+        };
+        let parents = next()?.split_whitespace().map(String::from).collect();
+        let author = next()?;
+        let date = next()?;
+        let timestamp = next()?.trim().parse().ok();
+        let subject = next()?;
+        let author_email = next()?;
+        Ok(Self {
+            oid,
+            parents,
+            author,
+            date,
+            timestamp,
+            subject,
+            gravatar: crate::gravatar::GravatarId::from_email(&author_email),
+            author_email,
+            refs: Vec::new(),
+            is_unpushed: false,
+        })
+    }
 }
 
 fn format_fallback_relative_label(
@@ -496,24 +531,13 @@ pub fn recent_for_branch(
     let mut iter = fields(&data);
     let mut commits = Vec::new();
     while let Some(oid) = iter.next() {
-        let mut next = || {
-            iter.next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned())
-        };
-        let oid = String::from_utf8_lossy(oid).into_owned();
-        let refs = refs_by_oid.remove(&oid).unwrap_or_default();
-        commits.push(Commit {
-            oid,
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
-            refs,
-            is_unpushed: false,
-        });
+        let mut commit = Commit::from_log_fields(
+            String::from_utf8_lossy(oid).into_owned(),
+            &mut iter,
+            tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD),
+        )?;
+        commit.refs = refs_by_oid.remove(&commit.oid).unwrap_or_default();
+        commits.push(commit);
     }
     mark_unpushed(root, &mut commits);
     Ok(commits)
@@ -1665,23 +1689,11 @@ fn file_history_commit<'a>(
     oid: &[u8],
     fields: &mut impl Iterator<Item = &'a [u8]>,
 ) -> Result<Commit, String> {
-    let mut next = || {
-        fields
-            .next()
-            .map(|value| String::from_utf8_lossy(value).into_owned())
-            .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned())
-    };
-    Ok(Commit {
-        oid: String::from_utf8_lossy(oid).into_owned(),
-        parents: next()?.split_whitespace().map(String::from).collect(),
-        author: next()?,
-        date: next()?,
-        timestamp: next()?.trim().parse::<i64>().ok(),
-        subject: next()?,
-        gravatar: crate::gravatar::GravatarId::from_email(&next()?),
-        refs: Vec::new(),
-        is_unpushed: false,
-    })
+    Commit::from_log_fields(
+        String::from_utf8_lossy(oid).into_owned(),
+        fields,
+        tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD),
+    )
 }
 
 /// Annotate (blame) a file at `revision` (e.g. a commit OID or `"HEAD"`).
@@ -2681,6 +2693,7 @@ mod tests {
             parents: vec![],
             subject: String::new(),
             author: String::new(),
+            author_email: String::new(),
             gravatar: None,
             date: authored.format("%Y-%m-%d").to_string(),
             timestamp: Some(authored.timestamp()),

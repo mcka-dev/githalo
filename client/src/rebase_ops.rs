@@ -812,23 +812,11 @@ impl Checkout {
                 .next()
                 .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())?,
         )?;
-        let mut next = || {
-            parts
-                .next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())
-        };
-        Ok(Commit {
-            oid: resolved_oid,
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            gravatar: crate::gravatar::GravatarId::from_email(&next()?),
-            refs: Vec::new(),
-            is_unpushed: false,
-        })
+        Commit::from_log_fields(
+            resolved_oid,
+            &mut parts,
+            tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS),
+        )
     }
 
     fn commits_between(
@@ -863,22 +851,11 @@ impl Checkout {
         let mut commits = Vec::new();
         while let Some(raw_oid) = iter.next() {
             let oid = object_id(raw_oid)?;
-            let mut next = || {
-                iter.next()
-                    .map(|v| String::from_utf8_lossy(v).into_owned())
-                    .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST).to_owned())
-            };
-            commits.push(Commit {
+            commits.push(Commit::from_log_fields(
                 oid,
-                parents: next()?.split_whitespace().map(String::from).collect(),
-                author: next()?,
-                date: next()?,
-                timestamp: next()?.trim().parse::<i64>().ok(),
-                subject: next()?,
-                gravatar: crate::gravatar::GravatarId::from_email(&next()?),
-                refs: Vec::new(),
-                is_unpushed: false,
-            });
+                &mut iter,
+                tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST),
+            )?);
         }
         Ok(commits)
     }

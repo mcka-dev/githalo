@@ -1159,6 +1159,7 @@ mod tests {
             author: String::new(),
             subject: String::new(),
             date: String::new(),
+            author_email: String::new(),
             gravatar: None,
             timestamp: None,
             refs: (0..100)
@@ -1199,6 +1200,7 @@ mod tests {
             oid: "a".repeat(40),
             parents: vec![],
             author: "Alice".into(),
+            author_email: String::new(),
             gravatar: None,
             subject: "shared tip".into(),
             date: "2026-01-01".into(),

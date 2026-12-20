@@ -43,6 +43,7 @@ use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
 mod list;
+mod message;
 mod preview;
 pub(super) use list::LogHost;
 
@@ -2382,6 +2383,34 @@ impl DesktopView {
                 )
                 .child(value)
         };
+        let copy_value = |id: &'static str,
+                          value: String,
+                          display: Div,
+                          label: &'static str,
+                          copied: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(7.))
+                .rounded(px(4.))
+                .text_color(rgb(theme().link))
+                .tooltip(tooltip(format!("{label}\n{value}")))
+                .button_feedback()
+                .child(display)
+                .child(icon_sized(Icon::Copy, theme().subtle, 12.))
+                .when(!self.history_details.holding, |b| {
+                    b.on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        view.notice = Some(copied.to_owned());
+                        cx.notify();
+                    }))
+                })
+        };
         let pane = div()
             .id("commit-details")
             .overflow_y_scroll()
@@ -2411,81 +2440,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(
-                div()
-                    .text_size(rems(0.97))
-                    .line_height(rems(1.32))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme().text))
-                    .child(subject(commit).to_owned()),
-            )
-            .when_some(
-                self.history_details
-                    .frame
-                    .bodies
-                    .get(&commit.oid)
-                    .filter(|body| !compact && !body.is_empty()),
-                |pane, body| {
-                    let expanded = self.history_details.body_expanded;
-                    let long = body.len() > 32 || body.contains('\n');
-                    let preview = if long && !expanded {
-                        body.chars()
-                            .take(160)
-                            .map(|c| if c.is_whitespace() { ' ' } else { c })
-                            .collect()
-                    } else {
-                        body.clone()
-                    };
-                    pane.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(4.))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(rems(0.75))
-                                    .line_height(rems(1.16))
-                                    .text_color(rgb(theme().muted))
-                                    .when(long && !expanded, |d| {
-                                        d.line_clamp(2).max_h(rems(2.32)).text_ellipsis()
-                                    })
-                                    .child(preview),
-                            )
-                            .when(long, |row| {
-                                row.child(
-                                    icon_button(
-                                        "commit-body-toggle",
-                                        if expanded {
-                                            Icon::ChevronDown
-                                        } else {
-                                            Icon::ChevronRight
-                                        },
-                                        if expanded {
-                                            tr!(LOG_COLLAPSE_MESSAGE)
-                                        } else {
-                                            tr!(LOG_EXPAND_MESSAGE)
-                                        },
-                                    )
-                                    .aria_expanded(expanded)
-                                    .size(px(19.))
-                                    .when(
-                                        !self.history_details.holding,
-                                        |b| {
-                                            b.on_click(cx.listener(|view, _, _, cx| {
-                                                view.history_details.body_expanded =
-                                                    !view.history_details.body_expanded;
-                                                cx.notify();
-                                            }))
-                                        },
-                                    ),
-                                )
-                            }),
-                    )
-                },
-            )
+            .child(self.commit_message(commit, compact, cx))
             .child(meta(
                 tr!(COMMON_AUTHOR),
                 div()
@@ -2494,7 +2449,25 @@ impl DesktopView {
                     .min_w_0()
                     .gap(px(6.))
                     .child(author_avatar(commit, 18.))
-                    .child(elide(commit.author.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .min_w_0()
+                            .gap_x(px(8.))
+                            .child(elide(commit.author.clone()))
+                            .when(!commit.author_email.trim().is_empty(), |row| {
+                                let email = commit.author_email.trim();
+                                row.child(copy_value(
+                                    "copy-author-email",
+                                    email.to_owned(),
+                                    elide(email.to_owned()),
+                                    tr!(LOG_COPY_AUTHOR_EMAIL),
+                                    tr!(LOG_COPIED_AUTHOR_EMAIL),
+                                ))
+                            }),
+                    )
                     .into_any_element(),
             ))
             .when(!compact, |d| {
@@ -2514,28 +2487,14 @@ impl DesktopView {
             })
             .child(meta(
                 tr!(LOG_COMMIT),
-                div()
-                    .id("copy-commit-id")
-                    .role(Role::Button)
-                    .aria_label(tr!(LOG_COPY_FULL_COMMIT_HASH))
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .rounded(px(4.))
-                    .text_color(rgb(theme().link))
-                    .tooltip(tooltip(oid.clone()))
-                    .button_feedback()
-                    .child(div().font_family(mono_font()).child(short_oid))
-                    .child(icon_sized(Icon::Copy, theme().subtle, 12.))
-                    .when(!self.history_details.holding, |b| {
-                        b.on_click(cx.listener(move |v, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
-                            v.notice = Some(tr!(LOG_COPIED_COMMIT_HASH).to_owned());
-                            cx.notify();
-                        }))
-                    })
-                    .into_any_element(),
+                copy_value(
+                    "copy-commit-id",
+                    oid,
+                    div().font_family(mono_font()).child(short_oid),
+                    tr!(LOG_COPY_FULL_COMMIT_HASH),
+                    tr!(LOG_COPIED_COMMIT_HASH),
+                )
+                .into_any_element(),
             ))
             .when(!compact && !parents.is_empty(), |d| {
                 d.child(meta(
@@ -4578,6 +4537,7 @@ pub(super) struct HistoryDetails {
     pub(super) docked_diff_visible: Cell<bool>,
     file_click: Option<Point<Pixels>>,
     body_expanded: bool,
+    message_selection: message::Selection,
     // A narrow preview has its own temporary layout, independent of the
     // full-width preference. Keep selection commands tied to the visible side.
     narrow_preview_split: bool,
@@ -4884,6 +4844,7 @@ impl HistoryDetails {
         }
         if commit {
             self.body_expanded = false;
+            self.message_selection = message::Selection::default();
             self.changes = ChangeTree::default();
             *self.containing_refs.get_mut() = ContainingRefLayout::default();
         }
@@ -9335,6 +9296,7 @@ mod tests {
             oid: "c".repeat(40),
             parents: vec![],
             author: String::new(),
+            author_email: String::new(),
             gravatar: None,
             subject: String::new(),
             date: String::new(),
