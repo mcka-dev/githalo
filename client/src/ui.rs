@@ -167,6 +167,8 @@ actions!(
         ToggleMarkdownPreview,
         DiffCopy,
         DiffSelectAll,
+        CopyDiagnosticsRows,
+        SelectAllDiagnosticsRows,
         Quit
     ]
 );
@@ -357,6 +359,17 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
         ),
         KeyBinding::new(primary_keystroke!("c"), DiffCopy, Some("GitClient")),
         KeyBinding::new(primary_keystroke!("a"), DiffSelectAll, Some("GitClient")),
+        KeyBinding::new(
+            primary_keystroke!("c"),
+            CopyDiagnosticsRows,
+            Some("DiagnosticsTable"),
+        ),
+        KeyBinding::new("ctrl-insert", CopyDiagnosticsRows, Some("DiagnosticsTable")),
+        KeyBinding::new(
+            primary_keystroke!("a"),
+            SelectAllDiagnosticsRows,
+            Some("DiagnosticsTable"),
+        ),
         KeyBinding::new(primary_keystroke!("q"), Quit, None),
     ]
 }
@@ -457,6 +470,7 @@ pub struct DesktopView {
     pub(super) stash_sub_tab: StashSubTab,
     pub(super) compare_base: Option<(WorktreeId, String)>,
     settings_section: admin::SettingsSection,
+    diagnostics_ui: admin::DiagnosticsUi,
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
     pub(super) ui_scale: u16,
@@ -935,6 +949,7 @@ impl DesktopView {
             stash_sub_tab: StashSubTab::Stash,
             compare_base: None,
             settings_section: admin::SettingsSection::Appearance,
+            diagnostics_ui: admin::DiagnosticsUi::new(cx),
             language_pref: prefs.language,
             theme_pref: prefs.theme,
             ui_scale,

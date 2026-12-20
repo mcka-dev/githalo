@@ -2638,6 +2638,7 @@ performance-last = Last
 performance-mean = Average
 performance-peak = Peak
 performance-summary = Timings in milliseconds
+performance-copy-selected = Copy selected
 performance-queue = Write queue
 performance-index-ready = Stage / Unstage to list
 performance-commit-ready = Commit to list

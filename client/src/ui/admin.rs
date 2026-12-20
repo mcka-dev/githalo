@@ -15,6 +15,7 @@ use githalo::code_style::{
     self, CodeLineHeight, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE, MAX_CODE_FONT_SIZE,
     MIN_CODE_FONT_SIZE,
 };
+use githalo::git::performance::{self, Metric, Stats};
 use githalo::git_env::{
     GitBinarySettings, GitProbeResult, compile_settings, effective_override_for,
     explicit_override_roots, probe_desktop_git,
@@ -37,7 +38,7 @@ use githalo::theme::{self as app_theme, ThemePreference};
 use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontStyle, FontWeight,
+    AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
     HighlightStyle, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString, StyledText,
     Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
@@ -47,7 +48,9 @@ use super::file_icons::file_type_icon;
 use super::history::{code_font, mono_font};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
-use super::{Confirm, DesktopView, TextField, text_field};
+use super::{
+    Confirm, CopyDiagnosticsRows, DesktopView, SelectAllDiagnosticsRows, TextField, text_field,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum SettingsSection {
@@ -60,6 +63,65 @@ pub(super) enum SettingsSection {
     Workspace,
     Shortcuts,
     Diagnostics,
+}
+
+pub(super) struct DiagnosticsUi {
+    focus: FocusHandle,
+    selected: BTreeSet<Metric>,
+    anchor: Option<Metric>,
+}
+
+impl DiagnosticsUi {
+    pub(super) fn new(cx: &Context<DesktopView>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            selected: BTreeSet::new(),
+            anchor: None,
+        }
+    }
+
+    fn select(&mut self, rows: &[(Metric, Stats)], metric: Metric, extend: bool, toggle: bool) {
+        if extend {
+            let anchor = self.anchor.unwrap_or(metric);
+            self.anchor = Some(anchor);
+            if !toggle {
+                self.selected.clear();
+            }
+            let range = anchor.min(metric)..=anchor.max(metric);
+            self.selected.extend(
+                rows.iter()
+                    .map(|(key, _)| *key)
+                    .filter(|key| range.contains(key)),
+            );
+        } else {
+            self.anchor = Some(metric);
+            if !toggle {
+                self.selected.clear();
+            }
+            if !self.selected.insert(metric) {
+                self.selected.remove(&metric);
+            }
+        }
+    }
+
+    fn copy_rows(&self, rows: &[(Metric, Stats)], cx: &mut Context<DesktopView>) {
+        use std::fmt::Write as _;
+
+        let mut selected = rows
+            .iter()
+            .filter(|(metric, _)| self.selected.contains(metric))
+            .peekable();
+        if selected.peek().is_none() {
+            return;
+        }
+
+        let mut text = diagnostics_columns().join("\t");
+        for &(metric, stats) in selected {
+            let [operation, calls, last, mean, peak] = diagnostics_values(metric, stats);
+            let _ = write!(text, "\n{operation}\t{calls}\t{last}\t{mean}\t{peak}");
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -7204,23 +7266,13 @@ impl DesktopView {
     }
 
     fn settings_diagnostics_pane(&self, cx: &mut Context<Self>) -> Div {
-        use githalo::git::performance::{self, Metric};
-        let rows = performance::snapshot();
-        let row = |name: SharedString, values: [String; 4]| {
-            div()
-                .flex()
-                .items_center()
-                .px(px(12.))
-                .py(px(6.))
-                .gap(px(8.))
-                .text_size(px(12.))
-                .child(elide(name).flex_1().min_w_0())
-                .children(
-                    values
-                        .into_iter()
-                        .map(|value| div().w(px(64.)).text_right().child(value)),
-                )
-        };
+        let rows = Rc::new(performance::snapshot());
+        let can_copy = rows
+            .iter()
+            .any(|(metric, _)| self.diagnostics_ui.selected.contains(metric));
+        let copy_rows = rows.clone();
+        let keyboard_rows = rows.clone();
+        let select_all_rows = rows.clone();
         div()
             .flex()
             .flex_col()
@@ -7240,17 +7292,33 @@ impl DesktopView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .child(settings_section_label(tr!(PERFORMANCE_SUMMARY)).flex_1())
+                    .child(
+                        command_button(
+                            "performance-copy",
+                            tr!(PERFORMANCE_COPY_SELECTED),
+                            false,
+                            can_copy,
+                        )
+                        .when(can_copy, |button| {
+                            button.on_click(cx.listener(move |view, _, _, cx| {
+                                view.diagnostics_ui.copy_rows(&copy_rows, cx);
+                            }))
+                        }),
+                    )
                     .child(
                         text_button("performance-refresh", tr!(CHANGE_REFRESH), false)
                             .on_click(cx.listener(|_, _, _, cx| cx.notify())),
                     )
                     .child(
                         text_button("performance-clear", tr!(SETTINGS_CLEAR), false).on_click(
-                            cx.listener(|_, _, _, cx| {
+                            cx.listener(|view, _, _, cx| {
                                 performance::clear();
+                                view.diagnostics_ui.selected.clear();
+                                view.diagnostics_ui.anchor = None;
                                 cx.notify();
                             }),
                         ),
@@ -7258,58 +7326,63 @@ impl DesktopView {
             )
             .child(
                 settings_card()
+                    .id("performance-table")
+                    .role(Role::Table)
+                    .aria_label(tr!(PERFORMANCE_SUMMARY))
+                    .track_focus(&self.diagnostics_ui.focus)
+                    .tab_index(0)
+                    .key_context("DiagnosticsTable")
+                    .focus_visible(|table| table.border_color(rgb(theme().accent_border)))
+                    .on_action(cx.listener(move |view, _: &CopyDiagnosticsRows, _, cx| {
+                        view.diagnostics_ui.copy_rows(&keyboard_rows, cx);
+                    }))
+                    .on_action(
+                        cx.listener(move |view, _: &SelectAllDiagnosticsRows, _, cx| {
+                            view.diagnostics_ui.selected =
+                                select_all_rows.iter().map(|(metric, _)| *metric).collect();
+                            view.diagnostics_ui.anchor =
+                                select_all_rows.first().map(|(metric, _)| *metric);
+                            cx.notify();
+                        }),
+                    )
                     .child(
-                        row(
-                            tr!(PERFORMANCE_LABEL).into(),
-                            [
-                                tr!(PERFORMANCE_COUNT).into(),
-                                tr!(PERFORMANCE_LAST).into(),
-                                tr!(PERFORMANCE_MEAN).into(),
-                                tr!(PERFORMANCE_PEAK).into(),
-                            ],
-                        )
-                        .bg(rgb(theme().sidebar_bg))
-                        .text_color(rgb(theme().muted)),
+                        diagnostics_row(diagnostics_columns().map(SharedString::from))
+                            .bg(rgb(theme().sidebar_bg))
+                            .text_color(rgb(theme().muted)),
                     )
                     .when(rows.is_empty(), |card| {
                         card.child(div().p(px(12.)).child(tr!(PERFORMANCE_EMPTY)))
                     })
-                    .children(rows.into_iter().map(|(metric, stats)| {
-                        let label = match metric {
-                            Metric::Queue => tr!(PERFORMANCE_QUEUE),
-                            Metric::Stage => tr!(WORKFLOW_STAGE),
-                            Metric::Unstage => tr!(WORKFLOW_UNSTAGE),
-                            Metric::IndexReady => tr!(PERFORMANCE_INDEX_READY),
-                            Metric::CommitReady => tr!(PERFORMANCE_COMMIT_READY),
-                            Metric::Commit => tr!(COMMIT_FORM_TITLE),
-                            Metric::Changes => tr!(PERFORMANCE_CHANGES),
-                            Metric::Diff => tr!(PERFORMANCE_DIFF),
-                            Metric::History => tr!(PERFORMANCE_HISTORY),
-                            Metric::IndexRead => tr!(PERFORMANCE_INDEX_READ),
-                            Metric::IndexParse => tr!(PERFORMANCE_INDEX_PARSE),
-                            Metric::ApplyChanges => tr!(PERFORMANCE_APPLY),
-                            Metric::Render => tr!(PERFORMANCE_RENDER),
-                            Metric::Git(name) => name,
-                        };
-                        let label: SharedString = if matches!(metric, Metric::Git(_)) {
-                            format!("git {label}").into()
-                        } else {
-                            label.into()
-                        };
-                        row(
-                            label,
-                            [
-                                stats.count.to_string(),
-                                format!("{:.2}", stats.last.as_secs_f64() * 1000.),
-                                format!(
-                                    "{:.2}",
-                                    stats.total.as_secs_f64() * 1000. / stats.count as f64
-                                ),
-                                format!("{:.2}", stats.peak.as_secs_f64() * 1000.),
-                            ],
-                        )
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
+                    .children(rows.iter().enumerate().map(|(index, &(metric, stats))| {
+                        let selected = self.diagnostics_ui.selected.contains(&metric);
+                        let row_snapshot = rows.clone();
+                        diagnostics_row(diagnostics_values(metric, stats))
+                            .id(("performance-row", index))
+                            .role(Role::Row)
+                            .aria_selected(selected)
+                            .border_t_1()
+                            .border_color(rgb(theme().border))
+                            .when(selected, |row| row.bg(rgb(theme().active)))
+                            .hover(move |row| {
+                                row.bg(rgb(if selected {
+                                    theme().active
+                                } else {
+                                    theme().hover
+                                }))
+                            })
+                            .on_click(cx.listener(
+                                move |view, event: &gpui::ClickEvent, window, cx| {
+                                    let modifiers = event.modifiers();
+                                    view.diagnostics_ui.select(
+                                        &row_snapshot,
+                                        metric,
+                                        modifiers.shift,
+                                        modifiers.secondary(cx),
+                                    );
+                                    view.diagnostics_ui.focus.focus(window, cx);
+                                    cx.notify();
+                                },
+                            ))
                     })),
             )
     }
@@ -7439,6 +7512,62 @@ impl DesktopView {
             .child(render_group(tr!(SETTINGS_NAVIGATION_VIEW), nav_shortcuts))
             .child(render_group(tr!(SETTINGS_GIT_BRANCHES), git_shortcuts))
     }
+}
+
+fn diagnostics_columns() -> [&'static str; 5] {
+    [
+        tr!(PERFORMANCE_LABEL),
+        tr!(PERFORMANCE_COUNT),
+        tr!(PERFORMANCE_LAST),
+        tr!(PERFORMANCE_MEAN),
+        tr!(PERFORMANCE_PEAK),
+    ]
+}
+
+fn diagnostics_values(metric: Metric, stats: Stats) -> [SharedString; 5] {
+    let operation = match metric {
+        Metric::Queue => tr!(PERFORMANCE_QUEUE).into(),
+        Metric::Stage => tr!(WORKFLOW_STAGE).into(),
+        Metric::Unstage => tr!(WORKFLOW_UNSTAGE).into(),
+        Metric::IndexReady => tr!(PERFORMANCE_INDEX_READY).into(),
+        Metric::CommitReady => tr!(PERFORMANCE_COMMIT_READY).into(),
+        Metric::Commit => tr!(COMMIT_FORM_TITLE).into(),
+        Metric::Changes => tr!(PERFORMANCE_CHANGES).into(),
+        Metric::Diff => tr!(PERFORMANCE_DIFF).into(),
+        Metric::History => tr!(PERFORMANCE_HISTORY).into(),
+        Metric::IndexRead => tr!(PERFORMANCE_INDEX_READ).into(),
+        Metric::IndexParse => tr!(PERFORMANCE_INDEX_PARSE).into(),
+        Metric::ApplyChanges => tr!(PERFORMANCE_APPLY).into(),
+        Metric::Render => tr!(PERFORMANCE_RENDER).into(),
+        Metric::Git(name) => format!("git {name}").into(),
+    };
+    [
+        operation,
+        stats.count.to_string().into(),
+        format!("{:.2}", stats.last.as_secs_f64() * 1000.).into(),
+        format!(
+            "{:.2}",
+            stats.total.as_secs_f64() * 1000. / stats.count as f64
+        )
+        .into(),
+        format!("{:.2}", stats.peak.as_secs_f64() * 1000.).into(),
+    ]
+}
+
+fn diagnostics_row([operation, calls, last, mean, peak]: [SharedString; 5]) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(12.))
+        .py(px(6.))
+        .gap(px(8.))
+        .text_size(px(12.))
+        .child(elide(operation).flex_1().min_w_0())
+        .children(
+            [calls, last, mean, peak]
+                .into_iter()
+                .map(|value| div().w(px(64.)).text_right().child(value)),
+        )
 }
 
 fn settings_section_label(title: &'static str) -> Div {
