@@ -1717,9 +1717,14 @@ impl DesktopView {
     }
 
     pub(super) fn toggle_markdown_toc(&mut self, cx: &mut Context<Self>) {
-        self.markdown_show_toc = !self.markdown_show_toc;
-        self.file_viewer_ui
-            .set_markdown_toc_visible(self.markdown_show_toc, cx);
+        self.set_markdown_toc(!self.markdown_show_toc, cx);
+    }
+
+    fn set_markdown_toc(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.markdown_show_toc == visible {
+            return;
+        }
+        self.markdown_show_toc = visible;
         self.save_preferences();
         cx.notify();
     }

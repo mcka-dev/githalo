@@ -15,21 +15,24 @@ use githalo::markdown::{
     TocEntry,
 };
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, EventEmitter, FontStyle,
-    FontWeight, HighlightStyle, InteractiveText, ListAlignment, ListOffset, ListState, ObjectFit,
-    ScrollHandle, SharedString, StrikethroughStyle, StyledImage, StyledText, Task, TextAlign,
-    UnderlineStyle, WeakEntity, Window, canvas, div, fill, img, list, point, prelude::*, px, rems,
-    rgb, rgba, size,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, EventEmitter, FontStyle, FontWeight,
+    HighlightStyle, InteractiveText, ListAlignment, ListOffset, ListState, ObjectFit, ScrollHandle,
+    SharedString, StrikethroughStyle, StyledImage, StyledText, Task, TextAlign, UnderlineStyle,
+    WeakEntity, Window, div, img, list, point, prelude::*, px, rems, rgb,
 };
 
 use super::components::*;
 use super::history::mono_font;
+use super::scrollbar::{ListScrollbar, VerticalScroll};
 
 pub(super) enum MarkdownPreviewEvent {
     OpenLink { raw_url: String },
     HoverLink { hint: Option<String> },
-    ToggleToc,
+    HideToc,
+    TocAvailabilityChanged,
 }
+
+pub(super) const TOC_WIDTH: gpui::Pixels = px(210.);
 
 pub(super) struct MarkdownPreview {
     path: PathBuf,
@@ -41,6 +44,8 @@ pub(super) struct MarkdownPreview {
     generation: u64,
     parse_task: Option<Task<()>>,
     list_state: ListState,
+    preview_bar: ListScrollbar,
+    toc_bar: ListScrollbar,
     toc_visible: bool,
     toc_scroll: ScrollHandle,
     active_toc_block: Option<usize>,
@@ -79,6 +84,8 @@ impl MarkdownPreview {
             generation: 0,
             parse_task: None,
             list_state,
+            preview_bar: ListScrollbar::default(),
+            toc_bar: ListScrollbar::default(),
             toc_visible,
             toc_scroll: ScrollHandle::new(),
             active_toc_block: None,
@@ -95,8 +102,8 @@ impl MarkdownPreview {
         self.source_text == source
     }
 
-    pub(super) fn toc_count(&self) -> usize {
-        self.doc.toc.len()
+    pub(super) fn has_toc(&self) -> bool {
+        !self.doc.toc.is_empty()
     }
 
     pub(super) fn set_toc_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -191,8 +198,14 @@ impl MarkdownPreview {
                 let prev_top = this.list_state.logical_scroll_top();
                 let was_loaded = this.has_loaded_once;
                 let new_len = parsed.blocks.len();
+                let had_toc = this.has_toc();
                 this.doc = Arc::new(parsed);
-                this.list_state.reset(new_len);
+                if this.has_toc() != had_toc {
+                    cx.emit(MarkdownPreviewEvent::TocAvailabilityChanged);
+                }
+                // Unmeasured blocks must contribute to the scroll range from the first frame.
+                this.list_state.reset_with_uniform_height(new_len, px(48.));
+                this.preview_bar = ListScrollbar::default();
                 this.copied_block = None;
                 this.has_loaded_once = true;
                 this.parsing = false;
@@ -223,12 +236,14 @@ impl MarkdownPreview {
         let next = self
             .doc
             .toc
-            .iter()
-            .rfind(|entry| entry.block_index <= visible_start + 1)
-            .or_else(|| self.doc.toc.first())
-            .map(|entry| entry.block_index);
-        if self.active_toc_block != next {
-            self.active_toc_block = next;
+            .partition_point(|entry| entry.block_index <= visible_start + 1)
+            .saturating_sub(1);
+        let block = self.doc.toc.get(next).map(|entry| entry.block_index);
+        if self.active_toc_block != block {
+            self.active_toc_block = block;
+            if block.is_some() {
+                self.toc_scroll.scroll_to_item(next);
+            }
             cx.notify();
         }
     }
@@ -1152,17 +1167,19 @@ fn render_toc_panel(
     entries: &[TocEntry],
     active_block: Option<usize>,
     scroll: &ScrollHandle,
+    scrollbar: &ListScrollbar,
     cx: &mut Context<MarkdownPreview>,
 ) -> Div {
     let t = theme();
     let min_level = entries.iter().map(|e| e.level).min().unwrap_or(1);
 
     div()
-        .w(px(210.))
-        .flex_shrink_0()
+        .w(TOC_WIDTH)
+        .max_w(gpui::relative(0.45))
         .h_full()
-        .bg(rgb(t.sidebar_bg))
         .border_l_1()
+        .flex_shrink_0()
+        .bg(rgb(t.sidebar_bg))
         .border_color(rgb(t.border))
         .flex()
         .flex_col()
@@ -1180,15 +1197,15 @@ fn render_toc_panel(
                 .child(
                     div()
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(6.))
                         .child(icon(Icon::ListTree, t.muted))
                         .child(
-                            div()
+                            elide(tr_format!(MarkdownPreviewOutline, count = entries.len()))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.muted))
-                                .child(tr_format!(MarkdownPreviewOutline, count = entries.len())),
+                                .text_color(rgb(t.muted)),
                         ),
                 )
                 .child(
@@ -1199,85 +1216,123 @@ fn render_toc_panel(
                     )
                     .size(px(20.))
                     .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(MarkdownPreviewEvent::ToggleToc);
+                        cx.emit(MarkdownPreviewEvent::HideToc);
                     })),
                 ),
         )
         .child(
             div()
-                .id("md-toc-scroll")
+                .flex()
                 .flex_1()
                 .min_h_0()
-                .track_scroll(scroll)
-                .overflow_y_scroll()
-                .p(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(entries.iter().enumerate().map(|(ix, entry)| {
-                    let is_active = active_block == Some(entry.block_index);
-                    let indent = (entry.level.saturating_sub(min_level) as f32) * 11.0;
-                    let target_block = entry.block_index;
-                    let title = if entry.title.is_empty() {
-                        entry.anchor.clone()
-                    } else {
-                        entry.title.clone()
-                    };
+                .child(
                     div()
-                        .id(("md-toc-item", ix))
-                        .relative()
-                        .h(px(25.))
-                        .pl(px(10.0 + indent))
-                        .pr(px(8.))
-                        .rounded(px(4.))
+                        .id("md-toc-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .track_scroll(scroll)
+                        .overflow_y_scroll()
+                        .p(px(6.))
                         .flex()
-                        .items_center()
-                        .when(is_active, |row| {
-                            row.bg(rgb(t.active))
-                                .text_color(rgb(t.brand_text))
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!is_active, |row| {
-                            row.text_color(rgb(if entry.level <= 2 { t.text } else { t.muted }))
-                        })
-                        .selectable_button_feedback(is_active)
-                        .when(is_active, |row| row.child(selection_bar()))
-                        .child(elide(title).text_size(px(11.8)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.scroll_to_block(target_block, cx);
-                        }))
-                })),
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(entries.iter().enumerate().map(|(ix, entry)| {
+                            let is_active = active_block == Some(entry.block_index);
+                            let indent = (entry.level.saturating_sub(min_level) as f32) * 11.0;
+                            let target_block = entry.block_index;
+                            let title = if entry.title.is_empty() {
+                                entry.anchor.clone()
+                            } else {
+                                entry.title.clone()
+                            };
+                            div()
+                                .id(("md-toc-item", ix))
+                                .relative()
+                                .h(px(25.))
+                                .flex_shrink_0()
+                                .pl(px(10.0 + indent))
+                                .pr(px(8.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .when(is_active, |row| {
+                                    row.bg(rgb(t.active))
+                                        .text_color(rgb(t.brand_text))
+                                        .font_weight(FontWeight::MEDIUM)
+                                })
+                                .when(!is_active, |row| {
+                                    row.text_color(rgb(if entry.level <= 2 {
+                                        t.text
+                                    } else {
+                                        t.muted
+                                    }))
+                                })
+                                .selectable_button_feedback(is_active)
+                                .when(is_active, |row| row.child(selection_bar()))
+                                .child(elide(title).text_size(px(11.8)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.scroll_to_block(target_block, cx);
+                                }))
+                        })),
+                )
+                .child(scrollbar.render(
+                    scrollbar_track("md-toc-scrollbar"),
+                    scroll.clone(),
+                    |_, _| {},
+                    |_| None,
+                )),
         )
 }
 
-fn render_list_scrollbar(list_state: ListState) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let max_offset = list_state.max_offset_for_scrollbar();
-            if max_offset.y <= px(1.) || bounds.size.height <= px(8.) {
-                return;
-            }
-            let viewport_h = list_state.viewport_bounds().size.height.max(px(1.));
-            let total_h = viewport_h + max_offset.y;
-            let track_h = bounds.size.height;
-            let thumb_h = ((viewport_h / total_h) * track_h).clamp(px(24.), track_h);
-            let cur_y = list_state
-                .scroll_px_offset_for_scrollbar()
-                .y
-                .clamp(px(0.), max_offset.y);
-            let ratio = cur_y / max_offset.y;
-            let top = bounds.origin.y + (track_h - thumb_h) * ratio;
-            let rect = Bounds::new(point(bounds.origin.x + px(2.), top), size(px(5.), thumb_h));
-            window.paint_quad(fill(rect, rgba(theme().scrollbar_thumb_rgba)));
-        },
-    )
-    .absolute()
-    .top(px(4.))
-    .bottom(px(4.))
-    .right(px(2.))
-    .w(px(9.))
-    .into_any_element()
+fn scrollbar_track(id: &'static str) -> gpui::Stateful<Div> {
+    div().id(id).w(px(12.)).h_full().flex_shrink_0()
+}
+
+#[derive(Clone)]
+struct PreviewScroll {
+    list: ListState,
+    preview: WeakEntity<MarkdownPreview>,
+}
+
+impl VerticalScroll for PreviewScroll {
+    fn metrics(&self, _: f32) -> (f32, f32, f32, f32) {
+        let max = f32::from(self.list.max_offset_for_scrollbar().y).max(0.);
+        let y = (-f32::from(self.list.scroll_px_offset_for_scrollbar().y)).clamp(0., max);
+        let height = f32::from(self.list.viewport_bounds().size.height);
+        (y, max, height, height + max)
+    }
+
+    fn set_dragging(&self, dragging: bool) {
+        if dragging {
+            self.list.scrollbar_drag_started();
+        } else {
+            self.list.scrollbar_drag_ended();
+        }
+    }
+
+    fn apply_y(&self, y: f32, cx: &mut App) -> bool {
+        let (current, max, ..) = self.metrics(0.);
+        let target = y.clamp(0., max);
+        if max <= 0.5 {
+            return false;
+        }
+        // The live document may grow beyond the frozen drag range as blocks are measured.
+        if target >= max && self.list.is_scrollbar_dragging() {
+            self.list.scroll_to_end();
+        } else if (target - current).abs() <= 0.1 {
+            return false;
+        } else {
+            self.list
+                .set_offset_from_scrollbar(point(px(0.), px(-target)));
+        }
+        // Programmatic scrolling bypasses the list's wheel handler.
+        let top = self.list.logical_scroll_top().item_ix;
+        let _ = self.preview.update(cx, |preview, cx| {
+            preview.sync_active_toc_from_scroll(top, cx);
+        });
+        true
+    }
 }
 
 impl Render for MarkdownPreview {
@@ -1286,7 +1341,7 @@ impl Render for MarkdownPreview {
         let doc = self.doc.clone();
         let block_count = doc.blocks.len();
         let entity = cx.entity().downgrade();
-        let show_toc = self.toc_visible && !doc.toc.is_empty();
+        let show_toc = self.toc_visible && self.has_toc();
 
         let body: AnyElement = if !self.has_loaded_once && self.parsing {
             empty(tr!(MARKDOWN_PREVIEW_RENDERING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
@@ -1299,10 +1354,10 @@ impl Render for MarkdownPreview {
                 path: self.path.clone(),
                 worktree_root: self.worktree_root.clone(),
                 copied_block: self.copied_block,
-                weak: entity,
+                weak: entity.clone(),
             };
             div()
-                .relative()
+                .flex()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -1313,9 +1368,19 @@ impl Render for MarkdownPreview {
                         };
                         render_block(ix, block, list_doc.blocks.len(), &rctx)
                     })
-                    .size_full(),
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
                 )
-                .child(render_list_scrollbar(list_state))
+                .child(self.preview_bar.render(
+                    scrollbar_track("md-preview-scrollbar"),
+                    PreviewScroll {
+                        list: list_state,
+                        preview: entity,
+                    },
+                    |_, _| {},
+                    |_| None,
+                ))
                 .into_any_element()
         };
 
@@ -1345,6 +1410,7 @@ impl Render for MarkdownPreview {
                     &doc.toc,
                     self.active_toc_block,
                     &self.toc_scroll,
+                    &self.toc_bar,
                     cx,
                 ))
             })

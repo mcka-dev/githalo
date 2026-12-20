@@ -2,8 +2,9 @@
 //! paint so wheel, keyboard and pointer scrolling share one source of truth.
 use super::components::theme;
 use gpui::{
-    Bounds, DispatchPhase, Div, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Stateful,
-    UniformListScrollHandle, Window, canvas, fill, point, prelude::*, px, rgba, size,
+    App, Bounds, DispatchPhase, Div, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
+    ScrollHandle, Stateful, UniformListScrollHandle, Window, canvas, fill, point, prelude::*, px,
+    rgba, size,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -11,7 +12,7 @@ const VSCROLL_PAD_Y: f32 = 2.0;
 const VSCROLL_MIN_THUMB: f32 = 28.0;
 
 /// 根据滚动状态与轨道尺寸计算纵向滑块的 `(offset_y, thumb_h, travel)`。
-fn compute_vscroll_thumb_geometry(
+pub(super) fn compute_vscroll_thumb_geometry(
     scroll_y: f32,
     max_y: f32,
     viewport_h: f32,
@@ -31,7 +32,7 @@ fn compute_vscroll_thumb_geometry(
     Some((thumb_offset_y, thumb_h, travel))
 }
 
-fn track_click_offset(local_y: f32, thumb_h: f32, travel: f32, max_y: f32) -> f32 {
+pub(super) fn track_click_offset(local_y: f32, thumb_h: f32, travel: f32, max_y: f32) -> f32 {
     if travel <= 0.5 {
         return 0.;
     }
@@ -39,7 +40,7 @@ fn track_click_offset(local_y: f32, thumb_h: f32, travel: f32, max_y: f32) -> f3
     (top / travel) * max_y
 }
 
-fn thumb_rgba(hovered: bool, dragging: bool) -> u32 {
+pub(super) fn thumb_rgba(hovered: bool, dragging: bool) -> u32 {
     let alpha = if dragging {
         0xb8
     } else if hovered {
@@ -66,6 +67,42 @@ pub(super) fn read_vscroll_metrics(
         .max(viewport_h);
     let scroll_y = (-f32::from(state.base_handle.offset().y)).clamp(0.0, max_y);
     (scroll_y, max_y, viewport_h, content_h)
+}
+
+pub(super) trait VerticalScroll: Clone + 'static {
+    /// Positive scroll distance, limit, viewport height and content height.
+    fn metrics(&self, track_height: f32) -> (f32, f32, f32, f32);
+    fn apply_y(&self, y: f32, cx: &mut App) -> bool;
+    fn set_dragging(&self, _dragging: bool) {}
+}
+
+impl VerticalScroll for UniformListScrollHandle {
+    fn metrics(&self, track_height: f32) -> (f32, f32, f32, f32) {
+        read_vscroll_metrics(self, track_height)
+    }
+
+    fn apply_y(&self, y: f32, _: &mut App) -> bool {
+        ListScrollbar::apply_scroll_y(self, y)
+    }
+}
+
+impl VerticalScroll for ScrollHandle {
+    fn metrics(&self, _: f32) -> (f32, f32, f32, f32) {
+        let max = f32::from(self.max_offset().y).max(0.);
+        let y = (-f32::from(self.offset().y)).clamp(0., max);
+        let height = f32::from(self.bounds().size.height);
+        (y, max, height, height + max)
+    }
+
+    fn apply_y(&self, y: f32, _: &mut App) -> bool {
+        let offset = self.offset();
+        let target = -px(y.clamp(0., f32::from(self.max_offset().y).max(0.)));
+        if (target - offset.y).abs() <= px(0.1) {
+            return false;
+        }
+        self.set_offset(point(offset.x, target));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -123,22 +160,24 @@ impl ListScrollbar {
 
     fn begin_drag(
         &self,
-        scroll: &UniformListScrollHandle,
+        scroll: &impl VerticalScroll,
         mouse_y: f32,
         snap: &impl Fn(f32) -> Option<f32>,
+        cx: &mut App,
     ) -> bool {
         let Some(bounds) = self.0.borrow().track_bounds else {
             return false;
         };
         let track_top = f32::from(bounds.top());
         let track_h = f32::from(bounds.size.height).max(1.0);
-        let (scroll_y, max_y, viewport_h, content_h) = read_vscroll_metrics(scroll, track_h);
+        let (scroll_y, max_y, viewport_h, content_h) = scroll.metrics(track_h);
         let Some((thumb_offset_y, thumb_h, travel)) =
             compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
         else {
             return false;
         };
 
+        scroll.set_dragging(true);
         let thumb_top = track_top + thumb_offset_y;
         let thumb_bottom = thumb_top + thumb_h;
         if mouse_y >= thumb_top - 1.0 && mouse_y <= thumb_bottom + 1.0 {
@@ -155,32 +194,38 @@ impl ListScrollbar {
             track_click_offset(mouse_y - track_top, thumb_h, travel, max_y)
         };
 
-        Self::apply_scroll_y(scroll, desired_y);
+        scroll.apply_y(desired_y, cx);
         self.0.borrow_mut().drag = Some((mouse_y, desired_y, travel.max(1.0)));
         true
     }
 
-    fn update_drag(&self, scroll: &UniformListScrollHandle, mouse_y: f32) -> bool {
+    fn update_drag(&self, scroll: &impl VerticalScroll, mouse_y: f32, cx: &mut App) -> bool {
         let Some((origin_y, start_y, travel)) = self.0.borrow().drag else {
             return false;
         };
-        let max_y = f32::from(scroll.0.borrow().base_handle.max_offset().y).max(0.0);
+        let Some(bounds) = self.0.borrow().track_bounds else {
+            return false;
+        };
+        let (_, max_y, _, _) = scroll.metrics(f32::from(bounds.size.height));
         if max_y <= 0.5 || travel <= 0.5 {
             return false;
         }
         let next_y = start_y + ((mouse_y - origin_y) / travel) * max_y;
-        Self::apply_scroll_y(scroll, next_y)
+        scroll.apply_y(next_y, cx)
     }
 
-    fn end_drag(&self) -> bool {
-        let mut s = self.0.borrow_mut();
-        s.drag.take().is_some()
+    fn end_drag(&self, scroll: &impl VerticalScroll) -> bool {
+        if self.0.borrow_mut().drag.take().is_some() {
+            scroll.set_dragging(false);
+            return true;
+        }
+        false
     }
 
     pub(super) fn render(
         &self,
         track: Stateful<Div>,
-        scroll: UniformListScrollHandle,
+        scroll: impl VerticalScroll,
         decorate: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static,
         snap: impl Fn(f32) -> Option<f32> + 'static,
     ) -> Stateful<Div> {
@@ -198,8 +243,7 @@ impl ListScrollbar {
                     move |bounds, _, window, _| {
                         decorate(bounds, window);
                         let track_h = f32::from(bounds.size.height).max(1.);
-                        let (scroll_y, max_y, viewport_h, _) =
-                            read_vscroll_metrics(&paint_scroll, track_h);
+                        let (scroll_y, max_y, viewport_h, _) = paint_scroll.metrics(track_h);
                         if let Some((thumb_offset_y, thumb_h, _)) =
                             compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
                         {
@@ -219,7 +263,7 @@ impl ListScrollbar {
                                 .corner_radii(gpui::Corners::all(px(thumb_w * 0.5))),
                             );
                         } else {
-                            paint_vscroll.end_drag();
+                            paint_vscroll.end_drag(&paint_scroll);
                             paint_vscroll.set_hovered(false);
                             return;
                         }
@@ -233,14 +277,16 @@ impl ListScrollbar {
                             }
                             if move_vscroll.is_dragging() {
                                 if event.pressed_button != Some(MouseButton::Left) {
-                                    if move_vscroll.end_drag() {
+                                    if move_vscroll.end_drag(&move_scroll) {
                                         window.refresh();
                                     }
                                     return;
                                 }
-                                if move_vscroll
-                                    .update_drag(&move_scroll, f32::from(event.position.y))
-                                {
+                                if move_vscroll.update_drag(
+                                    &move_scroll,
+                                    f32::from(event.position.y),
+                                    cx,
+                                ) {
                                     window.refresh();
                                 }
                                 cx.stop_propagation();
@@ -253,10 +299,11 @@ impl ListScrollbar {
                         });
 
                         let up_vscroll = paint_vscroll.clone();
+                        let up_scroll = paint_scroll.clone();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
-                                && up_vscroll.end_drag()
+                                && up_vscroll.end_drag(&up_scroll)
                             {
                                 window.refresh();
                             }
@@ -267,14 +314,14 @@ impl ListScrollbar {
             )
             .on_scroll(move |event, window, cx| {
                 let delta = event.delta.pixel_delta(window.line_height()).y;
-                let offset = scroll.0.borrow().base_handle.offset().y;
-                if Self::apply_scroll_y(&scroll, -f32::from(offset + delta)) {
+                let (offset, ..) = scroll.metrics(0.);
+                if scroll.apply_y(offset - f32::from(delta), cx) {
                     window.refresh();
                     cx.stop_propagation();
                 }
             })
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                if down_vscroll.begin_drag(&down_scroll, f32::from(event.position.y), &snap) {
+                if down_vscroll.begin_drag(&down_scroll, f32::from(event.position.y), &snap, cx) {
                     window.prevent_default();
                     window.refresh();
                 }

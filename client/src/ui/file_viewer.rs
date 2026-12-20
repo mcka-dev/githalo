@@ -24,7 +24,7 @@ use super::code_editor::{CodeEditor, EditorEvent};
 use super::commands::FILE_LOG_SHORTCUT;
 use super::components::*;
 use super::file_icons::file_type_icon;
-use super::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
+use super::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent, TOC_WIDTH};
 use super::operations::review_detail;
 use super::overlay::{
     Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading, menu_item, menu_rule,
@@ -35,7 +35,6 @@ struct MarkdownLayout {
     mode: MarkdownViewMode,
     editor_width: Pixels,
     editor_limits: std::ops::RangeInclusive<Pixels>,
-    toc_fits: bool,
 }
 
 fn markdown_layout(
@@ -43,10 +42,17 @@ fn markdown_layout(
     available: Pixels,
     preferred: Option<Pixels>,
     scale: f32,
+    show_toc: bool,
 ) -> MarkdownLayout {
     let pane_min = px(245. * scale);
     let width = (available - SPLITTER_THICKNESS).max(px(0.));
-    let editor_limits = pane_min..=width - pane_min;
+    // Reserve space for the outline, but keep the midpoint reachable in narrow splits.
+    let preview_min = if show_toc {
+        (pane_min + TOC_WIDTH).min(width * 0.5).max(pane_min)
+    } else {
+        pane_min
+    };
+    let editor_limits = pane_min..=width - preview_min;
     let split_fits = !editor_limits.is_empty();
     let mode = if !split_fits && requested == MarkdownViewMode::Split {
         MarkdownViewMode::Source
@@ -56,12 +62,7 @@ fn markdown_layout(
     let editor_width = if split_fits {
         preferred
             .unwrap_or(width * 0.5)
-            .clamp(pane_min, width - pane_min)
-    } else {
-        available
-    };
-    let preview_width = if mode == MarkdownViewMode::Split {
-        width - editor_width
+            .clamp(*editor_limits.start(), *editor_limits.end())
     } else {
         available
     };
@@ -69,7 +70,6 @@ fn markdown_layout(
         mode,
         editor_width,
         editor_limits,
-        toc_fits: mode != MarkdownViewMode::Source && preview_width >= px(580. * scale),
     }
 }
 
@@ -209,12 +209,6 @@ impl FileViewerUi {
             editor.update(cx, |ed, cx| ed.set_show_inline_blame(on, cx));
         }
         self.editors.keys().cloned().collect()
-    }
-
-    pub(super) fn set_markdown_toc_visible(&self, visible: bool, cx: &mut Context<DesktopView>) {
-        for preview in self.markdown_previews.values() {
-            preview.update(cx, |p, cx| p.set_toc_visible(visible, cx));
-        }
     }
 
     pub(super) fn is_dirty(&self, path: &Path, cx: &App) -> bool {
@@ -656,19 +650,11 @@ impl DesktopView {
         };
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
-        let project = self.main_content_width(window.viewport_size().width);
-        let layout = markdown_layout(
-            self.markdown_view_mode,
-            project - self.task_width(project),
-            self.file_viewer_ui.markdown_editor_width,
-            self.ui_scale as f32 / 100.,
-        );
-        let toc_visible = self.markdown_show_toc && layout.toc_fits;
         if let Some(existing) = self.file_viewer_ui.markdown_previews.get(path).cloned() {
             let latest = (!existing.read(cx).matches_source(ed.read(cx).text()))
                 .then(|| ed.read(cx).text().to_owned());
             existing.update(cx, |p, cx| {
-                p.set_toc_visible(toc_visible, cx);
+                p.set_toc_visible(self.markdown_show_toc, cx);
                 if let Some(latest) = latest {
                     p.update_source(latest, 0, cx);
                 }
@@ -686,7 +672,7 @@ impl DesktopView {
                 path.to_path_buf(),
                 worktree_root,
                 initial_text,
-                toc_visible,
+                self.markdown_show_toc,
                 cx,
             );
             if let Some(anchor) = pending_anchor {
@@ -706,9 +692,8 @@ impl DesktopView {
                 MarkdownPreviewEvent::HoverLink { hint } => {
                     view.set_hovered_hint(hint.clone(), cx);
                 }
-                MarkdownPreviewEvent::ToggleToc => {
-                    view.toggle_markdown_toc(cx);
-                }
+                MarkdownPreviewEvent::HideToc => view.set_markdown_toc(false, cx),
+                MarkdownPreviewEvent::TocAvailabilityChanged => cx.notify(),
             },
         )
         .detach();
@@ -1102,18 +1087,21 @@ impl DesktopView {
         let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
         let is_markdown = markdown::is_markdown_path(&path);
+        let preview = is_markdown
+            .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
+            .flatten();
+        let has_toc = preview.as_ref().is_some_and(|p| p.read(cx).has_toc());
+        let show_toc = has_toc && self.markdown_show_toc;
         let layout = markdown_layout(
             self.markdown_view_mode,
             available,
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
+            show_toc,
         );
         let md_mode = layout.mode;
         let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
         let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
-        let preview = show_preview
-            .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
-            .flatten();
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
         let (git_status, ignored) = self.workspace.project_file_decoration(&path);
@@ -1241,12 +1229,6 @@ impl DesktopView {
                     (MarkdownViewMode::Split, tr!(EDITOR_SPLIT)),
                     (MarkdownViewMode::Preview, tr!(EDITOR_PREVIEW)),
                 ];
-                let toc_count = preview.as_ref().map_or(0, |p| p.read(cx).toc_count());
-                let toc_label = if toc_count > 0 {
-                    tr_format!(EditorOutline, toc_count)
-                } else {
-                    tr!(EDITOR_OUTLINE_EDITOR).to_owned()
-                };
                 bar.child(
                     div()
                         .flex()
@@ -1298,22 +1280,6 @@ impl DesktopView {
                                 }),
                         ),
                 )
-                .when(show_preview && layout.toc_fits, |b| {
-                    let toc_on = self.markdown_show_toc;
-                    b.child(
-                        icon_text_button("md-toggle-toc", Icon::ListTree, toc_label, false, true)
-                            .h(px(23.))
-                            .text_size(px(11.5))
-                            .when(toc_on, |btn| {
-                                btn.bg(rgb(theme().active))
-                                    .border_color(rgb(theme().active_border))
-                                    .text_color(rgb(theme().brand_text))
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.toggle_markdown_toc(cx);
-                            })),
-                    )
-                })
             })
             .child(image_tools.unwrap_or_else(|| div().flex_1()))
             .when(image_body.is_some(), |bar| {
@@ -1333,6 +1299,29 @@ impl DesktopView {
                         })),
                     )
                 })
+            })
+            .when(show_preview && editor.is_some(), |bar| {
+                let label = if show_toc {
+                    tr!(MARKDOWN_PREVIEW_HIDE_OUTLINE)
+                } else {
+                    tr!(MARKDOWN_PREVIEW_SHOW_OUTLINE)
+                };
+                bar.child(
+                    command_icon_button("md-toggle-toc", Icon::ListTree, label, has_toc)
+                        .size(px(24.))
+                        .aria_expanded(show_toc)
+                        .when(show_toc, |button| {
+                            button
+                                .bg(rgb(theme().active))
+                                .border_1()
+                                .border_color(rgb(theme().active_border))
+                        })
+                        .when(has_toc, |button| {
+                            button.on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_markdown_toc(cx);
+                            }))
+                        }),
+                )
             })
             .when(editor.is_some() && show_editor, |bar| {
                 bar.child(

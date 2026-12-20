@@ -21,6 +21,7 @@ use gpui::{
 
 use super::components::theme;
 use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
+use super::scrollbar::{compute_vscroll_thumb_geometry, thumb_rgba, track_click_offset};
 
 mod edit_menu;
 
@@ -240,7 +241,7 @@ struct EditorLayout {
     max_line_width: Pixels,
     scroll_x: Pixels,
     scroll_y: Pixels,
-    v_thumb: Option<Bounds<Pixels>>,
+    v_thumb: Option<(Bounds<Pixels>, f32)>,
     h_thumb: Option<Bounds<Pixels>>,
 }
 
@@ -301,6 +302,7 @@ pub(super) struct CodeEditor {
     follow_caret: bool,
     dragging: bool,
     scroll_drag: Option<ScrollDrag>,
+    v_scroll_hovered: bool,
     wrap_cache: Option<WrapHeightCache>,
     layout: Option<EditorLayout>,
 }
@@ -370,6 +372,7 @@ impl CodeEditor {
             follow_caret: false,
             dragging: false,
             scroll_drag: None,
+            v_scroll_hovered: false,
             wrap_cache: None,
             layout: None,
         };
@@ -1985,22 +1988,20 @@ impl CodeEditor {
         self.follow_caret = false;
 
         // Compute scrollbar thumbs
-        let v_thumb = if total_height > bounds.size.height + px(2.) {
-            let track_h = (bounds.size.height - px(8.)).max(px(20.));
-            let thumb_h = ((bounds.size.height / total_height) * track_h).clamp(px(26.), track_h);
-            let ratio = if max_scroll_y > px(0.) {
-                (self.scroll_y / max_scroll_y).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let thumb_y = bounds.origin.y + px(4.) + (track_h - thumb_h) * ratio;
-            Some(Bounds::new(
-                point(bounds.right() - px(8.), thumb_y),
-                size(px(5.), thumb_h),
-            ))
-        } else {
-            None
-        };
+        let height = f32::from(bounds.size.height);
+        let v_thumb = compute_vscroll_thumb_geometry(
+            f32::from(self.scroll_y),
+            f32::from(max_scroll_y),
+            height,
+            height,
+        )
+        .map(|(top, thumb_h, travel)| {
+            let thumb = Bounds::new(
+                point(bounds.right() - px(9.), bounds.top() + px(top)),
+                size(px(6.), px(thumb_h)),
+            );
+            (thumb, travel)
+        });
 
         let max_scroll_x =
             (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
@@ -2042,14 +2043,8 @@ impl CodeEditor {
                 line_idx: 0,
             };
         };
-        if let Some(thumb) = layout.v_thumb {
-            let expanded = Bounds::new(
-                point(thumb.origin.x - px(5.), layout.bounds.origin.y),
-                size(px(14.), layout.bounds.size.height),
-            );
-            if expanded.contains(&position) {
-                return HitZone::VScrollbar;
-            }
+        if layout.over_vertical_track(position) {
+            return HitZone::VScrollbar;
         }
         if let Some(thumb) = layout.h_thumb {
             let expanded = Bounds::new(
@@ -2090,10 +2085,23 @@ impl CodeEditor {
 
         match self.hit_test_zone(event.position) {
             HitZone::VScrollbar => {
+                if let Some(layout) = &self.layout
+                    && let Some((thumb, travel)) = layout.v_thumb
+                    && (event.position.y < thumb.top() || event.position.y > thumb.bottom())
+                {
+                    self.scroll_y = px(track_click_offset(
+                        f32::from(event.position.y - layout.bounds.top()),
+                        f32::from(thumb.size.height),
+                        travel,
+                        f32::from(layout.total_height - layout.bounds.size.height),
+                    ));
+                }
+                self.follow_caret = false;
                 self.scroll_drag = Some(ScrollDrag::Vertical {
                     start_y: event.position.y,
                     start_scroll: self.scroll_y,
                 });
+                cx.notify();
             }
             HitZone::HScrollbar => {
                 self.scroll_drag = Some(ScrollDrag::Horizontal {
@@ -2195,6 +2203,14 @@ impl CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let hovered = self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.over_vertical_track(event.position));
+        if self.v_scroll_hovered != hovered {
+            self.v_scroll_hovered = hovered;
+            cx.notify();
+        }
         if let Some(drag) = self.scroll_drag {
             if let Some(layout) = &self.layout {
                 match drag {
@@ -2204,9 +2220,7 @@ impl CodeEditor {
                     } => {
                         let max_scroll =
                             (layout.total_height - layout.bounds.size.height).max(px(0.));
-                        let track_h = (layout.bounds.size.height - px(8.)).max(px(20.));
-                        let thumb_h = layout.v_thumb.map_or(px(30.), |t| t.size.height);
-                        let movable = (track_h - thumb_h).max(px(1.));
+                        let movable = px(layout.v_thumb.map_or(1., |(_, travel)| travel.max(1.)));
                         let delta = (event.position.y - start_y) / movable * max_scroll;
                         self.scroll_y = (start_scroll + delta).clamp(px(0.), max_scroll);
                         self.follow_caret = false;
@@ -2267,6 +2281,12 @@ enum HitZone {
 }
 
 impl EditorLayout {
+    fn over_vertical_track(&self, position: Point<Pixels>) -> bool {
+        self.v_thumb.is_some()
+            && self.bounds.contains(&position)
+            && position.x >= self.bounds.right() - px(12.)
+    }
+
     fn caret_x_in_line(&self, line_idx: usize, byte_offset: usize) -> Option<Pixels> {
         let rl = self.visible_lines.iter().find(|l| l.line_idx == line_idx)?;
         let pos = rl.shaped.position_for_index(
@@ -2514,6 +2534,8 @@ impl Render for CodeEditor {
         let measure_entity = cx.entity();
         let paint_entity = cx.entity();
 
+        let vertical_drag = matches!(self.scroll_drag, Some(ScrollDrag::Vertical { .. }));
+        let vertical_hover = self.v_scroll_hovered;
         let editor_canvas = canvas(
             move |bounds, window, cx| {
                 measure_entity.update(cx, |editor, _| {
@@ -2857,8 +2879,11 @@ impl Render for CodeEditor {
                     );
 
                     // 5. Scrollbar thumbs
-                    if let Some(v_thumb) = layout.v_thumb {
-                        window.paint_quad(fill(v_thumb, rgba(t.scrollbar_thumb_rgba)));
+                    if let Some((thumb, _)) = layout.v_thumb {
+                        window.paint_quad(
+                            fill(thumb, rgba(thumb_rgba(vertical_hover, vertical_drag)))
+                                .corner_radii(gpui::Corners::all(px(3.))),
+                        );
                     }
                     if let Some(h_thumb) = layout.h_thumb {
                         window.paint_quad(fill(h_thumb, rgba(t.scrollbar_thumb_rgba)));
@@ -2883,7 +2908,11 @@ impl Render for CodeEditor {
             .bg(rgb(theme().panel))
             .font_family(super::history::code_font())
             .text_size(px(code_style::font_size_px()))
-            .cursor(CursorStyle::IBeam)
+            .cursor(if vertical_hover || vertical_drag {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .key_context(if self.edit_menu.is_some() {
                 "CodeEditor EditMenuTarget EditMenuOpen"
             } else if self.file_edit_menu_enabled {
@@ -2901,18 +2930,28 @@ impl Render for CodeEditor {
                 cx.listener(Self::handle_right_mouse_down),
             )
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
+                if !hovered && editor.v_scroll_hovered {
+                    editor.v_scroll_hovered = false;
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|editor, _, _, _| {
+                cx.listener(|editor, _, _, cx| {
                     editor.dragging = false;
-                    editor.scroll_drag = None;
+                    if editor.scroll_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|editor, _, _, _| {
+                cx.listener(|editor, _, _, cx| {
                     editor.dragging = false;
-                    editor.scroll_drag = None;
+                    if editor.scroll_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_action(cx.listener(|ed, _: &Backspace, w, cx| ed.delete(false, w, cx)))
