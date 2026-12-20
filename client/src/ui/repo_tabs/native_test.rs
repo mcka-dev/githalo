@@ -170,6 +170,11 @@ fn workspace_hundred_tabs_round_trip() {
 #[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
 fn native_hundred_tabs_round_trip() {
     let (_dir, db, ids) = fixture();
+    std::fs::write(
+        _dir.path().join("sample-00/match-99.txt"),
+        "demo line\n".repeat(10_000),
+    )
+    .unwrap();
     let prefs = AppPreferences {
         open_tabs: ids.iter().map(|id| id.get()).collect(),
         start_working_tree: true,
@@ -226,6 +231,7 @@ fn native_hundred_tabs_round_trip() {
                                 }
                                 1 if ready => {
                                     v.working_filter.focus_handle(cx).focus(w, cx);
+                                    start = Instant::now();
                                     w.defer(cx, |w, cx| {
                                         assert!(w.dispatch_keystroke(
                                             gpui::Keystroke::parse("shift-enter").unwrap(),
@@ -238,6 +244,11 @@ fn native_hundred_tabs_round_trip() {
                                         v.workspace.daily.diff.as_ref().unwrap().file.path,
                                         PathBuf::from("match-99.txt")
                                     );
+                                    if !v.daily_ui.has_scrollable_diff_layout() {
+                                        return false;
+                                    }
+                                    let rows = v.daily_ui.working_patch_ref().unwrap().split_rows.len();
+                                    assert!(rows >= 10_000, "{rows} diff rows");
                                     saved_offset = v.daily_ui.split_files_scroll[0]
                                         .0
                                         .borrow()
@@ -247,6 +258,7 @@ fn native_hundred_tabs_round_trip() {
                                     if saved_offset >= px(0.) {
                                         return false;
                                     }
+                                    eprintln!("filter navigation to scrollable diff layout: {:?}, {rows} rows, scale {}", start.elapsed(), w.scale_factor());
                                     target = 1;
                                     v.open_repo_panel(ids[target], None, Panel::Commit, w, cx);
                                 }
@@ -262,14 +274,16 @@ fn native_hundred_tabs_round_trip() {
                                 4 if ready && v.workspace.daily.diff.is_some() => {
                                     assert_eq!(v.working_filter.read(cx).text(), "match-");
                                     assert_eq!(v.draft().unwrap().read(cx).text(), "draft A");
-                                    assert_eq!(
-                                        v.daily_ui.split_files_scroll[0]
+                                    let restored = v.daily_ui.split_files_scroll[0]
                                             .0
                                             .borrow()
                                             .base_handle
                                             .offset()
-                                            .y,
-                                        saved_offset
+                                            .y;
+                                    // GPUI snaps the restored viewport to the device pixel grid.
+                                    assert!(
+                                        (f32::from(restored - saved_offset) * w.scale_factor()).abs() <= 1.001,
+                                        "scroll changed from {saved_offset:?} to {restored:?} at {}x", w.scale_factor()
                                     );
                                     assert_eq!(
                                         v.workspace.daily.diff.as_ref().unwrap().file.path,

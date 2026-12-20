@@ -178,6 +178,8 @@ pub(super) struct TextField {
     pub(super) misspellings: Vec<Range<usize>>,
     #[cfg(windows)]
     pub(super) spell_task: Option<gpui::Task<()>>,
+    #[cfg(windows)]
+    pub(super) ignored_words: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
     layout: Option<FieldLayout>,
     dragging: bool,
     edit_menu: Option<EditMenu>,
@@ -228,6 +230,8 @@ impl TextField {
             misspellings: Vec::new(),
             #[cfg(windows)]
             spell_task: None,
+            #[cfg(windows)]
+            ignored_words: None,
             layout: None,
             dragging: false,
             edit_menu: None,
@@ -302,6 +306,10 @@ impl TextField {
 
     // Restoring a saved query must not enqueue an input event that scrolls the list to the top.
     pub(super) fn restore_text(&mut self, value: String, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            self.ignored_words = None;
+        }
         self.misspellings.clear();
         let len = value.len();
         self.text = value;
@@ -416,6 +424,10 @@ impl TextField {
     }
 
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.text.is_empty() {
+            self.ignored_words = None;
+        }
         self.misspellings.clear();
         window.notify_text_input_changed(&self.focus);
         cx.emit(Changed);

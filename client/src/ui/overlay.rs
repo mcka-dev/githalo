@@ -3821,6 +3821,33 @@ mod tests {
     }
 
     #[test]
+    fn popup_bounds_follow_the_target_display_across_dpi_and_negative_origins() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let logical = |physical: f32| px(physical / scale);
+            for (x, y) in [(-1920., 0.), (3840., 120.), (0., -1080.)] {
+                let display = Bounds::new(
+                    point(logical(x), logical(y)),
+                    size(logical(1920.), logical(1040.)),
+                );
+                for (dx, dy) in [(12., 12.), (1908., 12.), (12., 1028.), (1908., 1028.)] {
+                    for menu in [size(px(308.), px(300.)), size(px(480.), px(1500.))] {
+                        let popup = compute_popup_menu_bounds(
+                            display.origin,
+                            point(logical(dx), logical(dy)),
+                            menu,
+                            display,
+                        );
+                        assert!(popup.origin.x >= display.origin.x + px(8.));
+                        assert!(popup.origin.y >= display.origin.y + px(8.));
+                        assert!(popup.right() <= display.right() - px(8.));
+                        assert!(popup.bottom() <= display.bottom() - px(8.));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn popup_menu_extends_beyond_main_window_and_clamps_to_screen_visible_bounds() {
         let display = Bounds::new(point(px(0.), px(25.)), size(px(1920.), px(1055.)));
         let main_window_origin = point(px(100.), px(60.));

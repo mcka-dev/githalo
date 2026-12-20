@@ -27,7 +27,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings());
 }
 
-fn bindings() -> Vec<KeyBinding> {
+pub(super) fn bindings() -> Vec<KeyBinding> {
     let original = Some("GitClient && !WorkflowKeys");
     let files = Some("WorkingFiles");
     let profile = Some("WorkflowKeys");
@@ -90,6 +90,16 @@ fn bindings() -> Vec<KeyBinding> {
             "ctrl-alt-r",
             Invoke(Command::UndoLastCommit),
             Some("GitClient"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-r",
+            gpui::NoAction {},
+            Some("TextField || CodeEditor || CommitMessageInput"),
+        ),
+        KeyBinding::new(
+            "ctrl-alt-t",
+            gpui::NoAction {},
+            Some("TextField || CodeEditor || CommitMessageInput"),
         ),
         KeyBinding::new("shift-f10", FilePopup, files),
         KeyBinding::new("menu", FilePopup, files),
@@ -839,6 +849,10 @@ mod tests {
         };
         let profile = "GitClient WorkflowKeys";
         for context in ["GitClient", profile] {
+            for focus in ["TextField", "CommitMessageInput", "CodeEditor"] {
+                assert!(resolve("ctrl-alt-r", context, focus).is_empty());
+                assert!(resolve("ctrl-alt-t", context, focus).is_empty());
+            }
             for focus in ["WorkingFiles", "CommitLog", "BranchesTree"] {
                 let matched = resolve("ctrl-alt-r", context, focus);
                 assert_eq!(matched.len(), 1);

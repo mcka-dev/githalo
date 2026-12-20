@@ -157,6 +157,9 @@ impl Default for AppMenuState {
 
 pub(super) fn bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
+        // VK_OEM_COMMA maps to a Cyrillic letter on the Russian layout.
+        #[cfg(windows)]
+        KeyBinding::new("ctrl-б", OpenSettings, Some("GitClient")),
         KeyBinding::new(primary_keystroke!(","), OpenSettings, Some("GitClient")),
         KeyBinding::new(primary_keystroke!("o"), AddLocalRepo, Some("GitClient")),
         KeyBinding::new(

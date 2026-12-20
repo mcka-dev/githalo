@@ -671,6 +671,32 @@ fn native_workflow_round_trip() {
                                         return false;
                                     }
                                     let draft = v.draft().unwrap().clone();
+                                    w.defer(cx, |w, cx| {
+                                        // Windows signals that AltGr generated text before WM_CHAR.
+                                        let mut keystroke = gpui::Keystroke::parse("ctrl-alt-f").unwrap();
+                                        keystroke.key_char = Some("ƒ".into());
+                                        let result = w.dispatch_event(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                                            keystroke,
+                                            is_held: false,
+                                            prefer_character_input: true,
+                                        }), cx);
+                                        assert!(result.propagate, "AltGr input was consumed as a shortcut");
+                                    });
+                                    draft.update(cx, |field, cx| {
+                                        use gpui::EntityInputHandler;
+                                        field.set_text("🔧 ".into(), cx);
+                                        field.replace_and_mark_text_in_range(None, "ошибк", None, w, cx);
+                                        assert!(field.is_composing());
+                                        assert_eq!(field.marked_text_range(w, cx), Some(3..8));
+                                        field.correct_word("🔧 ошибк", 5..15, "ошибка", w, cx);
+                                        assert_eq!(field.text(), "🔧 ошибк");
+                                        field.replace_and_mark_text_in_range(None, "ашипка", None, w, cx);
+                                        field.unmark_text(w, cx);
+                                        field.correct_word("🔧 ошибк", 5..15, "wrong", w, cx);
+                                        assert_eq!(field.text(), "🔧 ашипка");
+                                        field.correct_word("🔧 ашипка", 5..17, "ошибка", w, cx);
+                                        assert_eq!(field.text(), "🔧 ошибка");
+                                    });
                                     // An empty draft receives the full original message.
                                     draft.update(cx, |field, cx| field.set_text(String::new(), cx));
                                     v.toggle_commit_amend(cx);

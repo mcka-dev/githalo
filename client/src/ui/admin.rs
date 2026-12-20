@@ -3351,6 +3351,8 @@ impl DesktopView {
     }
 
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.probe_spelling(cx);
         match self.settings_section {
             SettingsSection::General => self.refresh_global_git_probe(cx),
             #[cfg(windows)]
@@ -6927,13 +6929,13 @@ impl DesktopView {
             (
                 "spell-en",
                 tr!(WORKFLOW_SPELL_EN),
-                tr!(WORKFLOW_SPELL_LANG_HINT),
+                self.spelling_hint(0),
                 self.spelling.languages[0],
             ),
             (
                 "spell-ru",
                 tr!(WORKFLOW_SPELL_RU),
-                tr!(WORKFLOW_SPELL_LANG_HINT),
+                self.spelling_hint(1),
                 self.spelling.languages[1],
             ),
         ];

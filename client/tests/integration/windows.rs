@@ -17,7 +17,19 @@ fn unavailable_wsl_reports_launcher_errors_without_blocking_native_repositories(
     let missing = Path::new(
         r"\\wsl.localhost\GitHalo-Missing-98e48de9-566c-4099-a0ec-0d4be394afbe\home\中文仓库",
     );
-    let diagnostic = history::recent(missing).unwrap_err();
+    // Each operation adds its own localized task name to the same WSL message.
+    // If the launcher itself is missing, the launch error arrives unwrapped.
+    let history_error = history::recent(missing).unwrap_err();
+    let template = githalo::tr_format!(
+        GitTaskMessage,
+        task = githalo::tr!(GIT_HISTORY_READ_FAILED),
+        message = "<diagnostic>"
+    );
+    let (prefix, suffix) = template.split_once("<diagnostic>").unwrap();
+    let diagnostic = history_error
+        .strip_prefix(prefix)
+        .and_then(|message| message.strip_suffix(suffix))
+        .unwrap_or(&history_error);
     assert!(!diagnostic.is_empty());
     assert!(!diagnostic.contains(['\0', '\u{fffd}']), "{diagnostic}");
     let target = WorktreeTarget {
@@ -37,10 +49,7 @@ fn unavailable_wsl_reports_launcher_errors_without_blocking_native_repositories(
         project_files::children(missing, Path::new("")).unwrap_err(),
         project_files::read_file(missing, Path::new("note.txt")).unwrap_err(),
     ] {
-        assert!(
-            error.contains(&diagnostic),
-            "{error:?} lacks {diagnostic:?}"
-        );
+        assert!(error.contains(diagnostic), "{error:?} lacks {diagnostic:?}");
     }
 
     let temp = tempfile::tempdir().unwrap();
@@ -91,7 +100,7 @@ fn unavailable_wsl_reports_launcher_errors_without_blocking_native_repositories(
         missing_row
             .issue
             .as_ref()
-            .is_some_and(|issue| issue.contains(&diagnostic))
+            .is_some_and(|issue| issue.contains(diagnostic))
     );
 }
 

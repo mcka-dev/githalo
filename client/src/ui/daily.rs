@@ -700,6 +700,13 @@ impl DailyUi {
         self.patch.as_ref().map(|p| p.patch.as_ref())
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn has_scrollable_diff_layout(&self) -> bool {
+        let scroll = self.patch_scroll.0.borrow();
+        scroll.base_handle.bounds().size.height > px(0.)
+            && scroll.base_handle.max_offset().y > px(0.)
+    }
+
     pub(super) fn working_patch_rc(&self) -> Option<Rc<ParsedPatch>> {
         self.patch.as_ref().map(|p| p.patch.clone())
     }

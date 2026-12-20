@@ -13,6 +13,14 @@ use windows::{
 };
 
 const LANGS: [&str; 2] = ["en-US", "ru-RU"];
+const AUTOMATIC_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Availability {
+    Ready,
+    Missing,
+    Failed,
+}
 
 fn words(text: &str) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
     let mut code = false;
@@ -108,7 +116,7 @@ fn suggestions(
     }
 }
 
-fn check(text: &str, settings: &SpellSettings, suggest: bool) -> WinResult<ResultSet> {
+fn with_factory<T>(run: impl FnOnce(&ISpellCheckerFactory) -> T) -> WinResult<T> {
     // All COM objects are scoped to this synchronous worker call.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -116,44 +124,97 @@ fn check(text: &str, settings: &SpellSettings, suggest: bool) -> WinResult<Resul
     let _apartment = Apartment;
     let factory: ISpellCheckerFactory =
         unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)? };
-    let engines: [_; 2] = std::array::from_fn(|i| {
-        if !settings.languages[i] {
-            return None;
-        }
-        unsafe { factory.CreateSpellChecker(&HSTRING::from(LANGS[i])).ok() }
-    });
-    let mut result = ResultSet::default();
-    for (bytes, language) in words(text) {
-        if !settings.languages[language]
-            || (!settings.dictionary.is_empty()
-                && settings
-                    .dictionary
-                    .contains(&text[bytes.clone()].to_lowercase()))
-        {
-            continue;
-        }
-        if result.issues.len() == if suggest { 5 } else { 64 } {
-            result.more = true;
-            break;
-        }
-        match engines[language]
-            .as_ref()
-            .and_then(|checker| suggestions(checker, &text[bytes.clone()], suggest).ok())
-        {
-            Some(Some(replacements)) => result.issues.push(Issue {
-                bytes,
-                replacements,
-            }),
-            None => {
-                result.missing.insert(LANGS[language]);
+    Ok(run(&factory))
+}
+
+fn probe_languages(tags: [&str; 2]) -> [Availability; 2] {
+    with_factory(|factory| {
+        tags.map(|tag| {
+            let tag = HSTRING::from(tag);
+            // Check the language even if the user has disabled it in GitHalo.
+            unsafe {
+                match factory.IsSupported(&tag) {
+                    Ok(supported) if !supported.as_bool() => Availability::Missing,
+                    Ok(_) if factory.CreateSpellChecker(&tag).is_ok() => Availability::Ready,
+                    _ => Availability::Failed,
+                }
             }
-            Some(None) => {}
+        })
+    })
+    .unwrap_or([Availability::Failed; 2])
+}
+
+fn check(
+    text: &str,
+    settings: &SpellSettings,
+    ignored: Option<&BTreeSet<String>>,
+    suggest: bool,
+) -> WinResult<ResultSet> {
+    with_factory(|factory| {
+        let engines: [_; 2] = std::array::from_fn(|i| {
+            if !settings.languages[i] {
+                return None;
+            }
+            unsafe { factory.CreateSpellChecker(&HSTRING::from(LANGS[i])).ok() }
+        });
+        let mut result = ResultSet::default();
+        for (bytes, language) in words(text) {
+            if !settings.languages[language] {
+                continue;
+            }
+            if ignored.is_some() || !settings.dictionary.is_empty() {
+                let word = text[bytes.clone()].to_lowercase();
+                if settings.dictionary.contains(&word)
+                    || ignored.is_some_and(|set| set.contains(&word))
+                {
+                    continue;
+                }
+            }
+            if result.issues.len() == if suggest { 5 } else { 64 } {
+                result.more = true;
+                break;
+            }
+            match engines[language]
+                .as_ref()
+                .and_then(|checker| suggestions(checker, &text[bytes.clone()], suggest).ok())
+            {
+                Some(Some(replacements)) => result.issues.push(Issue {
+                    bytes,
+                    replacements,
+                }),
+                None => {
+                    result.missing.insert(LANGS[language]);
+                }
+                Some(None) => {}
+            }
         }
-    }
-    Ok(result)
+        result
+    })
 }
 
 impl DesktopView {
+    pub(super) fn probe_spelling(&mut self, cx: &mut Context<Self>) {
+        self.spell_languages = None;
+        let task = cx.background_spawn(async { probe_languages(LANGS) });
+        cx.spawn(async move |view, cx| {
+            let languages = task.await;
+            let _ = view.update(cx, |view, cx| {
+                view.spell_languages = Some(languages);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn spelling_hint(&self, language: usize) -> &'static str {
+        match self.spell_languages.map(|langs| langs[language]) {
+            None => tr!(WORKFLOW_SPELL_CHECKING),
+            Some(Availability::Ready) => tr!(WORKFLOW_SPELL_LANG_HINT),
+            Some(Availability::Missing) => tr!(WORKFLOW_SPELL_UNAVAILABLE),
+            Some(Availability::Failed) => tr!(WORKFLOW_SPELL_FAILED),
+        }
+    }
+
     pub(super) fn schedule_spelling(&self, draft: &Entity<TextField>, cx: &mut Context<Self>) {
         let settings = self.spelling.clone();
         draft.update(cx, |field, cx| {
@@ -163,11 +224,12 @@ impl DesktopView {
             if !settings.automatic
                 || !settings.languages.contains(&true)
                 || field.text().is_empty()
-                || field.text().len() > 64 * 1024
+                || field.text().len() > AUTOMATIC_LIMIT
                 || field.is_composing()
             {
                 return;
             }
+            let ignored = field.ignored_words.clone();
             let delay = cx
                 .background_executor()
                 .timer(std::time::Duration::from_millis(450));
@@ -180,7 +242,8 @@ impl DesktopView {
                 };
                 let (text, ranges) = cx
                     .background_spawn(async move {
-                        let result = check(&text, &settings, false).unwrap_or_default();
+                        let result =
+                            check(&text, &settings, ignored.as_deref(), false).unwrap_or_default();
                         (
                             text,
                             result.issues.into_iter().map(|issue| issue.bytes).collect(),
@@ -213,7 +276,16 @@ impl DesktopView {
         components::command_icon_button(
             "commit-spelling",
             Icon::RepoBook,
-            tr!(WORKFLOW_SPELL),
+            if enabled
+                && self.spelling.automatic
+                && self
+                    .draft()
+                    .is_some_and(|d| d.read(cx).text().len() > AUTOMATIC_LIMIT)
+            {
+                tr!(WORKFLOW_SPELL_LONG)
+            } else {
+                tr!(WORKFLOW_SPELL)
+            },
             enabled,
         )
         .size(px(22.))
@@ -231,18 +303,22 @@ impl DesktopView {
             let text = input.text().to_owned();
             let pos = event.position();
             let settings = view.spelling.clone();
+            let ignored = input.ignored_words.clone();
             let task = cx.background_spawn(async move {
-                let report = check(&text, &settings, true).map_err(|e| e.to_string());
-                (text, report)
+                let report =
+                    check(&text, &settings, ignored.as_deref(), true).map_err(|e| e.to_string());
+                (text, settings, ignored, report)
             });
             cx.spawn_in(w, async move |weak, cx| {
-                let (text, result) = task.await;
+                let (text, settings, ignored, result) = task.await;
                 let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |v, cx| {
                         let in_commit_form = v.accepts_commit_spelling();
                         if (v.overlay.is_some() && !in_commit_form)
                             || !v.working_patch_open()
                             || v.draft() != Some(&draft)
+                            || !std::sync::Arc::ptr_eq(&settings, &v.spelling)
+                            || draft.read(cx).ignored_words != ignored
                             || draft.read(cx).text() != text
                             || draft.read(cx).is_composing()
                         {
@@ -343,28 +419,46 @@ pub(super) fn items(report: &Rc<Report>, cx: &mut Context<DesktopView>) -> Vec<A
                 },
             ));
         }
-        let expected = Rc::clone(report);
-        rows.push(overlay::menu_item(
-            ("spell-add", i),
-            tr_format!(WorkflowSpellAdd, word),
-            None,
-            cx,
-            move |v, _, w, cx| {
-                v.close_overlay(w, cx);
-                if v.draft() == Some(&expected.draft)
-                    && expected.draft.read(cx).text() == expected.text
-                {
+        for (id, label, permanent) in [
+            ("spell-ignore", tr_format!(WorkflowSpellIgnore, word), false),
+            ("spell-add", tr_format!(WorkflowSpellAdd, word), true),
+        ] {
+            let expected = Rc::clone(report);
+            rows.push(overlay::menu_item(
+                (id, i),
+                label,
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    let draft = &expected.draft;
+                    if v.draft() != Some(draft)
+                        || draft.read(cx).text() != expected.text
+                        || draft.read(cx).is_composing()
+                    {
+                        return;
+                    }
                     let word =
                         expected.text[expected.result.issues[i].bytes.clone()].to_lowercase();
-                    v.change_spelling(
-                        |prefs| {
-                            prefs.dictionary.insert(word);
-                        },
-                        cx,
-                    );
-                }
-            },
-        ));
+                    if permanent {
+                        v.change_spelling(
+                            |prefs| {
+                                prefs.dictionary.insert(word);
+                            },
+                            cx,
+                        );
+                    } else {
+                        draft.update(cx, |field, _| {
+                            std::sync::Arc::make_mut(
+                                field.ignored_words.get_or_insert_with(Default::default),
+                            )
+                            .insert(word);
+                        });
+                        v.schedule_spelling(draft, cx);
+                    }
+                },
+            ));
+        }
     }
     if report.result.more {
         rows.push(overlay::menu_item(
@@ -382,6 +476,36 @@ pub(super) fn items(report: &Rc<Report>, cx: &mut Context<DesktopView>) -> Vec<A
 mod tests {
     use super::*;
     #[test]
+    fn missing_language_is_reported_separately_from_a_provider_failure() {
+        let installed = probe_languages(LANGS);
+        eprintln!("Windows spelling {LANGS:?}: {installed:?}");
+        let probe = probe_languages(["en-US", "zz-ZZ"]);
+        assert_eq!(probe[0], installed[0]);
+        assert_eq!(probe[1], Availability::Missing);
+    }
+
+    #[test]
+    fn long_manual_check_respects_temporary_ignores_and_utf8_boundaries() {
+        let text = format!("{}🔧 Tehhhhh ашипппка", "123 ".repeat(AUTOMATIC_LIMIT / 4));
+        let settings = SpellSettings::default();
+        let ignored = BTreeSet::from(["tehhhhh".into(), "ашипппка".into()]);
+        for suggest in [false, true] {
+            let result = check(&text, &settings, Some(&ignored), suggest).unwrap();
+            assert!(result.issues.is_empty() && result.missing.is_empty());
+        }
+        let result = check(&text, &settings, None, true).unwrap();
+        for (lang, word) in [("en-US", "Tehhhhh"), ("ru-RU", "ашипппка")] {
+            assert!(
+                result.missing.contains(lang)
+                    || result
+                        .issues
+                        .iter()
+                        .any(|issue| &text[issue.bytes.clone()] == word)
+            );
+        }
+        assert!(settings.dictionary.is_empty());
+    }
+    #[test]
     fn mixed_message_skips_paths_issues_urls_and_code_and_keeps_offsets() {
         let text = "🔧 Fix: «ошибка» #42 https://git.dev src/lib.rs abcdefa API \u{60}skip this\u{60} проверка.";
         let actual: Vec<_> = words(text).map(|(r, l)| (&text[r], l)).collect();
@@ -389,7 +513,7 @@ mod tests {
     }
     #[test]
     fn windows_provider_reports_absent_languages_or_detects_typos() {
-        let result = check("tehhhhh ашипппка", &SpellSettings::default(), true).unwrap();
+        let result = check("tehhhhh ашипппка", &SpellSettings::default(), None, true).unwrap();
         eprintln!(
             "Windows spelling: {} findings, missing providers {:?}",
             result.issues.len(),
@@ -412,7 +536,7 @@ mod tests {
             ..Default::default()
         };
         for suggest in [false, true] {
-            let result = check("Tehhhhh ашипппка", &settings, suggest).unwrap();
+            let result = check("Tehhhhh ашипппка", &settings, None, suggest).unwrap();
             assert!(result.issues.is_empty() && result.missing.is_empty());
         }
     }

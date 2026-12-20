@@ -80,6 +80,8 @@ mod toolbar;
 mod updater_ui;
 mod window_menu;
 pub(crate) mod window_placement;
+#[cfg(all(test, windows))]
+mod windows_keys;
 mod workflow;
 mod worktrees;
 
@@ -285,7 +287,15 @@ pub fn bind_keys(cx: &mut App) {
     code_editor::bind_keys(cx);
     edit_menu::bind_keys(cx);
     app_menu::bind_keys(cx);
-    cx.bind_keys([
+    cx.bind_keys(main_bindings());
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    app_menu::set_menus(cx, app_menu::AppMenuState::default());
+    workflow::bind_keys(cx);
+    window_menu::bind_keys(cx);
+}
+
+fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
+    [
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
         KeyBinding::new("enter", Confirm, Some("CrossHistory")),
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
@@ -348,11 +358,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary_keystroke!("c"), DiffCopy, Some("GitClient")),
         KeyBinding::new(primary_keystroke!("a"), DiffSelectAll, Some("GitClient")),
         KeyBinding::new(primary_keystroke!("q"), Quit, None),
-    ]);
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    app_menu::set_menus(cx, app_menu::AppMenuState::default());
-    workflow::bind_keys(cx);
-    window_menu::bind_keys(cx);
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +421,8 @@ pub struct DesktopView {
     start_working_tree: bool,
     workflow_keys: bool,
     spelling: std::sync::Arc<githalo::i18n::SpellSettings>,
+    #[cfg(windows)]
+    spell_languages: Option<[spelling::Availability; 2]>,
     show_workflow_toolbar: bool,
     working_files_height: Pixels,
     working_files_drag: Option<(Pixels, Pixels)>,
@@ -888,6 +896,8 @@ impl DesktopView {
             start_working_tree: prefs.start_working_tree,
             workflow_keys: prefs.workflow_keys,
             spelling: std::sync::Arc::new(prefs.spelling),
+            #[cfg(windows)]
+            spell_languages: None,
             show_workflow_toolbar: prefs.show_workflow_toolbar,
             working_files_height: px(f32::from(prefs.working_files_height)),
             working_files_drag: None,
