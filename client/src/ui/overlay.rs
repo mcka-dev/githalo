@@ -268,7 +268,6 @@ pub(super) enum Dialog {
     CreatePatch(CreatePatchDialog),
     Settings,
     About,
-    Shortcuts,
     AppUpdate,
     CloseRepoTabs {
         tabs: Arc<[WorktreeTarget]>,
@@ -2425,11 +2424,12 @@ impl DesktopView {
                         }
                     },
                 ));
+                let active = self.active_worktree() == Some(&repo.target);
                 if self.repo_tabs.contains(id) {
-                    items.push(menu_item(
+                    items.push(super::branches::menu_item_shortcut(
                         "workflow-close",
                         tr!(WORKFLOW_CLOSE_REPO),
-                        None,
+                        super::commands::close_repository_hint(active && self.workflow_keys),
                         cx,
                         move |v, _, w, cx| {
                             v.close_overlay(w, cx);
@@ -2441,7 +2441,7 @@ impl DesktopView {
                 items.push(self.git_menu_item(
                     "repo-commit",
                     Command::Commit.label(),
-                    "Ctrl+K",
+                    Command::Commit.hint(self.workflow_keys),
                     move |v| v.repo_git_ready(id),
                     cx,
                     move |v, _, w, cx| {
@@ -2454,7 +2454,6 @@ impl DesktopView {
                         }
                     },
                 ));
-                let active = self.active_worktree() == Some(&repo.target);
                 for c in [
                     Command::Log,
                     Command::Pull,
@@ -2482,7 +2481,11 @@ impl DesktopView {
                 items.push(self.git_menu_item(
                     "refresh-repo",
                     tr!(DIALOG_FETCH_REPOSITORY),
-                    "",
+                    if active {
+                        Command::Fetch.hint(self.workflow_keys)
+                    } else {
+                        ""
+                    },
                     move |v| v.repo_git_ready(id),
                     cx,
                     move |view, _, window, cx| {
@@ -3599,12 +3602,6 @@ impl DesktopView {
                     .aria_label(tr!(COMMON_ABOUT_GITHALO))
                     .w(px(460.))
                     .child(self.about_dialog(cx));
-            }
-            Dialog::Shortcuts => {
-                container = container
-                    .aria_label(tr!(COMMON_KEYBOARD_SHORTCUTS))
-                    .w(px(560.))
-                    .child(self.shortcuts_dialog(cx));
             }
             Dialog::AppUpdate => {
                 container = container

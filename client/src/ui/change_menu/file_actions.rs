@@ -85,7 +85,7 @@ impl FileAction {
             WorkingTree => return (tr!(WORKFLOW_WORKING_FILE_MENU), ""),
             OpenLocal => Command::OpenFile,
             Reveal => Command::Reveal,
-            Edit => return (tr!(CHANGE_EDIT_SOURCE), "Ctrl+E"),
+            Edit => return (tr!(CHANGE_EDIT_SOURCE), Command::Edit.hint(true)),
             History => return (tr!(CHANGE_HISTORY_UP_HERE), ""),
             NewTab => return (tr!(CHANGE_SHOW_DIFF_NEW_TAB), ""),
             CompareLocal => return (tr!(CHANGE_COMPARE_LOCAL), ""),

@@ -856,7 +856,14 @@ impl AppPreferences {
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "start_working_tree" => prefs.start_working_tree = parse_bool(value),
-                "workflow_keys" => prefs.workflow_keys = parse_bool(value),
+                // Earlier Windows releases saved false even when no profile was chosen.
+                // Migrate those settings once, then honor an explicit profile on every platform.
+                "workflow_keys" if !cfg!(windows) => prefs.workflow_keys = parse_bool(value),
+                "shortcut_profile" => match value {
+                    "smartgit" => prefs.workflow_keys = true,
+                    "classic" => prefs.workflow_keys = false,
+                    _ => {}
+                },
                 "show_workflow_toolbar" => prefs.show_workflow_toolbar = parse_bool(value),
                 "working_files_height" => {
                     if let Ok(height) = value.parse::<u16>() {
@@ -1093,8 +1100,8 @@ impl AppPreferences {
             encode_pref_value(&self.default_clone_dir),
         );
         content.push_str(&format!(
-            "start_working_tree={}\nworkflow_keys={}\nworking_files_height={}\nshow_workflow_toolbar={}\n",
-            self.start_working_tree, self.workflow_keys, self.working_files_height, self.show_workflow_toolbar,
+            "start_working_tree={}\nshortcut_profile={}\nworking_files_height={}\nshow_workflow_toolbar={}\n",
+            self.start_working_tree, if self.workflow_keys { "smartgit" } else { "classic" }, self.working_files_height, self.show_workflow_toolbar,
         ));
         content.push_str(&format!(
             "working_journal_collapsed={}\nallow_published_amend={}\n",

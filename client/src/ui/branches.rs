@@ -2513,13 +2513,13 @@ impl DesktopView {
                     items.push(disabled_item(
                         "remote-push-to",
                         tr!(WORKFLOW_PUSH_TO).into(),
-                        "Alt+Shift+PgUp",
+                        Command::BranchPushTo.hint(self.workflow_keys),
                         true,
                     ));
                     items.push(disabled_item(
                         "remote-pull",
                         tr!(WORKFLOW_PULL).into(),
-                        "",
+                        Command::Pull.hint(self.workflow_keys),
                         true,
                     ));
                     items.push(disabled_item(
@@ -2741,13 +2741,7 @@ impl DesktopView {
                         items.push(menu_item_shortcut(
                             "bt-pull",
                             tr!(COMMON_PULL_ACTION),
-                            if self.workflow_keys {
-                                "Alt+PgDn"
-                            } else if cfg!(target_os = "macos") {
-                                "⌘T"
-                            } else {
-                                "Ctrl+T"
-                            },
+                            Command::Pull.hint(self.workflow_keys),
                             cx,
                             |view, _, window, cx| {
                                 view.close_overlay(window, cx);

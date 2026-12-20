@@ -32,16 +32,16 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
     let files = Some("WorkingFiles");
     let profile = Some("WorkflowKeys");
     let mut keys = vec![
-        KeyBinding::new(primary_keystroke!("t"), TriggerPull, original),
+        KeyBinding::new(Command::Pull.shortcut(false).0, TriggerPull, original),
         KeyBinding::new(
-            "ctrl-y",
+            Command::Sync.shortcut(true).0,
             Invoke(Command::Sync),
             Some(
                 "WorkflowKeys > (WorkingFiles || CommitLog || HistoryFiles || BranchesTree || RepositoryRow || ProjectFileTree)",
             ),
         ),
         KeyBinding::new(
-            primary_keystroke!("shift-t"),
+            Command::Fetch.shortcut(false).0,
             app_menu::TriggerFetch,
             original,
         ),
@@ -90,11 +90,23 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
             Invoke(Command::CopyRelative),
             files,
         ),
-        KeyBinding::new("f4", Invoke(Command::Show), Some("GitClient")),
-        KeyBinding::new("f5", Invoke(Command::Refresh), Some("GitClient")),
-        KeyBinding::new("ctrl-alt-t", Invoke(Command::Index), files),
         KeyBinding::new(
-            "ctrl-alt-r",
+            Command::Show.shortcut(true).0,
+            Invoke(Command::Show),
+            Some("GitClient"),
+        ),
+        KeyBinding::new(
+            Command::Refresh.shortcut(true).0,
+            Invoke(Command::Refresh),
+            Some("GitClient"),
+        ),
+        KeyBinding::new(
+            Command::Index.shortcut(true).0,
+            Invoke(Command::Index),
+            files,
+        ),
+        KeyBinding::new(
+            Command::UndoLastCommit.shortcut(true).0,
             Invoke(Command::UndoLastCommit),
             Some("GitClient"),
         ),
@@ -108,13 +120,18 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
             gpui::NoAction {},
             Some("TextField || CodeEditor || CommitMessageInput"),
         ),
+        KeyBinding::new(
+            "enter",
+            Invoke(Command::Show),
+            Some("WorkflowKeys > HistoryFiles"),
+        ),
         KeyBinding::new("shift-f10", FilePopup, files),
         KeyBinding::new("menu", FilePopup, files),
         KeyBinding::new("shift-f10", FilePopup, Some("BranchesTree")),
         KeyBinding::new("shift-f10", FilePopup, Some("HistoryFiles")),
         KeyBinding::new("menu", FilePopup, Some("HistoryFiles")),
         KeyBinding::new(
-            "ctrl-e",
+            Command::Edit.shortcut(true).0,
             EditSelectedSource,
             Some("WorkflowKeys > HistoryFiles"),
         ),
@@ -127,65 +144,62 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
         (
             profile,
             &[
-                ("ctrl-l", Command::Log),
-                ("f7", Command::NewBranch),
-                ("alt-pagedown", Command::Pull),
-                ("alt-pageup", Command::Push),
-                ("alt-enter", Command::RepoSettings),
+                Command::Log,
+                Command::NewBranch,
+                Command::Pull,
+                Command::Push,
+                Command::RepoSettings,
             ][..],
         ),
         (
             Some("WorkflowKeys > WorkingFiles"),
             &[
-                ("alt-shift-pageup", Command::PushTo),
-                ("ctrl-e", Command::Edit),
-                ("ctrl-t", Command::Stage),
-                ("ctrl-shift-t", Command::Unstage),
-                ("ctrl-shift-l", Command::Blame),
-                ("ctrl-alt-shift-l", Command::Investigate),
-                ("ctrl-z", Command::Discard),
-                ("ctrl-i", Command::Ignore),
-                ("enter", Command::Open),
-                ("delete", Command::Delete),
-                ("f2", Command::Rename),
-                ("alt-insert", Command::CopyPath),
-                ("alt-shift-insert", Command::CopyRelative),
+                Command::PushTo,
+                Command::Edit,
+                Command::Stage,
+                Command::Unstage,
+                Command::Blame,
+                Command::Investigate,
+                Command::Discard,
+                Command::Remove,
+                Command::Ignore,
+                Command::Open,
+                Command::Delete,
+                Command::Rename,
+                Command::CopyPath,
+                Command::CopyRelative,
             ][..],
         ),
         (
             Some("WorkflowKeys > HistoryFiles"),
             &[
-                ("ctrl-shift-l", Command::Blame),
-                ("ctrl-alt-shift-l", Command::Investigate),
-                ("alt-insert", Command::CopyPath),
-                ("alt-shift-insert", Command::CopyRelative),
-                ("enter", Command::Show),
+                Command::Blame,
+                Command::Investigate,
+                Command::CopyPath,
+                Command::CopyRelative,
             ][..],
         ),
         (
             Some("WorkflowKeys > CommitLog"),
-            &[
-                ("ctrl-r", Command::ResetCommit),
-                ("alt-shift-pageup", Command::PushTo),
-            ][..],
+            &[Command::ResetCommit, Command::PushTo][..],
         ),
         (
             Some("WorkflowKeys > BranchesTree"),
             &[
-                ("alt-shift-pageup", Command::BranchPushTo),
-                ("ctrl-g", Command::Checkout),
-                ("ctrl-m", Command::Merge),
-                ("ctrl-d", Command::Rebase),
-                ("ctrl-r", Command::Reset),
-                ("ctrl-shift-r", Command::ResetAdvanced),
-                ("ctrl-c", Command::CopyBranch),
+                Command::BranchPushTo,
+                Command::Checkout,
+                Command::Merge,
+                Command::Rebase,
+                Command::Reset,
+                Command::ResetAdvanced,
+                Command::CopyBranch,
             ][..],
         ),
     ] {
         keys.extend(
             bindings
                 .iter()
-                .map(|&(key, c)| KeyBinding::new(key, Invoke(c), context)),
+                .map(|&c| KeyBinding::new(c.shortcut(true).0, Invoke(c), context)),
         );
     }
     #[cfg(windows)]
@@ -615,8 +629,18 @@ pub(super) fn application_items(
                         },
                     ))
                 }
-                Action { name, .. } => {
-                    Some(super::commands::disabled_item(id, name.clone(), "", false))
+                Action { name, action, .. } => {
+                    let hint = if let Some(cmd) = action.as_any().downcast_ref::<Invoke>() {
+                        cmd.0.hint(view.workflow_keys)
+                    } else {
+                        app_menu::shortcut_hint(action.as_ref(), view.workflow_keys)
+                    };
+                    Some(super::commands::disabled_item(
+                        id,
+                        name.clone(),
+                        hint,
+                        false,
+                    ))
                 }
                 _ => None,
             }

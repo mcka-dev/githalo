@@ -323,9 +323,13 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
             OpenCommandPalette,
             Some("GitClient"),
         ),
-        KeyBinding::new(primary_keystroke!("k"), OpenCommit, Some("GitClient")),
         KeyBinding::new(
-            primary_keystroke!("shift-k"),
+            commands::Command::Commit.shortcut(true).0,
+            OpenCommit,
+            Some("GitClient"),
+        ),
+        KeyBinding::new(
+            commands::Command::Push.shortcut(false).0,
             TriggerPush,
             Some("GitClient"),
         ),
@@ -395,6 +399,7 @@ pub struct DesktopView {
     search: Entity<TextField>,
     repo_filter: Entity<TextField>,
     working_filter: Entity<TextField>,
+    shortcut_filter: Entity<TextField>,
     repo_filter_mode: sidebar::RepoFilterMode,
     nested_visible_limits: BTreeMap<WorktreeId, usize>,
     nested_limits_version: u64,
@@ -680,6 +685,11 @@ impl DesktopView {
             cx.notify();
         })
         .detach();
+        let shortcut_filter = cx.new(|cx| TextField::search(msg::SHORTCUTS_FILTER, cx));
+        cx.subscribe(&shortcut_filter, |_, _, _: &text_field::Changed, cx| {
+            cx.notify()
+        })
+        .detach();
         let working_filter = cx.new(|cx| TextField::search(msg::EDITOR_FILTER_FILES_ACTION, cx));
         cx.subscribe(
             &working_filter,
@@ -872,6 +882,7 @@ impl DesktopView {
             search,
             repo_filter,
             working_filter,
+            shortcut_filter,
             repo_filter_mode: sidebar::RepoFilterMode::All,
             nested_visible_limits: BTreeMap::new(),
             nested_limits_version: 0,
@@ -4423,21 +4434,13 @@ fn format_remote_action_tip(
         }
         RemoteOperation::Pull => (
             tr!(WINDOW_PULL_CURRENT_BRANCH),
-            if workflow_keys {
-                "Alt+PgDn"
-            } else {
-                concat!(primary_key!(), "T")
-            },
+            commands::Command::Pull.hint(workflow_keys),
             tr!(WINDOW_PULL),
             tr!(WINDOW_UP_DATE),
         ),
         RemoteOperation::Push => (
             tr!(WINDOW_PUSH_CURRENT_BRANCH),
-            if workflow_keys {
-                "Alt+PgUp"
-            } else {
-                concat!(primary_key!(shift), "K")
-            },
+            commands::Command::Push.hint(workflow_keys),
             tr!(WINDOW_PUSH),
             tr!(WINDOW_NOTHING_PUSH),
         ),

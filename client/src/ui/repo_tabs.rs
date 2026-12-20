@@ -1263,13 +1263,18 @@ impl DesktopView {
             ("close-left", tr!(NAV_CLOSE_LEFT), CloseScope::Left),
             ("close-right", tr!(NAV_CLOSE_RIGHT), CloseScope::Right),
         ] {
+            let hint = commands::close_repository_hint(
+                self.workflow_keys
+                    && scope == CloseScope::This
+                    && self.workspace.selected == Some(id),
+            );
             if self.repo_tabs.rail.close_ids(id, scope).next().is_none() {
-                items.push(commands::disabled_item(key, label.into(), "", false));
+                items.push(commands::disabled_item(key, label.into(), hint, false));
             } else {
-                items.push(overlay::menu_item(
+                items.push(super::branches::menu_item_shortcut(
                     key,
                     label,
-                    None,
+                    hint,
                     cx,
                     move |v, _, w, cx| {
                         v.close_overlay(w, cx);

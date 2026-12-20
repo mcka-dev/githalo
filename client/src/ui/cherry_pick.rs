@@ -161,7 +161,7 @@ impl DesktopView {
         self.git_menu_item(
             "context-open-commit-log",
             tr!(WORKFLOW_HISTORY),
-            if self.workflow_keys { "Ctrl+L" } else { "" },
+            super::commands::Command::RepoLog.hint(self.workflow_keys),
             Self::active_git_ready,
             cx,
             |view, _, window, cx| {
@@ -257,7 +257,7 @@ impl DesktopView {
             items.push(super::branches::menu_item_shortcut(
                 "context-reset",
                 tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
-                if self.workflow_keys { "Ctrl+R" } else { "" },
+                super::commands::Command::ResetCommit.hint(self.workflow_keys),
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
@@ -434,10 +434,10 @@ impl DesktopView {
             items.push(menu_rule());
         }
         let copy_oid = commit.oid.clone();
-        items.push(menu_item(
+        items.push(super::branches::menu_item_shortcut(
             "context-copy-oid",
             tr_format!(CherryPickDialogCopyCommitHash, short),
-            None,
+            concat!(primary_key!(), "C"),
             cx,
             move |view, _, window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_oid.clone()));
@@ -626,10 +626,10 @@ impl DesktopView {
             .map(|c| c.oid.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        items.push(menu_item(
+        items.push(super::branches::menu_item_shortcut(
             "multi-context-copy-oids",
             tr_format!(CherryPickDialogCopyAllCommitHashes, count),
-            None,
+            concat!(primary_key!(), "C"),
             cx,
             move |view, _, window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(all_oids.clone()));

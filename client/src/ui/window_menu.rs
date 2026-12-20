@@ -245,9 +245,9 @@ impl Item {
             Find => (tr!(MENU_FIND_FILE_ACTION), "Ctrl+F"),
             FindNext => (tr!(WORKFLOW_NEXT), "F3"),
             FindPrevious => (tr!(WORKFLOW_PREVIOUS), "Shift+F3"),
-            CopyHash => (tr!(EDITOR_COPY_COMMIT_HASH), ""),
+            CopyHash => (tr!(EDITOR_COPY_COMMIT_HASH), "Ctrl+C"),
             CopyMessage => (tr!(CHERRY_PICK_DIALOG_COPY_COMMIT_MESSAGE), ""),
-            LogAt => (tr!(WORKFLOW_HISTORY), "Ctrl+L"),
+            LogAt => (tr!(WORKFLOW_HISTORY), commands::FILE_LOG_SHORTCUT),
             LogWorking => (tr!(COMMIT_WORKING_TREE), ""),
             LogPick => (tr!(CHERRY_PICK_DIALOG_CHERRY_PICK_COMMIT_ACTION), ""),
             LogRevert => (tr!(CHERRY_PICK_DIALOG_REVERT_COMMIT_ACTION), ""),
@@ -255,7 +255,7 @@ impl Item {
             LogTag => (tr!(CHERRY_PICK_DIALOG_NEW_TAG_ACTION), ""),
             LogReset => (
                 tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
-                "Ctrl+R",
+                commands::Command::ResetCommit.hint(true),
             ),
             LogRebase => (tr!(CHERRY_PICK_DIALOG_INTERACTIVE_REBASE_HERE_ACTION), ""),
             LogSelectBase | LogCompareBase => (tr!(DIALOG_COMPARE_REVISIONS), ""),
@@ -615,6 +615,7 @@ pub(super) fn bind_keys(cx: &mut App) {
 }
 
 fn file_bindings() -> Vec<KeyBinding> {
+    use commands::Command;
     let graph = Some("Inspector > (InspectorGraph && !MenuOpen)");
     let files = Some("Inspector > InspectorFiles");
     let list = Some("Inspector > (InspectorFiles && !MenuOpen)");
@@ -622,8 +623,8 @@ fn file_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-f10", workflow::FilePopup, graph),
         KeyBinding::new("menu", workflow::FilePopup, graph),
         KeyBinding::new("ctrl-c", Run(CopyHash), graph),
-        KeyBinding::new("ctrl-l", Run(LogAt), graph),
-        KeyBinding::new("ctrl-r", Run(LogReset), graph),
+        KeyBinding::new(Command::Log.shortcut(true).0, Run(LogAt), graph),
+        KeyBinding::new(Command::ResetCommit.shortcut(true).0, Run(LogReset), graph),
         KeyBinding::new("up", LogSelectPrev, graph),
         KeyBinding::new("ctrl-a", LogSelectAll, graph),
         KeyBinding::new("down", LogSelectNext, graph),
@@ -636,13 +637,16 @@ fn file_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Run(Changed(FileAction::Show)), list),
     ];
     for (key, action) in [
-        ("f4", FileAction::Show),
-        ("ctrl-l", FileAction::Log),
-        ("ctrl-shift-l", FileAction::Blame),
-        ("ctrl-e", FileAction::Edit),
+        (Command::Show.shortcut(true).0, FileAction::Show),
+        (Command::Log.shortcut(true).0, FileAction::Log),
+        (Command::Blame.shortcut(true).0, FileAction::Blame),
+        (Command::Edit.shortcut(true).0, FileAction::Edit),
         ("ctrl-d", FileAction::NewTab),
-        ("alt-insert", FileAction::CopyPath),
-        ("alt-shift-insert", FileAction::CopyRelative),
+        (Command::CopyPath.shortcut(true).0, FileAction::CopyPath),
+        (
+            Command::CopyRelative.shortcut(true).0,
+            FileAction::CopyRelative,
+        ),
     ] {
         keys.push(KeyBinding::new(key, Run(Changed(action)), files));
     }

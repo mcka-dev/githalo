@@ -1292,6 +1292,8 @@ impl Render for TextField {
                                 tr!(UI_TEXT_FIELD_CLEAR_SEARCH),
                             )
                             .size(rems(1.15))
+                            .block_mouse_except_scroll()
+                            .cursor_pointer()
                             .on_click(cx.listener(
                                 |field, _, window, cx| {
                                     field.clear(window, cx);

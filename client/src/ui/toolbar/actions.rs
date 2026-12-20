@@ -1,6 +1,7 @@
 //! Repository and application commands available from More Actions.
 
 use super::{PickerKind, PickerRow};
+use crate::ui::commands::Command;
 use crate::ui::components::Icon;
 use crate::ui::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use crate::ui::git_access::GitRequirement;
@@ -248,7 +249,7 @@ impl DesktopView {
             ToolbarAction::ToggleTheme => self.toggle_theme(window, cx),
             ToolbarAction::SetTheme(pref) => self.set_theme(pref, window, cx),
             ToolbarAction::OpenSettings => self.open_settings_dialog(window, cx),
-            ToolbarAction::OpenShortcuts => self.open_confirmation(Dialog::Shortcuts, window, cx),
+            ToolbarAction::OpenShortcuts => self.open_shortcuts(window, cx),
             ToolbarAction::CheckForUpdates => self.open_update_dialog(window, cx),
             ToolbarAction::OpenAbout => self.open_confirmation(Dialog::About, window, cx),
         }
@@ -356,27 +357,19 @@ pub(super) fn action_rows(
             Fetch,
             Icon::Refresh,
             msg::ACTION_FETCH_REMOTE_UPDATES,
-            if workflow_keys {
-                ""
-            } else {
-                key_label("⇧⌘T", "Ctrl+Shift+T")
-            },
+            Command::Fetch.hint(workflow_keys),
         );
         add(
             Pull,
             Icon::Download,
             msg::ACTION_PULL_CURRENT_BRANCH,
-            if workflow_keys {
-                "Alt+PgDn"
-            } else {
-                key_label("⌘T", "Ctrl+T")
-            },
+            Command::Pull.hint(workflow_keys),
         );
         add(
             Push,
             Icon::Upload,
             msg::ACTION_PUSH_CURRENT_BRANCH,
-            key_label("⇧⌘K", "Ctrl+Shift+K"),
+            Command::Push.hint(workflow_keys),
         );
         add(
             ShowPanel(Panel::Commit),

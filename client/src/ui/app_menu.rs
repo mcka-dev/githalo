@@ -8,8 +8,8 @@ use githalo::theme::ThemePreference;
 use githalo::updater::RELEASES_PAGE_URL;
 use githalo::workspace::{Action, DailyAction, Panel};
 use gpui::{
-    App, ClipboardItem, Context, Div, Focusable, FontWeight, KeyBinding, Menu, MenuItem, OsAction,
-    Stateful, SystemMenuType, Window, actions, div, prelude::*, px, rgb,
+    App, ClipboardItem, Context, Div, Focusable, KeyBinding, Menu, MenuItem, OsAction, Stateful,
+    SystemMenuType, Window, actions, div, prelude::*, px, rgb,
 };
 
 use super::commands::{Command, Invoke};
@@ -258,13 +258,43 @@ pub(super) fn shortcut_hint(action: &dyn gpui::Action, profile: bool) -> &'stati
     macro_rules! hint {
         ($($ty:ty => $key:expr),+ $(,)?) => {$(if a.is::<$ty>() { return $key; })+};
     }
-    if profile {
-        hint!(CloseRepository => "Ctrl+F4");
-    }
-    hint!(PreviousChange => "Shift+F6", NextChange => "F6");
-    hint!(AddLocalRepo=>"Ctrl+O",SaveFile=>"Ctrl+S",OpenSettings=>"Ctrl+,",CloseActiveTab=>"Ctrl+W",MenuUndo=>"Ctrl+Z",MenuRedo=>"Ctrl+Y",MenuCopy=>"Ctrl+C",MenuCut=>"Ctrl+X",MenuPaste=>"Ctrl+V",MenuSelectAll=>"Ctrl+A",MenuFind=>"Ctrl+F",MenuReplace=>"Ctrl+Alt+F",ShowPanelRepos=>"Ctrl+1",ShowPanelFiles=>"Ctrl+2",ShowPanelCommit=>"Ctrl+3",ShowPanelWorktrees=>"Ctrl+4",ShowPanelStash=>"Ctrl+5",ToggleBranches=>"Ctrl+B",OpenCommandPalette=>"Ctrl+Shift+P",ToggleFullScreen=>"F11",ZoomIn=>"Ctrl++",ZoomOut=>"Ctrl+-",ZoomReset=>"Ctrl+0");
+    hint!(
+        CloseRepository => super::commands::close_repository_hint(profile),
+        PreviousChange => "Shift+F6",
+        NextChange => "F6",
+        ReloadFromDisk => "Ctrl+Alt+Y",
+        ToggleSidebar => "Ctrl+\\",
+        CodeFontIncrease => "Ctrl+Alt+=",
+        CodeFontDecrease => "Ctrl+Alt+-",
+        CodeFontReset => "Ctrl+Alt+0",
+        Quit => "Ctrl+Q",
+        MenuGotoLine => "Ctrl+G",
+        AddLocalRepo => "Ctrl+O",
+        SaveFile => "Ctrl+S",
+        OpenSettings => "Ctrl+,",
+        CloseActiveTab => "Ctrl+W",
+        MenuUndo => "Ctrl+Z",
+        MenuRedo => "Ctrl+Y",
+        MenuCopy => "Ctrl+C",
+        MenuCut => "Ctrl+X",
+        MenuPaste => "Ctrl+V",
+        MenuSelectAll => "Ctrl+A",
+        MenuFind => "Ctrl+F",
+        MenuReplace => "Ctrl+Alt+F",
+        ShowPanelRepos => "Ctrl+1",
+        ShowPanelFiles => "Ctrl+2",
+        ShowPanelCommit => "Ctrl+3",
+        ShowPanelWorktrees => "Ctrl+4",
+        ShowPanelStash => "Ctrl+5",
+        ToggleBranches => "Ctrl+B",
+        OpenCommandPalette => "Ctrl+Shift+P",
+        ToggleFullScreen => "F11",
+        ZoomIn => "Ctrl+=",
+        ZoomOut => "Ctrl+-",
+        ZoomReset => "Ctrl+0",
+    );
     if !profile {
-        hint!(MenuGotoLine=>"Ctrl+G",MinimizeWindow=>"Ctrl+M",FocusSearch=>"Ctrl+L");
+        hint!(MinimizeWindow => "Ctrl+M", FocusSearch => "Ctrl+L");
     }
     ""
 }
@@ -645,7 +675,7 @@ impl DesktopView {
         }))
         .on_action(cx.listener(|view, _: &OpenShortcuts, window, cx| {
             if view.overlay.is_none() {
-                view.open_confirmation(Dialog::Shortcuts, window, cx);
+                view.open_shortcuts(window, cx);
             }
         }))
         // File menu actions
@@ -1175,204 +1205,6 @@ impl DesktopView {
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     ),
-            )
-    }
-
-    pub(super) fn shortcuts_dialog(&self, cx: &mut Context<Self>) -> Div {
-        let m = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl+"
-        };
-        let shift_primary = primary_key!(shift);
-        let shift = if cfg!(target_os = "macos") {
-            "⇧"
-        } else {
-            "Shift"
-        };
-        let opt = if cfg!(target_os = "macos") {
-            "⌥"
-        } else {
-            "Alt+"
-        };
-        let mut sections: Vec<(&'static str, Vec<(String, &'static str)>)> = vec![
-            (
-                tr!(MENU_GENERAL_LAYOUT),
-                vec![
-                    (format!("{shift_primary}P"), tr!(MENU_SEARCH_MORE_ACTIONS)),
-                    (format!("{m},"), tr!(MENU_OPEN_SETTINGS)),
-                    (format!("{m}O"), tr!(MENU_ADD_LOCAL_REPOSITORY)),
-                    (format!("{m}\\"), tr!(MENU_TOGGLE_SIDEBAR)),
-                    (format!("{m}1 – {m}5"), tr!(MENU_SWITCH_SIDEBAR_PANELS)),
-                    (format!("{m}B"), tr!(MENU_TOGGLE_BRANCHES_PANEL)),
-                    (format!("{m}W"), tr!(MENU_CLOSE_ACTIVE_TAB_DIALOG)),
-                    (
-                        format!("{m}= / {m}- / {m}0"),
-                        tr!(MENU_ZOOM_OUT_RESET_SCALE),
-                    ),
-                    (
-                        format!("{opt}{m}= / {opt}{m}- / {opt}{m}0"),
-                        tr!(MENU_INCREASE_DECREASE_RESET_CODE_FONT_SIZE),
-                    ),
-                ],
-            ),
-            (
-                tr!(MENU_GIT_WORKFLOWS),
-                vec![
-                    (format!("{m}K"), tr!(MENU_OPEN_COMMIT_PANEL)),
-                    (format!("{m}Enter"), tr!(MENU_COMMIT_COMMIT_BOX)),
-                    (format!("{shift_primary}Enter"), tr!(MENU_COMMIT_PUSH)),
-                    (
-                        format!("{m}T / {shift_primary}T"),
-                        if self.workflow_keys {
-                            tr!(WORKFLOW_KEYS_HINT)
-                        } else {
-                            tr!(MENU_PULL_FETCH)
-                        },
-                    ),
-                    (format!("{shift_primary}K"), tr!(MENU_PUSH)),
-                    (
-                        format!("{m}L"),
-                        if self.workflow_keys {
-                            tr!(WORKFLOW_LOG)
-                        } else {
-                            tr!(MENU_SEARCH_COMMIT_LOG)
-                        },
-                    ),
-                    ("F4".to_owned(), tr!(WORKFLOW_COMPARE)),
-                    (format!("{m}{opt}T"), tr!(WORKFLOW_INDEX)),
-                    (
-                        format!("{shift} / {m}Click · {shift} ↑/↓"),
-                        tr!(MENU_MULTI_SELECT_COMMITS_COMBINED_DIFF),
-                    ),
-                ],
-            ),
-            (
-                tr!(MENU_CODE_EDITOR),
-                vec![
-                    (format!("{m}S"), tr!(MENU_SAVE_ACTIVE_FILE)),
-                    (format!("{m}F / {opt}{m}F"), tr!(MENU_FIND_REPLACE_FILE)),
-                    (format!("{m}G"), tr!(MENU_GO_LINE)),
-                    ("F3".to_owned(), tr!(MENU_TOGGLE_LINE_BOOKMARK)),
-                    (format!("{m}Z / {shift_primary}Z"), tr!(MENU_UNDO_REDO)),
-                    ("Tab / ⇧Tab".to_owned(), tr!(MENU_INDENT_OUTDENT)),
-                    (
-                        format!("{shift_primary}V"),
-                        tr!(MENU_TOGGLE_MARKDOWN_SPLIT_PREVIEW),
-                    ),
-                ],
-            ),
-        ];
-
-        if self.workflow_keys {
-            use Command::*;
-            for (title, commands) in [
-                (
-                    tr!(COMMIT_WORKING_TREE),
-                    &[
-                        Stage,
-                        Unstage,
-                        Index,
-                        Show,
-                        Blame,
-                        Discard,
-                        Ignore,
-                        Rename,
-                        Delete,
-                        CopyPath,
-                        CopyRelative,
-                    ][..],
-                ),
-                (
-                    tr!(BRANCH_MENU_BRANCH),
-                    &[
-                        NewBranch, Checkout, Merge, Rebase, Reset, BranchLog, CopyBranch,
-                    ][..],
-                ),
-                (tr!(COMMON_REMOTE), &[Pull, Sync, Push, Refresh][..]),
-            ] {
-                sections.push((
-                    title,
-                    commands
-                        .iter()
-                        .map(|c| (c.hint(true).to_owned(), c.label()))
-                        .collect(),
-                ));
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(dialog_heading(tr!(COMMON_KEYBOARD_SHORTCUTS)))
-            .child(
-                div()
-                    .id("shortcuts-list")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .children(sections.into_iter().map(|(title, items)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme().link))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgb(theme().border))
-                                    .bg(rgb(theme().panel))
-                                    .p(px(6.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .children(items.into_iter().map(|(keys, desc)| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.))
-                                            .px(px(4.))
-                                            .py(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(rgb(theme().text))
-                                                    .child(desc),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(rgb(theme().card))
-                                                    .border_1()
-                                                    .border_color(rgb(theme().border))
-                                                    .font_family(crate::ui::history::mono_font())
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(theme().muted))
-                                                    .child(keys),
-                                            )
-                                    })),
-                            )
-                    })),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    text_button("shortcuts-close", tr!(COMMON_CLOSE), true).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ),
-                ),
             )
     }
 }

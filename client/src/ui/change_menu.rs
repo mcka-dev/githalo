@@ -474,6 +474,8 @@ impl DesktopView {
             let (label, hint) = action.caption();
             let shortcut = if action == Edit && cfg!(target_os = "macos") {
                 Some("⌘↓")
+            } else if action == Edit && !self.workflow_keys {
+                Some("Ctrl+↓")
             } else {
                 (!hint.is_empty() && (self.workflow_keys || action == Show)).then_some(hint)
             };
@@ -496,7 +498,8 @@ impl DesktopView {
                 items.push(ctx_item(
                     "chg-investigate",
                     tr!(WORKFLOW_INVESTIGATE),
-                    self.workflow_keys.then_some("Ctrl+Alt+Shift+L"),
+                    self.workflow_keys
+                        .then(|| super::commands::Command::Investigate.hint(true)),
                     None,
                     state.single && !state.deleted && !state.git_unavailable,
                     None,

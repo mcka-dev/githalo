@@ -1,3 +1,5 @@
+mod shortcuts;
+
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -3416,6 +3418,7 @@ impl DesktopView {
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         self.probe_spelling(cx);
+        self.shortcut_filter.update(cx, TextField::reset);
         match self.settings_section {
             SettingsSection::General => self.refresh_global_git_probe(cx),
             #[cfg(windows)]
@@ -5093,7 +5096,7 @@ impl DesktopView {
             SettingsSection::NetworkProxy => self.settings_proxy_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
-            SettingsSection::Shortcuts => self.settings_shortcuts_pane().into_any_element(),
+            SettingsSection::Shortcuts => self.settings_shortcuts_pane(cx).into_any_element(),
             SettingsSection::Diagnostics => self.settings_diagnostics_pane(cx).into_any_element(),
         };
 
@@ -5153,9 +5156,12 @@ impl DesktopView {
                             })),
                     ),
             )
+            .when(active_section == SettingsSection::Shortcuts, |pane| {
+                pane.child(self.shortcut_controls(cx))
+            })
             .child(
                 div()
-                    .id("settings-scroll-body")
+                    .id(("settings-scroll-body", active_section as usize))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -7080,35 +7086,19 @@ impl DesktopView {
                 .flex_col()
                 .gap(px(8.))
                 .child(settings_section_label(tr!(SETTINGS_PANELS_COMMIT_LOG)))
-                .child(
-                    settings_card()
-                        .child(settings_toggle_row(
-                            "start-working-tree",
-                            tr!(WORKFLOW_START),
-                            tr!(WORKFLOW_START_HINT),
-                            None,
-                            self.start_working_tree,
-                            false,
-                            cx.listener(|view, _, _, cx| {
-                                view.start_working_tree = !view.start_working_tree;
-                                view.save_preferences();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(settings_toggle_row(
-                            "workflow-keys",
-                            tr!(WORKFLOW_KEYS),
-                            tr!(WORKFLOW_KEYS_HINT),
-                            None,
-                            self.workflow_keys,
-                            true,
-                            cx.listener(|view, _, _, cx| {
-                                view.workflow_keys = !view.workflow_keys;
-                                view.save_preferences();
-                                cx.notify();
-                            }),
-                        )),
-                )
+                .child(settings_card().child(settings_toggle_row(
+                    "start-working-tree",
+                    tr!(WORKFLOW_START),
+                    tr!(WORKFLOW_START_HINT),
+                    None,
+                    self.start_working_tree,
+                    false,
+                    cx.listener(|view, _, _, cx| {
+                        view.start_working_tree = !view.start_working_tree;
+                        view.save_preferences();
+                        cx.notify();
+                    }),
+                )))
                 .child(
                     settings_card()
                         .child(
@@ -7385,132 +7375,6 @@ impl DesktopView {
                             ))
                     })),
             )
-    }
-
-    fn settings_shortcuts_pane(&self) -> Div {
-        let m = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl"
-        };
-        let shift = if cfg!(target_os = "macos") {
-            "⇧"
-        } else {
-            "Shift"
-        };
-        let opt = if cfg!(target_os = "macos") {
-            "⌥"
-        } else {
-            "Alt"
-        };
-
-        let nav_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
-            (vec![m, shift, "P"], tr!(SETTINGS_FIND_ACTION_MORE_ACTIONS)),
-            (
-                vec![m, "L"],
-                if self.workflow_keys {
-                    tr!(WORKFLOW_LOG)
-                } else {
-                    tr!(SETTINGS_FOCUS_COMMIT_LOG_SEARCH)
-                },
-            ),
-            (vec!["F4"], tr!(WORKFLOW_COMPARE)),
-            (vec!["F5"], tr!(CHANGE_REFRESH)),
-            (vec![m, opt, "T"], tr!(WORKFLOW_INDEX)),
-            (
-                vec![m, "B"],
-                tr!(SETTINGS_TOGGLE_STANDALONE_BRANCHES_COLUMN),
-            ),
-            (vec![m, "\\"], tr!(SETTINGS_TOGGLE_PRIMARY_SIDEBAR)),
-            (
-                vec![m, "=", "/", "-"],
-                tr!(SETTINGS_ZOOM_INTERFACE_OUT_0_RESET),
-            ),
-            (
-                vec![opt, m, "=", "/", "-"],
-                tr!(SETTINGS_INCREASE_DECREASE_CODE_FONT_SIZE_0_RESET),
-            ),
-            (vec!["Esc"], tr!(SETTINGS_DISMISS_DIALOG_OR_MENU)),
-        ];
-
-        let mut git_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
-            (vec![m, "K"], tr!(SETTINGS_OPEN_COMMIT_CHANGES_PANEL)),
-            (vec![m, shift, "K"], tr!(SETTINGS_PUSH_CURRENT_BRANCH)),
-            (vec!["F2"], tr!(SETTINGS_RENAME_SELECTED_BRANCH)),
-            (vec!["⌫"], tr!(SETTINGS_DELETE_SELECTED_BRANCH)),
-        ];
-        if self.workflow_keys {
-            git_shortcuts.extend([
-                (vec![m, "T"], tr!(COMMIT_STAGE_FILE)),
-                (vec![m, shift, "T"], tr!(COMMIT_UNSTAGE_FILE)),
-                (vec![opt, "PgDn"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
-                (vec![opt, "PgUp"], tr!(SETTINGS_PUSH_CURRENT_BRANCH)),
-                (vec!["F7"], tr!(COMMON_NEW_BRANCH)),
-                (vec![m, "G"], tr!(BRANCH_MENU_CHECKOUT)),
-                (vec![m, "M"], tr!(REMOTE_MERGE)),
-                (vec![m, "D"], tr!(REMOTE_REBASE)),
-                (vec![opt, "Insert"], tr!(COMMON_COPY_ABSOLUTE_PATH)),
-                (vec![opt, shift, "Insert"], tr!(COMMON_COPY_RELATIVE_PATH)),
-            ]);
-        } else {
-            git_shortcuts.extend([
-                (vec![m, "T"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
-                (vec![m, shift, "T"], tr!(SETTINGS_FETCH_REMOTE_UPDATES)),
-            ]);
-        }
-
-        let render_group = |title: &'static str, rows: Vec<(Vec<&'static str>, &'static str)>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(settings_section_label(title))
-                .child(settings_card().children(rows.into_iter().enumerate().map(
-                    |(idx, (keys, desc))| {
-                        div()
-                            .when(idx > 0, |row| {
-                                row.border_t_1().border_color(rgb(theme().border))
-                            })
-                            .px(px(14.))
-                            .py(px(8.5))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                elide(desc)
-                                    .flex_1()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme().text)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .flex_shrink_0()
-                                    .children(keys.into_iter().map(|k| {
-                                        if k == "/" {
-                                            div()
-                                                .px(px(2.))
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(theme().subtle))
-                                                .child("/")
-                                        } else {
-                                            keycap(k)
-                                        }
-                                    })),
-                            )
-                    },
-                )))
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .child(render_group(tr!(SETTINGS_NAVIGATION_VIEW), nav_shortcuts))
-            .child(render_group(tr!(SETTINGS_GIT_BRANCHES), git_shortcuts))
     }
 }
 

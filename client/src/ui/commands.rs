@@ -7,6 +7,14 @@ use std::sync::Arc;
 
 pub(super) const FILE_LOG_SHORTCUT: &str = "Ctrl+L";
 
+pub(super) fn close_repository_hint(profile: bool) -> &'static str {
+    if cfg!(windows) && profile {
+        "Ctrl+F4"
+    } else {
+        ""
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     Pull,
@@ -96,77 +104,73 @@ impl Command {
         )
     }
 
-    fn descriptor(self) -> (&'static str, Icon, &'static str) {
+    fn descriptor(self) -> (&'static str, Icon) {
         match self {
-            Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray, "Alt+PgDn"),
-            Sync => (tr!(WORKFLOW_SYNC), Icon::Refresh, "Ctrl+Y"),
-            Push => (tr!(WORKFLOW_PUSH), Icon::Upload, "Alt+PgUp"),
-            PushTo => (tr!(WORKFLOW_PUSH_TO), Icon::Upload, "Alt+Shift+PgUp"),
-            Commit => (tr!(WORKFLOW_COMMIT), Icon::Stack, "Ctrl+K"),
-            Stage => (tr!(WORKFLOW_STAGE), Icon::DiffApplyRight, "Ctrl+T"),
-            Index => (tr!(WORKFLOW_INDEX), Icon::Compare, "Ctrl+Alt+T"),
-            Unstage => (tr!(WORKFLOW_UNSTAGE), Icon::DiffApplyLeft, "Ctrl+Shift+T"),
-            Discard => (tr!(WORKFLOW_DISCARD_FILE), Icon::Rollback, "Ctrl+Z"),
-            Clean => (tr!(CLEAN_TITLE), Icon::Rollback, ""),
-            SaveStash => (tr!(WORKFLOW_STASH), Icon::Shelve, ""),
-            ApplyStash => (tr!(WORKFLOW_APPLY), Icon::Stack, ""),
-            StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::Shelve, ""),
-            Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock, FILE_LOG_SHORTCUT),
-            Blame => (tr!(WORKFLOW_BLAME), Icon::ListTree, "Ctrl+Shift+L"),
-            Investigate => (tr!(WORKFLOW_INVESTIGATE), Icon::Search, "Ctrl+Alt+Shift+L"),
-            Flow => (tr!(WORKFLOW_FLOW), Icon::Branch, ""),
-            Merge => (tr!(WORKFLOW_MERGE), Icon::Branch, "Ctrl+M"),
-            Rebase => (tr!(WORKFLOW_REBASE), Icon::Target, "Ctrl+D"),
-            Checkout => (tr!(WORKFLOW_CHECKOUT), Icon::Branch, "Ctrl+G"),
-            Reset => (tr!(WORKFLOW_RESET), Icon::Rollback, "Ctrl+R"),
-            Pick => (tr!(WORKFLOW_PICK), Icon::CherryPick, ""),
-            Revert => (tr!(WORKFLOW_REVERT), Icon::DiffRevert, ""),
-            Show => (tr!(WORKFLOW_SHOW), Icon::Compare, "F4"),
-            Open => (tr!(WORKFLOW_OPEN), Icon::File, "Enter"),
-            OpenFile => (tr!(WORKFLOW_OPEN_FILE), Icon::File, ""),
-            Reveal => (tr!(WORKFLOW_EXPLORER), Icon::Folder, ""),
-            Edit => (tr!(COMMON_EDIT), Icon::File, "Ctrl+E"),
-            SetExec => (tr!(WORKFLOW_SET_EXEC), Icon::File, ""),
-            UnsetExec => (tr!(WORKFLOW_UNSET_EXEC), Icon::File, ""),
-            Rename => (tr!(COMMON_RENAME_ACTION), Icon::File, "F2"),
-            Conflict => (tr!(WORKFLOW_CONFLICT), Icon::Compare, ""),
-            Resolve => (tr!(WORKFLOW_RESOLVE), Icon::Compare, ""),
-            Ignore => (tr!(WORKFLOW_IGNORE), Icon::EyeOff, "Ctrl+I"),
-            Assume => (tr!(WORKFLOW_ASSUME), Icon::EyeOff, ""),
-            Skip => (tr!(WORKFLOW_SKIP), Icon::EyeOff, ""),
-            Remove => (tr!(WORKFLOW_REMOVE), Icon::Minus, ""),
-            Delete => (tr!(WORKFLOW_DELETE), Icon::Close, "Delete"),
-            CopyName => (tr!(WORKFLOW_COPY_NAME), Icon::Copy, ""),
-            CopyPath => (tr!(WORKFLOW_COPY_PATH), Icon::Copy, "Alt+Insert"),
-            CopyRelative => (
-                tr!(COMMON_COPY_RELATIVE_PATH),
-                Icon::Copy,
-                "Alt+Shift+Insert",
-            ),
-            Directory => (tr!(WORKFLOW_DIRECTORY), Icon::Folder, ""),
-            Root => (tr!(WORKFLOW_ROOT), Icon::RepoBook, ""),
-            Review => (tr!(WORKFLOW_CREATE_REVIEW), Icon::Eye, ""),
-            Switch => (tr!(WORKFLOW_SWITCH_BRANCH), Icon::Branch, ""),
-            Refresh => (tr!(CHANGE_REFRESH), Icon::Refresh, "F5"),
-            NewBranch => (tr!(WORKFLOW_NEW_BRANCH), Icon::Branch, "F7"),
-            Fetch => (tr!(MENU_FETCH), Icon::Download, ""),
-            Shelve => (tr!(COMMIT_SHELVE_FILE_ACTION), Icon::Shelve, ""),
-            CopyBranch => (tr!(COMMON_COPY), Icon::Copy, "Ctrl+C"),
+            Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray),
+            Sync => (tr!(WORKFLOW_SYNC), Icon::Refresh),
+            Push => (tr!(WORKFLOW_PUSH), Icon::Upload),
+            PushTo => (tr!(WORKFLOW_PUSH_TO), Icon::Upload),
+            Commit => (tr!(WORKFLOW_COMMIT), Icon::Stack),
+            Stage => (tr!(WORKFLOW_STAGE), Icon::DiffApplyRight),
+            Index => (tr!(WORKFLOW_INDEX), Icon::Compare),
+            Unstage => (tr!(WORKFLOW_UNSTAGE), Icon::DiffApplyLeft),
+            Discard => (tr!(WORKFLOW_DISCARD_FILE), Icon::Rollback),
+            Clean => (tr!(CLEAN_TITLE), Icon::Rollback),
+            SaveStash => (tr!(WORKFLOW_STASH), Icon::Shelve),
+            ApplyStash => (tr!(WORKFLOW_APPLY), Icon::Stack),
+            StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::Shelve),
+            Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock),
+            Blame => (tr!(WORKFLOW_BLAME), Icon::ListTree),
+            Investigate => (tr!(WORKFLOW_INVESTIGATE), Icon::Search),
+            Flow => (tr!(WORKFLOW_FLOW), Icon::Branch),
+            Merge => (tr!(WORKFLOW_MERGE), Icon::Branch),
+            Rebase => (tr!(WORKFLOW_REBASE), Icon::Target),
+            Checkout => (tr!(WORKFLOW_CHECKOUT), Icon::Branch),
+            Reset => (tr!(WORKFLOW_RESET), Icon::Rollback),
+            Pick => (tr!(WORKFLOW_PICK), Icon::CherryPick),
+            Revert => (tr!(WORKFLOW_REVERT), Icon::DiffRevert),
+            Show => (tr!(WORKFLOW_SHOW), Icon::Compare),
+            Open => (tr!(WORKFLOW_OPEN), Icon::File),
+            OpenFile => (tr!(WORKFLOW_OPEN_FILE), Icon::File),
+            Reveal => (tr!(WORKFLOW_EXPLORER), Icon::Folder),
+            Edit => (tr!(COMMON_EDIT), Icon::File),
+            SetExec => (tr!(WORKFLOW_SET_EXEC), Icon::File),
+            UnsetExec => (tr!(WORKFLOW_UNSET_EXEC), Icon::File),
+            Rename => (tr!(COMMON_RENAME_ACTION), Icon::File),
+            Conflict => (tr!(WORKFLOW_CONFLICT), Icon::Compare),
+            Resolve => (tr!(WORKFLOW_RESOLVE), Icon::Compare),
+            Ignore => (tr!(WORKFLOW_IGNORE), Icon::EyeOff),
+            Assume => (tr!(WORKFLOW_ASSUME), Icon::EyeOff),
+            Skip => (tr!(WORKFLOW_SKIP), Icon::EyeOff),
+            Remove => (tr!(WORKFLOW_REMOVE), Icon::Minus),
+            Delete => (tr!(WORKFLOW_DELETE), Icon::Close),
+            CopyName => (tr!(WORKFLOW_COPY_NAME), Icon::Copy),
+            CopyPath => (tr!(WORKFLOW_COPY_PATH), Icon::Copy),
+            CopyRelative => (tr!(COMMON_COPY_RELATIVE_PATH), Icon::Copy),
+            Directory => (tr!(WORKFLOW_DIRECTORY), Icon::Folder),
+            Root => (tr!(WORKFLOW_ROOT), Icon::RepoBook),
+            Review => (tr!(WORKFLOW_CREATE_REVIEW), Icon::Eye),
+            Switch => (tr!(WORKFLOW_SWITCH_BRANCH), Icon::Branch),
+            Refresh => (tr!(CHANGE_REFRESH), Icon::Refresh),
+            NewBranch => (tr!(WORKFLOW_NEW_BRANCH), Icon::Branch),
+            Fetch => (tr!(MENU_FETCH), Icon::Download),
+            Shelve => (tr!(COMMIT_SHELVE_FILE_ACTION), Icon::Shelve),
+            CopyBranch => (tr!(COMMON_COPY), Icon::Copy),
             BranchLog => Log.descriptor(),
             HistoryLog => Log.descriptor(),
             ResetCommit => Reset.descriptor(),
-            UndoLastCommit => (tr!(WORKFLOW_UNDO_LAST_COMMIT), Icon::Rollback, "Ctrl+Alt+R"),
-            RepoSettings => (tr!(WORKFLOW_REPO_SETTINGS), Icon::Settings, "Alt+Enter"),
-            RepoLog => (tr!(WORKFLOW_LOG), Icon::HistoryClock, ""),
+            UndoLastCommit => (tr!(WORKFLOW_UNDO_LAST_COMMIT), Icon::Rollback),
+            RepoSettings => (tr!(WORKFLOW_REPO_SETTINGS), Icon::Settings),
+            RepoLog => (tr!(WORKFLOW_LOG), Icon::HistoryClock),
             BranchPush => Push.descriptor(),
             BranchPushTo => PushTo.descriptor(),
-            BranchRename => (tr!(COMMON_RENAME_ACTION), Icon::File, "F2"),
-            BranchDelete => (tr!(WORKFLOW_DELETE), Icon::Rollback, "Delete"),
-            ResetAdvanced => (tr!(WORKFLOW_RESET_ADVANCED), Icon::Rollback, "Ctrl+Shift+R"),
-            SetTracked => (tr!(WORKFLOW_SET_TRACKED), Icon::Branch, ""),
-            StopTracking => (tr!(WORKFLOW_STOP_TRACKING), Icon::Branch, ""),
-            FormatPatch => (tr!(WORKFLOW_FORMAT_PATCH), Icon::File, ""),
-            FastForward => (tr!(WORKFLOW_FAST_FORWARD), Icon::Branch, ""),
+            BranchRename => (tr!(COMMON_RENAME_ACTION), Icon::File),
+            BranchDelete => (tr!(WORKFLOW_DELETE), Icon::Rollback),
+            ResetAdvanced => (tr!(WORKFLOW_RESET_ADVANCED), Icon::Rollback),
+            SetTracked => (tr!(WORKFLOW_SET_TRACKED), Icon::Branch),
+            StopTracking => (tr!(WORKFLOW_STOP_TRACKING), Icon::Branch),
+            FormatPatch => (tr!(WORKFLOW_FORMAT_PATCH), Icon::File),
+            FastForward => (tr!(WORKFLOW_FAST_FORWARD), Icon::Branch),
         }
     }
 
@@ -198,17 +202,59 @@ impl Command {
         )
     }
 
-    pub(super) fn hint(self, profile: bool) -> &'static str {
-        if profile || matches!(self, Show | Commit | Refresh | Index | UndoLastCommit) {
-            return self.descriptor().2;
-        }
+    // Keep GPUI keystrokes and their menu labels together. Contexts live in workflow::bindings.
+    pub(super) fn shortcut(self, profile: bool) -> (&'static str, &'static str) {
         match self {
-            BranchRename | BranchDelete => self.descriptor().2,
-            Pull => "Ctrl+T",
-            Fetch => "Ctrl+Shift+T",
-            Push => "Ctrl+Shift+K",
-            _ => "",
+            Show => ("f4", "F4"),
+            Refresh => ("f5", "F5"),
+            Commit => (primary_keystroke!("k"), concat!(primary_key!(), "K")),
+            Index => ("ctrl-alt-t", "Ctrl+Alt+T"),
+            UndoLastCommit => ("ctrl-alt-r", "Ctrl+Alt+R"),
+            BranchRename => ("f2", "F2"),
+            BranchDelete => ("delete", "Delete"),
+            Pull if !profile => (primary_keystroke!("t"), concat!(primary_key!(), "T")),
+            Fetch if !profile => (
+                primary_keystroke!("shift-t"),
+                concat!(primary_key!(shift), "T"),
+            ),
+            Push if !profile => (
+                primary_keystroke!("shift-k"),
+                concat!(primary_key!(shift), "K"),
+            ),
+            CopyRelative if !profile => (primary_keystroke!("c"), concat!(primary_key!(), "C")),
+            _ if !profile => ("", ""),
+            Pull => ("alt-pagedown", "Alt+PgDn"),
+            Push | BranchPush => ("alt-pageup", "Alt+PgUp"),
+            PushTo | BranchPushTo => ("alt-shift-pageup", "Alt+Shift+PgUp"),
+            Sync => ("ctrl-y", "Ctrl+Y"),
+            RepoSettings => ("alt-enter", "Alt+Enter"),
+            NewBranch => ("f7", "F7"),
+            Open => ("enter", "Enter"),
+            Edit => ("ctrl-e", "Ctrl+E"),
+            Log | RepoLog | BranchLog | HistoryLog => ("ctrl-l", FILE_LOG_SHORTCUT),
+            Blame => ("ctrl-shift-l", "Ctrl+Shift+L"),
+            Investigate => ("ctrl-alt-shift-l", "Ctrl+Alt+Shift+L"),
+            Stage => ("ctrl-t", "Ctrl+T"),
+            Unstage => ("ctrl-shift-t", "Ctrl+Shift+T"),
+            Rename => ("f2", "F2"),
+            Ignore => ("ctrl-i", "Ctrl+I"),
+            Discard => ("ctrl-z", "Ctrl+Z"),
+            Remove => ("ctrl--", "Ctrl+-"),
+            Delete => ("delete", "Delete"),
+            CopyPath => ("alt-insert", "Alt+Insert"),
+            CopyRelative => ("alt-shift-insert", "Alt+Shift+Insert"),
+            CopyBranch => ("ctrl-c", "Ctrl+C"),
+            Checkout => ("ctrl-g", "Ctrl+G"),
+            Merge => ("ctrl-m", "Ctrl+M"),
+            Rebase => ("ctrl-d", "Ctrl+D"),
+            Reset | ResetCommit => ("ctrl-r", "Ctrl+R"),
+            ResetAdvanced => ("ctrl-shift-r", "Ctrl+Shift+R"),
+            _ => ("", ""),
         }
+    }
+
+    pub(super) fn hint(self, profile: bool) -> &'static str {
+        self.shortcut(profile).1
     }
     pub(super) fn file_operation(self) -> Option<githalo::staging::FileOperation> {
         use githalo::staging::FileOperation as Op;
@@ -833,7 +879,7 @@ impl DesktopView {
                 );
             }
             for &command in *group {
-                let (name, glyph, _) = command.descriptor();
+                let (name, glyph) = command.descriptor();
                 let enabled = context.allows(command);
                 let shortcut = command.hint(self.workflow_keys);
                 let info = if command == Sync && enabled {
@@ -864,7 +910,11 @@ impl DesktopView {
                     .px(px(6.))
                     .h_full()
                     .rounded(px(4.))
-                    .tooltip(tooltip(format!("{name}  {info}")))
+                    .tooltip(tooltip(if !shortcut.is_empty() && info != shortcut {
+                        format!("{name}  {shortcut} · {info}")
+                    } else {
+                        format!("{name}  {info}")
+                    }))
                     .child(icon_sized(
                         glyph,
                         if enabled {
@@ -1103,7 +1153,8 @@ pub(super) fn disabled_item(
             }
             .to_owned(),
         ))
-        .child(label)
+        .gap(px(12.))
+        .child(elide(label).flex_1())
         .child(div().flex_shrink_0().text_size(px(11.)).child(hint))
         .into_any_element()
 }

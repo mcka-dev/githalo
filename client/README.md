@@ -35,7 +35,11 @@ Use the **+** menu in **Repos** to add an existing worktree, clone a repository,
 | **Commit spelling on Windows** | **Preferences → Workspace & Layout** shows the availability of the English and Russian dictionaries. The book button offers corrections. **Ignore** skips a word for this draft. **Add** saves it in your local dictionary. Messages over 64 KiB can be checked manually. Spelling never blocks a commit. |
 | **Clean Working Tree** | Use **Local → Clean Working Tree** to preview removal of untracked files. The dialog offers options for ignored files and untracked directories. Review the paths before confirming removal. |
 
-On Windows, new profiles enable **File and history shortcuts**. In this profile, `Ctrl+K` opens Commit, `Ctrl+T` stages the selection, `Ctrl+Shift+T` unstages it, and `Ctrl+Alt+T` opens Index Editor. `Ctrl+L` opens Log with the current selection as context. Use **Edit → Preferences → Workspace & Layout** to change the shortcut profile or enable **Open Working Tree at startup**. The default startup view is **Log Graph**.
+On Windows, **SmartGit shortcuts** are enabled by default, including when migrating from the old `workflow_keys` setting. Under **Edit → Preferences → Shortcuts**, search by command, section or key combination. Turn off **SmartGit shortcuts** there to use Classic GitHalo. **Help → Keyboard Shortcuts** opens the same reference.
+
+With SmartGit shortcuts enabled, `Ctrl+K` opens Commit and `Ctrl+L` opens Log for the current selection. In Changed Files, `Ctrl+T` stages, `Ctrl+Shift+T` unstages and `Ctrl+Alt+T` opens Index Editor. `Ctrl+-` opens the Remove from Index confirmation in the working file list and zooms out elsewhere. Use `Alt+PgDn` to pull and `Alt+PgUp` to push.
+
+GitHalo starts in **Log Graph** by default. Choose **Open Working Tree at startup** in **Edit → Preferences → Workspace & Layout** to change the startup view.
 
 GitHalo also includes project file search and editing, cross-repository commit search, linked worktree management, and Stash and Shelf views. Push previews show the source and destination branches before you send changes.
 
