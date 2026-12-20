@@ -1,6 +1,43 @@
 ### GitHalo · en-US
 ### Keep message IDs and variable names stable. See CONTRIBUTING.md.
 
+## Git LFS
+lfs-title = LFS
+lfs-install = Install
+lfs-track = Track
+lfs-lock = Lock
+lfs-check-lock = Check lock on server
+lfs-no-lock = The server reported no lock for this file.
+lfs-unlock = Unlock
+lfs-prune = Prune
+lfs-install-info = Configure Git LFS filters for this repository and install hooks in the configured hooks directory. Existing hooks will not be overwritten by force.
+lfs-track-info = Add tracking rules to .gitattributes. Stage this file and the matching files together. Existing commits stay unchanged.
+lfs-lock-info = Request exclusive editing on the configured Git LFS server. The server must support file locking.
+lfs-unlock-info = Release your locks on the configured Git LFS server. Save and commit changes first. Other users’ locks will not be forced open.
+lfs-prune-info = Delete old local LFS objects. The preview is an estimate. Do not prune storage shared by different repositories.
+lfs-verify = Verify copies on the server before deleting, including unreachable objects
+lfs-lockable = Require a lock to edit matching files
+lfs-pattern = Tracking pattern, e.g. *.psd
+lfs-use-pattern = Extension or custom pattern
+lfs-exact = Selected files only
+lfs-invalid-pattern = Enter a file pattern relative to the repository root.
+lfs-invalid-path = Select a valid file in this working tree.
+lfs-file-unavailable = Cannot use this file with Git LFS — { $name }
+lfs-attributes-unsafe = .gitattributes must be a regular file in this repository.
+lfs-attributes-dirty = Save .gitattributes before updating its tracking rules.
+lfs-save-first = Save and commit changes before unlocking these files.
+lfs-unavailable = Git LFS is unavailable. Install Git LFS for the selected Git executable and try again. { $why }
+lfs-not-configured = Enable Git LFS with Local → LFS → Install first.
+lfs-failed = Git LFS operation failed
+lfs-installed = Git LFS is enabled for this repository.
+lfs-tracked = Tracking rules applied. Stage .gitattributes and the matching files together.
+lfs-track-failed = Completed { $done } of { $count } files before the failed batch. Review .gitattributes. { $why }
+lfs-locked = Files locked on the LFS server — { $count }
+lfs-unlocked = Files unlocked on the LFS server — { $count }
+lfs-total = Total selected files — { $count }
+lfs-lock-failed = Stopped at “{ $name }”. Completed { $done } of { $count }. { $why }
+lfs-pruned = LFS cleanup completed. { $detail }
+
 ## Submodules
 submodule-title = Submodule
 submodule-initialize = Initialize

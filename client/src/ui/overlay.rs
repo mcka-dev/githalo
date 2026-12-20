@@ -252,6 +252,7 @@ pub(super) enum Dialog {
     RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
+    Lfs(Box<super::lfs::Form>),
     Submodule(Box<super::submodule::Form>),
     RepositoryConfig(Box<super::repository_settings::Form>),
     GitPathConfig(GitPathConfigDialog),
@@ -1012,6 +1013,12 @@ impl DesktopView {
     ) {
         self.main_window = Some(window.window_handle());
         self.remember_focus(window, cx);
+        if matches!(
+            &kind,
+            MenuKind::WorkingChange(_) | MenuKind::ProjectEntry(_)
+        ) {
+            self.probe_lfs(cx);
+        }
         if !kind.is_application_menu() {
             self.check_menu_paths(&kind, cx);
         }
@@ -3431,6 +3438,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_ROLLBACK_LOCAL_CHANGES))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
+            }
+            Dialog::Lfs(form) => {
+                container = container
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(560.)))
+                    .aria_label(tr!(LFS_TITLE))
+                    .child(self.lfs_dialog(form, viewport_height, cx));
             }
             Dialog::Submodule(form) => {
                 container = container

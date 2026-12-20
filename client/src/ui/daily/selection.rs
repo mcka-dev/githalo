@@ -240,6 +240,9 @@ impl DesktopView {
             ],
             cx,
         );
+        if group.clean && self.files_ready() {
+            self.append_lfs_items(&mut items, None, cx);
+        }
         if !group.split && group.clean && self.files_ready() {
             items.push(menu_rule());
             for (id, label, state) in [

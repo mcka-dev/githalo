@@ -1,3 +1,4 @@
+use githalo::branch_ops::lfs::Operation as LfsOp;
 use githalo::submodule::Operation as ModuleOp;
 use githalo::tr;
 use githalo::tr_format;
@@ -529,6 +530,7 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_MANAGE_WORKTREES_ACTION), MenuManageWorktrees),
     ]);
+    let lfs_item = |op: LfsOp| MenuItem::action(format!("{}…", op.label()), Lfs(op));
     let local_menu = Menu::new(tr!(COMMON_LOCAL)).items([
         command(Command::Commit),
         MenuItem::separator(),
@@ -546,6 +548,16 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         command(Command::Skip),
         MenuItem::separator(),
         command(Command::UndoLastCommit),
+        MenuItem::separator(),
+        MenuItem::submenu(Menu::new(tr!(LFS_TITLE)).items([
+            lfs_item(LfsOp::Install),
+            lfs_item(LfsOp::Track),
+            MenuItem::separator(),
+            lfs_item(LfsOp::Lock),
+            lfs_item(LfsOp::Unlock),
+            MenuItem::separator(),
+            lfs_item(LfsOp::Prune),
+        ])),
         MenuItem::separator(),
         command(Command::Discard),
         command(Command::Clean),
@@ -620,6 +632,7 @@ fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
         || a.is::<MenuCreateTag>()
         || a.is::<MenuManageTags>()
         || a.is::<MenuManageRemotes>()
+        || a.is::<Lfs>()
         || a.is::<Submodule>()
         || a.is::<MenuManageWorktrees>()
         || a.is::<MenuOpenStash>()
@@ -634,9 +647,17 @@ fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
 #[action(no_json)]
 struct Submodule(ModuleOp);
 
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+struct Lfs(LfsOp);
+
 impl DesktopView {
     pub(super) fn git_menu_action_enabled(&self, action: &dyn gpui::Action) -> bool {
         git_requirement(action).met(self)
+            && action
+                .as_any()
+                .downcast_ref::<Lfs>()
+                .is_none_or(|a| self.lfs_enabled(a.0))
             && action
                 .as_any()
                 .downcast_ref::<Submodule>()
@@ -1070,6 +1091,11 @@ impl DesktopView {
                 && let Some(target) = view.active_worktree().cloned()
             {
                 view.open_tags_dialog(target, None, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|view, action: &Lfs, window, cx| {
+            if view.overlay.is_none() && view.git_menu_action_enabled(action) {
+                view.open_lfs(action.0, None, window, cx);
             }
         }))
         .on_action(cx.listener(|view, action: &Submodule, window, cx| {

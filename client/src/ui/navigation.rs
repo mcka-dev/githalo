@@ -102,15 +102,49 @@ impl DesktopView {
         }
         self.refresh_app_menus(cx);
     }
+    // Includes the splitter so the graph and file viewer get the same remaining width.
     pub(super) fn task_width(&self, available: Pixels) -> Pixels {
         if self.repo_view_panel() == Panel::Repositories {
             return px(0.);
         }
         let scale = self.ui_scale as f32 / 100.;
-        (available * 0.265)
+        let default = (available * 0.265)
             .clamp(px(224. * scale), px(312. * scale))
-            .min(available * 0.44)
+            .min(available * 0.44);
+        if self.repo_view_panel() == Panel::ProjectFiles {
+            let width = self.files_sidebar_width.unwrap_or(default);
+            (self.clamp_files_sidebar_width(width, available) + SPLITTER_THICKNESS).min(available)
+        } else {
+            default
+        }
     }
+
+    pub(super) fn clamp_files_sidebar_width(&self, width: Pixels, project: Pixels) -> Pixels {
+        let scale = self.ui_scale as f32 / 100.;
+        let space = (project - SPLITTER_THICKNESS).max(px(0.));
+        let min = px(180. * scale).min(space * 0.44);
+        let max = (space - px(320. * scale)).min(space * 0.60).max(min);
+        width.clamp(min, max)
+    }
+
+    fn files_sidebar_splitter(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        vertical_splitter("files-sidebar-splitter", tr!(NAV_FILES)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                if event.click_count >= 2 {
+                    view.files_sidebar_drag = None;
+                    if view.files_sidebar_width.take().is_some() {
+                        view.save_preferences();
+                        cx.notify();
+                    }
+                } else {
+                    view.files_sidebar_drag = Some((event.position.x, width));
+                }
+                cx.stop_propagation();
+            }),
+        )
+    }
+
     pub(super) fn navigation(
         &mut self,
         viewport: Pixels,
@@ -192,7 +226,15 @@ impl DesktopView {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(task > px(0.), |row| row.child(self.task_sidebar(task, cx)))
+                    .when(task > px(0.), |row| {
+                        if self.repo_view_panel() == Panel::ProjectFiles {
+                            let width = (task - SPLITTER_THICKNESS).max(px(0.));
+                            row.child(self.task_sidebar(width, cx))
+                                .child(self.files_sidebar_splitter(width, cx))
+                        } else {
+                            row.child(self.task_sidebar(task, cx))
+                        }
+                    })
                     .child(self.history(available, h, cx))
             });
         } else {

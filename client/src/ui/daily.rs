@@ -3767,6 +3767,7 @@ impl DesktopView {
                 let path = path.clone();
                 self.submodule_menu(&path, &mut items, cx);
                 items.extend(self.workflow_items(super::commands::FILE_MENU, cx));
+                self.append_lfs_items(&mut items, Some(&path), cx);
                 items.push(menu_rule());
                 items.extend(self.workflow_items(&[&[super::commands::Command::Shelve]], cx));
                 if !self.commit_staging_view

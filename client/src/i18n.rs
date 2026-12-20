@@ -548,6 +548,7 @@ pub struct AppPreferences {
     pub open_tabs: Vec<i64>,
     pub repo_sidebar_visible: bool,
     pub repo_sidebar_width: Option<u16>,
+    pub files_sidebar_width: Option<u16>,
     pub window_placements: BTreeMap<WindowKind, WindowPlacement>,
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
@@ -662,6 +663,7 @@ impl Default for AppPreferences {
             open_tabs: Vec::new(),
             repo_sidebar_visible: true,
             repo_sidebar_width: None,
+            files_sidebar_width: None,
             window_placements: BTreeMap::new(),
             branch_pane_width: 260,
             branch_pane_height: 302,
@@ -900,6 +902,9 @@ impl AppPreferences {
                 "repo_sidebar_visible" => prefs.repo_sidebar_visible = parse_bool(value),
                 "repo_sidebar_width" => {
                     prefs.repo_sidebar_width = value.parse().ok().filter(|&width| width > 0);
+                }
+                "files_sidebar_width" => {
+                    prefs.files_sidebar_width = value.parse().ok().filter(|&width| width > 0);
                 }
                 "window_placement" => {
                     if let Some((kind, value)) = value.split_once('|')
@@ -1150,6 +1155,9 @@ impl AppPreferences {
         }
         if let Some(width) = self.repo_sidebar_width {
             content.push_str(&format!("repo_sidebar_width={width}\n"));
+        }
+        if let Some(width) = self.files_sidebar_width {
+            content.push_str(&format!("files_sidebar_width={width}\n"));
         }
         for (kind, placement) in &self.window_placements {
             content.push_str(&format!("window_placement={}|{placement}\n", kind.key()));
@@ -1488,6 +1496,7 @@ mod tests {
             open_tabs: vec![8, 12],
             repo_sidebar_visible: false,
             repo_sidebar_width: Some(350),
+            files_sidebar_width: Some(320),
             window_placements: BTreeMap::from([(
                 WindowKind::LogGraph,
                 WindowPlacement {

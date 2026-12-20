@@ -57,6 +57,7 @@ mod graph;
 mod history;
 mod image_diff;
 mod index_editor;
+mod lfs;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod local;
@@ -417,6 +418,7 @@ pub struct DesktopView {
     cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
+    lfs_status: Option<lfs::Status>,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     #[cfg(windows)]
@@ -459,6 +461,8 @@ pub struct DesktopView {
     remote_details_expanded: bool,
     sidebar_width: Option<Pixels>,
     sidebar_drag: Option<(Pixels, Pixels)>,
+    files_sidebar_width: Option<Pixels>,
+    files_sidebar_drag: Option<(Pixels, Pixels)>,
     preferred_group: Option<Option<GroupId>>,
     log_scroll: UniformListScrollHandle,
     change_scroll: UniformListScrollHandle,
@@ -900,6 +904,7 @@ impl DesktopView {
             cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
+            lfs_status: None,
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
             #[cfg(windows)]
@@ -944,6 +949,8 @@ impl DesktopView {
             remote_details_expanded: false,
             sidebar_width: prefs.repo_sidebar_width.map(|width| px(f32::from(width))),
             sidebar_drag: None,
+            files_sidebar_width: prefs.files_sidebar_width.map(|width| px(f32::from(width))),
+            files_sidebar_drag: None,
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
             change_scroll: UniformListScrollHandle::new(),
@@ -1234,6 +1241,9 @@ impl DesktopView {
             repo_sidebar_visible: self.sidebar_visible,
             repo_sidebar_width: self
                 .sidebar_width
+                .map(|width| f32::from(width).round() as u16),
+            files_sidebar_width: self
+                .files_sidebar_width
                 .map(|width| f32::from(width).round() as u16),
             window_placements: self.window_placements.clone(),
             branch_pane_width: self
@@ -3683,6 +3693,7 @@ impl DesktopView {
     fn finish_panel_resizes(&mut self, cx: &mut Context<Self>) {
         let resized = [
             self.sidebar_drag.take().is_some(),
+            self.files_sidebar_drag.take().is_some(),
             self.branches_ui.drag.take().is_some(),
             self.branches_drawer_drag.take().is_some(),
             self.working_files_drag.take().is_some(),
@@ -4274,6 +4285,12 @@ impl Render for DesktopView {
                         let requested = width + event.position.x - origin;
                         view.sidebar_width =
                             Some(view.clamp_sidebar_width(requested, window.viewport_size().width));
+                        cx.notify();
+                    } else if let Some((origin, width)) = view.files_sidebar_drag {
+                        let project = view.main_content_width(window.viewport_size().width);
+                        let requested = width + event.position.x - origin;
+                        view.files_sidebar_width =
+                            Some(view.clamp_files_sidebar_width(requested, project));
                         cx.notify();
                     } else if let Some((origin, width)) = view.branches_ui.drag {
                         view.branches_ui.width = Some(width + event.position.x - origin);

@@ -15,6 +15,7 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 pub mod flow;
+pub mod lfs;
 mod remote;
 
 pub use remote::{

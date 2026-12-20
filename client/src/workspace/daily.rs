@@ -31,6 +31,10 @@ pub enum DailyAction {
         operation: staging::FileOperation,
         message: String,
     },
+    Lfs {
+        preview: Arc<crate::branch_ops::lfs::Preview>,
+        options: crate::branch_ops::lfs::Options,
+    },
     Submodule {
         snapshot: Arc<BranchSnapshot>,
         request: crate::submodule::Request,
@@ -782,6 +786,19 @@ impl Workspace {
                 } else {
                     self.write_index(target, execute);
                 }
+            }
+            DailyAction::Lfs { preview, options } => {
+                if self.active_target() != Some(preview.target()) {
+                    return;
+                }
+                self.write_with_progress(
+                    preview.target().clone(),
+                    WriteKind::Other,
+                    format!("LFS · {}", preview.operation.label()),
+                    move |mut progress| {
+                        preview.execute(options, &mut progress).map(Effect::Changed)
+                    },
+                );
             }
             DailyAction::Submodule { snapshot, request } => {
                 if self.active_target() != Some(snapshot.worktree()) {

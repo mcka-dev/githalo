@@ -249,6 +249,9 @@ impl DesktopView {
             .get_menus()
             .and_then(|menus| menus.into_iter().nth(section))
         {
+            if menu.name == tr!(COMMON_LOCAL) {
+                self.probe_lfs(cx);
+            }
             self.open_menu(
                 MenuKind::Application {
                     section,
