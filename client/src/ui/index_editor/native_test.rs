@@ -272,6 +272,9 @@ fn native_workflow_round_trip() {
                                                 assert_eq!(v.branches_ui.selected_key.as_deref(), Some(local));
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/heads/test"));
+                                                assert!(!v.log_has_worktree(cx));
+                                                v.select_log_worktree(cx);
+                                                assert!(!v.graph_worktree);
                                                 assert!(!v.workspace.writing(v.active_worktree().unwrap().id));
                                                 if v.selected_branch_menu().is_none() {
                                                     return false;
@@ -329,8 +332,13 @@ fn native_workflow_round_trip() {
                                                 v.test_branch_click("ref:refs/heads/test", 1, w, cx);
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert_eq!(v.workspace.selected_commit.as_ref(), Some(&original));
+                                                v.dispatch(Action::SetBranchFilter(Some("HEAD".into())), cx);
+                                                assert!(v.log_has_worktree(cx));
                                             }
                                             7 => {
+                                                if v.workspace.history_loading {
+                                                    return false;
+                                                }
                                                 let bounds = v.log_scroll.0.borrow().base_handle.bounds();
                                                 assert!(bounds.size.height > px(0.));
                                                 graph_bounds = Some(bounds);
@@ -370,13 +378,19 @@ fn native_workflow_round_trip() {
                                                 assert_eq!(v.log_scroll.0.borrow().base_handle.bounds().origin, graph_bounds.unwrap().origin);
                                                 v.close_diff(cx);
                                                 v.branches_click_mode = githalo::i18n::BranchClickMode::Filter;
-                                                v.show_repo_view(Panel::Commit, cx);
+                                                v.select_log_worktree(cx);
+                                                assert!(v.log_worktree_selected());
+                                                v.dispatch(Action::SetBranchFilter(Some("refs/heads/test".into())), cx);
+                                                assert!(!v.log_has_worktree(cx));
+                                                assert!(!v.working_patch_open());
+                                                assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 let remote = "ref:refs/remotes/sample/topic";
                                                 v.test_branch_click(remote, 1, w, cx);
                                                 assert!(v.overlay.is_none());
                                                 assert_eq!(v.branches_ui.selected_key.as_deref(), Some(remote));
                                                 assert_eq!(v.workspace.panel, Panel::Repositories);
                                                 assert_eq!(v.workspace.branch_filter.as_deref(), Some("refs/remotes/sample/topic"));
+                                                assert!(!v.log_has_worktree(cx));
                                                 v.test_branch_click(remote, 2, w, cx);
                                                 let Some(Overlay::Dialog(Dialog::CheckoutRemote(form))) = &v.overlay else {
                                                     panic!("Expected remote checkout dialog");
@@ -401,6 +415,7 @@ fn native_workflow_round_trip() {
                                                     return false;
                                                 }
                                                 assert!(!v.branch_command_available(Cmd::Checkout));
+                                                assert!(v.log_has_worktree(cx));
                                                 v.show_repo_view(Panel::Commit, cx);
                                                 v.working_focus.focus(w, cx);
                                             }

@@ -1,4 +1,4 @@
-use super::browse_cache::{DetailKey, Details, Page};
+use super::browse_cache::{DetailKey, Details, Page, TipSelection};
 use super::*;
 use crate::project_files::{EditorFile, FileVersion, ProjectFileSave};
 use crate::tr;
@@ -171,7 +171,7 @@ impl Workspace {
         }
         self.dispatch(Action::ShowPanel(Panel::Repositories));
         self.browse.wanted = selected;
-        self.browse.restored_tip = None;
+        self.browse.tip_selection = None;
         self.branch_filter = filter;
         self.history_limit = limit.max(history::RECENT_LIMIT);
         self.load_history();
@@ -234,7 +234,7 @@ impl Workspace {
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.missing_changes_parent = None;
-        self.browse.restored_tip = None;
+        self.browse.tip_selection = None;
         self.branch_filter = filter;
         self.browse.wanted = selected;
         self.history_limit = limit.max(history::RECENT_LIMIT);
@@ -341,7 +341,7 @@ impl Workspace {
         }
         self.select_commit(&selected);
         if selected == tip {
-            self.browse.restored_tip = Some(tip);
+            self.browse.tip_selection = Some(TipSelection::RestoredHead(tip));
         }
     }
 
@@ -380,10 +380,14 @@ impl Workspace {
         let Some(target) = self.browse_target() else {
             return;
         };
-        let follow_tip = self.browse.restored_tip.take().is_some_and(|tip| {
-            self.branch_filter.as_deref() == Some("HEAD")
-                && page.commits.first().is_some_and(|commit| commit.oid != tip)
-        });
+        let follow_tip = match self.browse.tip_selection.take() {
+            Some(TipSelection::FilterChanged) => true,
+            Some(TipSelection::RestoredHead(tip)) => {
+                self.branch_filter.as_deref() == Some("HEAD")
+                    && page.commits.first().is_some_and(|commit| commit.oid != tip)
+            }
+            None => false,
+        };
         self.browse.invalidate_refs(&target);
         self.browse
             .store_page(target.clone(), self.branch_filter.clone(), &page);
@@ -486,7 +490,7 @@ impl Workspace {
             .map(str::to_owned)
             .or_else(|| next_primary.clone());
         let same_selection = self.selected_commits == ordered;
-        self.browse.restored_tip = None;
+        self.browse.tip_selection = None;
         self.selected_commit = next_primary;
         self.selection_anchor = next_anchor;
         if same_selection && (self.details_ready || self.changes_loading) {

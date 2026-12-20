@@ -170,7 +170,7 @@ impl DesktopView {
             return;
         };
         if self.workspace.panel != Panel::Commit {
-            let graph = self.workspace.panel == Panel::Repositories;
+            let graph = self.log_has_worktree(cx);
             self.dispatch(Action::ShowPanel(Panel::Commit), cx);
             self.graph_worktree = graph;
         }

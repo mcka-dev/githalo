@@ -1362,6 +1362,11 @@ impl Workspace {
             Action::SetBranchFilter(filter) => {
                 if self.branch_filter != filter {
                     self.browse.wanted = None;
+                    // A shared ancestor may still be selected behind the Working Tree.
+                    self.browse.tip_selection = filter
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("refs/") && !r.contains('\n'))
+                        .then_some(browse_cache::TipSelection::FilterChanged);
                     self.branch_filter = filter;
                     self.history_limit = crate::history::RECENT_LIMIT;
                     self.load_history();

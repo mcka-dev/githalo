@@ -163,6 +163,11 @@ impl PatchCache {
     }
 }
 
+pub(super) enum TipSelection {
+    FilterChanged,
+    RestoredHead(String),
+}
+
 #[derive(Default)]
 pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
@@ -175,7 +180,7 @@ pub(super) struct BrowseCache {
     pub patches: PatchCache,
     pub pending_patch: Option<PatchKey>,
     pub prefetching: bool,
-    pub restored_tip: Option<String>,
+    pub tip_selection: Option<TipSelection>,
 }
 
 impl BrowseCache {

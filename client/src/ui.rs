@@ -647,6 +647,9 @@ impl DesktopView {
         let search =
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
+            if view.log_worktree_selected() && !view.log_has_worktree(cx) {
+                view.show_working_patch(false, cx);
+            }
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
         })
@@ -2468,17 +2471,27 @@ impl DesktopView {
             return;
         }
         if let Action::ShowPanel(panel) = &action {
-            self.active_diff_patch = None;
-            self.graph_worktree = false;
-            self.set_hovered_hint(None, cx);
-            self.dismiss_group_inspection(cx);
-            self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
-            self.compact_history_details = false;
-            self.daily_ui.compact_composer_open = false;
+            self.reset_panel_state(*panel, cx);
+        }
+        if let Action::SetBranchFilter(filter) = &action
+            && self.workspace.branch_filter != *filter
+        {
+            self.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         }
         self.workspace.dispatch(action);
         self.sync_after_dispatch(cx);
     }
+
+    fn reset_panel_state(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.active_diff_patch = None;
+        self.graph_worktree = false;
+        self.set_hovered_hint(None, cx);
+        self.dismiss_group_inspection(cx);
+        self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
+        self.compact_history_details = false;
+        self.daily_ui.compact_composer_open = false;
+    }
+
     fn sync_after_dispatch(&mut self, cx: &mut Context<Self>) {
         self.sync_history_view(cx);
         self.sync_branches_panel(None, cx);
@@ -2600,6 +2613,13 @@ impl DesktopView {
     }
 
     fn sync_history_view(&mut self, cx: &mut Context<Self>) {
+        // A scope change or an external checkout can hide the selected Working Tree.
+        if self.log_worktree_selected() && !self.log_scope_includes_worktree() {
+            self.reset_panel_state(Panel::Repositories, cx);
+            self.workspace
+                .dispatch(Action::ShowPanel(Panel::Repositories));
+            self.refresh_app_menus(cx);
+        }
         self.history_details
             .sync_log(&self.workspace, &mut self.log_scroll);
         let (selection, job) = self.history_details.update_async(&self.workspace, cx);

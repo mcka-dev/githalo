@@ -761,12 +761,36 @@ impl DesktopView {
         self.graph_worktree && self.working_patch_open()
     }
 
+    fn log_worktree_branch(&self) -> Option<&str> {
+        if let Some(snapshot) = self
+            .workspace
+            .daily
+            .branches
+            .as_deref()
+            .filter(|s| Some(s.worktree()) == self.workspace.active_target())
+        {
+            return snapshot.branch_ref()?.to_str()?.strip_prefix("refs/heads/");
+        }
+        self.workspace.active_branch()
+    }
+
+    pub(super) fn log_scope_includes_worktree(&self) -> bool {
+        filter_includes_worktree(
+            self.workspace.branch_filter.as_deref(),
+            self.log_worktree_branch(),
+        )
+    }
+
     pub(super) fn log_has_worktree(&self, cx: &App) -> bool {
         self.repo_view_panel() == super::Panel::Repositories
             && self.search.read(cx).text().trim().is_empty()
+            && self.log_scope_includes_worktree()
     }
 
     pub(super) fn select_log_worktree(&mut self, cx: &mut Context<Self>) {
+        if !self.log_has_worktree(cx) {
+            return;
+        }
         if !self.log_worktree_selected() {
             self.show_repo_view(super::Panel::Commit, cx);
             self.graph_worktree = true;
@@ -1234,10 +1258,11 @@ impl DesktopView {
         let count = self.sidebar_badge_counts().commit_files;
         let selected = self.log_worktree_selected();
         let label = tr_format!(LogWorkingTreeChanged, count);
+        let branch = self.log_worktree_branch().unwrap_or("HEAD");
         log_entry()
             .id("log-working-tree")
             .role(Role::ListItem)
-            .aria_label(label.clone())
+            .aria_label(format!("{label} · {branch}"))
             .aria_selected(selected)
             .tab_index(0)
             .relative()
@@ -1248,6 +1273,7 @@ impl DesktopView {
             .font_weight(FontWeight::SEMIBOLD)
             .child(graph::working_tree_cell(graph, width, count > 0))
             .child(elide(label))
+            .child(head_pill(branch))
     }
 
     fn resolve_selected_commits(&self) -> Vec<&Commit> {
@@ -3714,6 +3740,16 @@ pub(super) fn visible_commit_range(visible: &[usize], anchor: usize, target: usi
     &visible[start..end]
 }
 
+fn filter_includes_worktree(filter: Option<&str>, branch: Option<&str>) -> bool {
+    // A tag or another branch can point at HEAD without being checked out.
+    filter.is_none_or(|refs| {
+        refs.lines().any(|reference| {
+            reference == "HEAD"
+                || branch.is_some_and(|name| reference.strip_prefix("refs/heads/") == Some(name))
+        })
+    })
+}
+
 pub(super) fn next_log_commit(
     current: Option<usize>,
     count: usize,
@@ -4226,19 +4262,23 @@ fn middle_truncate_branch(name: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
+fn head_pill(name: &str) -> Div {
+    pill(
+        format!("● {}", middle_truncate_branch(name, 24)),
+        theme().brand_bg,
+        theme().brand_border,
+        theme().brand_text,
+    )
+    .font_weight(FontWeight::MEDIUM)
+    .max_w(px(210.))
+    .truncate()
+}
+
 /// Compact ref badge for single-line commit log rows: middle-truncates long names so the
 /// distinguishing trailing part stays visible without starving the commit subject.
 pub(super) fn ref_pill_compact(reference: &CommitRef) -> Div {
     match reference.kind {
-        CommitRefKind::Head => pill(
-            format!("● {}", middle_truncate_branch(&reference.name, 24)),
-            theme().brand_bg,
-            theme().brand_border,
-            theme().brand_text,
-        )
-        .font_weight(FontWeight::MEDIUM)
-        .max_w(px(210.))
-        .truncate(),
+        CommitRefKind::Head => head_pill(&reference.name),
         CommitRefKind::LocalBranch => pill(
             middle_truncate_branch(&reference.name, 24),
             theme().accent_bg,
@@ -9377,6 +9417,33 @@ mod tests {
         commit.oid = "d".repeat(40);
         assert!(click.commit(&[commit]).is_none());
         assert!(click.commit(&[]).is_none());
+    }
+
+    #[test]
+    fn working_tree_follows_explicit_head_or_checked_out_local_ref_only() {
+        let branch = Some("feature/test2");
+        for filter in [
+            None,
+            Some("HEAD"),
+            Some("refs/heads/feature/test2"),
+            Some("refs/heads/main\nrefs/heads/feature/test2"),
+            Some("HEAD\nrefs/tags/release"),
+        ] {
+            assert!(filter_includes_worktree(filter, branch), "{filter:?}");
+        }
+        for filter in [
+            "refs/heads/test2",
+            "refs/heads/feature/test",
+            "refs/heads/feature/Test2",
+            "refs/remotes/origin/feature/test2",
+            "refs/tags/feature/test2",
+            "refs/heads/main\nrefs/heads/develop",
+        ] {
+            assert!(!filter_includes_worktree(Some(filter), branch), "{filter}");
+        }
+        assert!(filter_includes_worktree(Some("HEAD"), None));
+        assert!(filter_includes_worktree(None, None));
+        assert!(!filter_includes_worktree(Some("refs/heads/main"), None));
     }
 
     #[test]

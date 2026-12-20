@@ -532,6 +532,34 @@ fn warm_history_navigation_is_immediate_and_scoped_to_the_worktree() {
 }
 
 #[test]
+fn branch_filter_selects_tip_once_without_switching_or_staging() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "changes", "local");
+    git(&repo, &["branch", "feature/test2"]);
+    fs::write(repo.join(MAIN_FILE), "pending change\n").unwrap();
+    let before = git(&repo, &["status", "--porcelain"]);
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("load history", settled);
+    h.workspace.dispatch(Action::SelectCommit(BASE.into()));
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    h.workspace.dispatch(Action::SetBranchFilter(Some(
+        "refs/heads/feature/test2".into(),
+    )));
+    h.wait("show the filtered tip", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "local");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), before);
+
+    h.workspace
+        .dispatch(Action::SetBranchFilter(Some("refs/heads/local".into())));
+    h.workspace.dispatch(Action::SelectCommit(BASE.into()));
+    h.wait("keep a newer explicit selection", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+}
+
+#[test]
 fn pending_history_reads_cannot_replace_a_later_cached_selection() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
