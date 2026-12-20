@@ -249,87 +249,6 @@ impl DesktopView {
     }
 
     #[cfg(windows)]
-    pub(super) fn application_submenu(&self) -> Option<&overlay::ApplicationSubmenu> {
-        match &self.overlay {
-            Some(Overlay::Menu {
-                kind: MenuKind::Application { submenu, .. },
-                ..
-            }) => submenu.as_ref(),
-            _ => None,
-        }
-    }
-
-    #[cfg(windows)]
-    fn open_application_submenu(
-        &mut self,
-        section: usize,
-        entry: usize,
-        anchor: gpui::Bounds<Pixels>,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_application_section() != Some(section) {
-            return;
-        }
-        let already_open = self
-            .application_submenu()
-            .is_some_and(|submenu| submenu.entry == entry);
-        if !already_open {
-            self.close_application_submenu(window, cx);
-        }
-        let Some(Overlay::Menu {
-            kind: MenuKind::Application { submenu, .. },
-            ..
-        }) = &mut self.overlay
-        else {
-            return;
-        };
-        let submenu = submenu.get_or_insert_with(|| overlay::ApplicationSubmenu {
-            entry,
-            anchor,
-            focus: cx.focus_handle(),
-            trigger_focus: None,
-        });
-        let moved = submenu.anchor != anchor;
-        submenu.anchor = anchor;
-        if focus && !submenu.focus.contains_focused(window, cx) {
-            submenu.trigger_focus = window.focused(cx);
-            submenu.focus.focus(window, cx);
-        }
-        if !already_open || moved {
-            cx.notify();
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn close_application_submenu(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(Overlay::Menu {
-            kind: MenuKind::Application { submenu, .. },
-            ..
-        }) = &mut self.overlay
-        else {
-            return false;
-        };
-        let Some(submenu) = submenu.take() else {
-            return false;
-        };
-        if submenu.focus.contains_focused(window, cx) {
-            submenu
-                .trigger_focus
-                .as_ref()
-                .unwrap_or(&self.overlay_focus)
-                .focus(window, cx);
-        }
-        cx.notify();
-        true
-    }
-
-    #[cfg(windows)]
     pub(super) fn step_main_menu(&self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
         let count = self.menu_titles.borrow().len();
         if let Some(section) = self.active_application_section().filter(|&i| i < count) {
@@ -634,9 +553,9 @@ impl DesktopView {
 #[cfg(windows)]
 pub(super) fn application_items(
     view: &DesktopView,
-    section: Option<usize>,
+    parent_menu: bool,
     menu: &gpui::Menu,
-    active_submenu: Option<usize>,
+    active_submenu: Option<overlay::SubmenuEntry>,
     cx: &mut Context<DesktopView>,
 ) -> Vec<AnyElement> {
     use gpui::MenuItem::*;
@@ -647,11 +566,12 @@ pub(super) fn application_items(
             let id = ("app-command", i);
             match item {
                 Separator => Some(overlay::menu_rule()),
-                Submenu(child) if !child.disabled => Some(application_submenu_item(
-                    section?,
-                    i,
+                Submenu(child) if parent_menu && !child.disabled => Some(view.submenu_item(
+                    id,
                     child.name.clone(),
-                    active_submenu == Some(i),
+                    overlay::SubmenuEntry::Application(i),
+                    active_submenu,
+                    "",
                     cx,
                 )),
                 Action {
@@ -663,6 +583,19 @@ pub(super) fn application_items(
                 } => {
                     let label = name.clone();
                     if let Some(cmd) = action.as_any().downcast_ref::<Invoke>() {
+                        if parent_menu
+                            && cmd.0 == Command::RepoSettings
+                            && let Some(id) = view.workspace.selected
+                        {
+                            return Some(view.submenu_item(
+                                ("app-command", i),
+                                label,
+                                overlay::SubmenuEntry::RepositorySettings(id),
+                                active_submenu,
+                                cmd.0.hint(view.workflow_keys),
+                                cx,
+                            ));
+                        }
                         return Some(view.application_command(label, cmd.0, cx));
                     }
                     let hint = app_menu::shortcut_hint(action.as_ref(), view.workflow_keys);
@@ -689,67 +622,6 @@ pub(super) fn application_items(
             }
         })
         .collect()
-}
-
-#[cfg(windows)]
-fn application_submenu_item(
-    section: usize,
-    entry: usize,
-    title: gpui::SharedString,
-    expanded: bool,
-    cx: &mut Context<DesktopView>,
-) -> AnyElement {
-    let bounds = Rc::new(std::cell::Cell::new(None));
-    let open = Rc::new({
-        let bounds = bounds.clone();
-        move |view: &mut DesktopView, focus, window: &mut Window, cx: &mut Context<DesktopView>| {
-            if let Some(bounds) = bounds.get() {
-                view.open_application_submenu(section, entry, bounds, focus, window, cx);
-            }
-        }
-    });
-    let hover = open.clone();
-    let keyboard = open.clone();
-    div()
-        .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
-        .child(
-            overlay::menu_row(false)
-                .id(("app-command", entry))
-                .role(Role::MenuItem)
-                .aria_label(title.clone())
-                .aria_expanded(expanded)
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(14.))
-                .min_h(px(27.))
-                .py(px(4.))
-                .rounded(px(4.))
-                .when(expanded, |row| row.bg(rgb(theme().active)))
-                .button_feedback()
-                .focus_visible(|row| row.bg(rgb(theme().active)))
-                .child(elide(title).flex_1())
-                .child(icon(Icon::ChevronRight, theme().subtle))
-                .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
-                    if *hovered {
-                        hover(view, false, window, cx);
-                    }
-                }))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    open(view, true, window, cx);
-                    cx.stop_propagation();
-                }))
-                .on_key_down(
-                    cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "right" {
-                            keyboard(view, true, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }),
-                ),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

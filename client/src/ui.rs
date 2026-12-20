@@ -4096,8 +4096,7 @@ impl Render for DesktopView {
                 if view.dismiss_cross_flyout(window, cx) {
                     return;
                 }
-                #[cfg(windows)]
-                if view.close_application_submenu(window, cx) {
+                if view.close_submenu(window, cx) {
                     return;
                 }
                 if view.popup_menu_visible {

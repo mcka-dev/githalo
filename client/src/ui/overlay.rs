@@ -69,7 +69,7 @@ pub(super) enum MenuKind {
     Application {
         section: usize,
         menu: Rc<gpui::Menu>,
-        submenu: Option<ApplicationSubmenu>,
+        submenu: Option<MenuSubmenu>,
     },
     #[cfg(windows)]
     Spelling(Rc<super::spelling::Report>),
@@ -125,6 +125,7 @@ pub(super) enum MenuKind {
         id: WorktreeId,
         group: Option<GroupId>,
         nested_parent: Option<WorktreeId>,
+        submenu: Option<MenuSubmenu>,
     },
     Membership {
         id: WorktreeId,
@@ -132,13 +133,26 @@ pub(super) enum MenuKind {
     },
 }
 
-#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmenuEntry {
+    #[cfg(windows)]
+    Application(usize),
+    RepositorySettings(WorktreeId),
+}
+
 #[derive(Clone)]
-pub(super) struct ApplicationSubmenu {
-    pub(super) entry: usize,
-    pub(super) anchor: Bounds<Pixels>,
-    pub(super) focus: FocusHandle,
-    pub(super) trigger_focus: Option<FocusHandle>,
+pub(super) struct MenuSubmenu {
+    entry: SubmenuEntry,
+    anchor: Bounds<Pixels>,
+    focus: FocusHandle,
+    trigger_focus: Option<FocusHandle>,
+    opens_left: Rc<std::cell::Cell<bool>>,
+    pending: Option<Rc<PendingSubmenu>>,
+}
+
+struct PendingSubmenu {
+    target: Option<SubmenuEntry>,
+    _timer: gpui::Task<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +282,28 @@ pub(super) enum Dialog {
 }
 
 impl MenuKind {
+    fn supports_submenus(&self) -> bool {
+        matches!(self, Self::Repository { .. }) || self.is_application_menu()
+    }
+
+    fn submenu(&self) -> Option<&MenuSubmenu> {
+        match self {
+            #[cfg(windows)]
+            Self::Application { submenu, .. } => submenu.as_ref(),
+            Self::Repository { submenu, .. } => submenu.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn submenu_slot(&mut self) -> Option<&mut Option<MenuSubmenu>> {
+        match self {
+            #[cfg(windows)]
+            Self::Application { submenu, .. } => Some(submenu),
+            Self::Repository { submenu, .. } => Some(submenu),
+            _ => None,
+        }
+    }
+
     fn is_application_menu(&self) -> bool {
         #[cfg(windows)]
         {
@@ -1264,14 +1300,150 @@ impl DesktopView {
         }
     }
 
+    fn active_submenu(&self) -> Option<&MenuSubmenu> {
+        match &self.overlay {
+            Some(Overlay::Menu { kind, .. }) => kind.submenu(),
+            _ => None,
+        }
+    }
+
+    fn active_submenu_mut(&mut self) -> Option<&mut MenuSubmenu> {
+        let Overlay::Menu { kind, .. } = self.overlay.as_mut()? else {
+            return None;
+        };
+        kind.submenu_slot()?.as_mut()
+    }
+
+    fn hover_menu_row(
+        &mut self,
+        next: Option<(SubmenuEntry, Bounds<Pixels>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(submenu) = self.active_submenu_mut() else {
+            if let Some((entry, bounds)) = next {
+                self.open_submenu(entry, bounds, false, window, cx);
+            }
+            return;
+        };
+        let pos = window.mouse_position();
+        let anchor = submenu.anchor;
+        // The panel padding between the row and its flyout belongs to the crossing.
+        let opens_left = submenu.opens_left.get();
+        let crossing = if opens_left {
+            pos.x <= anchor.left()
+        } else {
+            pos.x >= anchor.right()
+        };
+        if crossing || anchor.contains(&pos) {
+            submenu.pending = None;
+            return;
+        }
+        let target = next.map(|(entry, _)| entry);
+        if submenu.pending.as_ref().is_some_and(|p| p.target == target) {
+            return;
+        }
+
+        // Allow diagonal travel over neighboring items, including other submenu triggers.
+        let focus = submenu.focus.clone();
+        let mut x = pos.x;
+        let timer = cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let Ok(current) = cx.update(|window, _| window.mouse_position().x) else {
+                    return;
+                };
+                let progress = if opens_left { x - current } else { current - x };
+                if progress < px(4.) {
+                    break;
+                }
+                x = current;
+            }
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if !view.active_submenu().is_some_and(|s| s.focus == focus) {
+                        return;
+                    }
+                    if let Some((entry, bounds)) = next {
+                        view.open_submenu(entry, bounds, false, window, cx);
+                    } else {
+                        view.close_submenu(window, cx);
+                    }
+                });
+            });
+        });
+        submenu.pending = Some(Rc::new(PendingSubmenu {
+            target,
+            _timer: timer,
+        }));
+    }
+
+    fn open_submenu(
+        &mut self,
+        entry: SubmenuEntry,
+        anchor: Bounds<Pixels>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_open = self
+            .active_submenu()
+            .is_some_and(|submenu| submenu.entry == entry);
+        if !already_open {
+            self.close_submenu(window, cx);
+        }
+        let Some(Overlay::Menu { kind, .. }) = &mut self.overlay else {
+            return;
+        };
+        let Some(slot) = kind.submenu_slot() else {
+            return;
+        };
+        let submenu = slot.get_or_insert_with(|| MenuSubmenu {
+            entry,
+            anchor,
+            focus: cx.focus_handle(),
+            trigger_focus: None,
+            opens_left: Rc::default(),
+            pending: None,
+        });
+        submenu.pending = None;
+        let moved = submenu.anchor != anchor;
+        submenu.anchor = anchor;
+        if focus && !submenu.focus.contains_focused(window, cx) {
+            submenu.trigger_focus = window.focused(cx);
+            submenu.focus.focus(window, cx);
+        }
+        if !already_open || moved {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_submenu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(Overlay::Menu { kind, .. }) = &mut self.overlay else {
+            return false;
+        };
+        let Some(submenu) = kind.submenu_slot().and_then(Option::take) else {
+            return false;
+        };
+        if submenu.focus.contains_focused(window, cx) {
+            submenu
+                .trigger_focus
+                .as_ref()
+                .unwrap_or(&self.overlay_focus)
+                .focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn advance_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = &self.overlay_focus;
-        #[cfg(windows)]
         let focus = self
-            .application_submenu()
+            .active_submenu()
             .map(|submenu| &submenu.focus)
             .filter(|focus| focus.contains_focused(window, cx))
-            .unwrap_or(focus);
+            .unwrap_or(&self.overlay_focus);
         let step = |window: &mut Window, cx: &mut Context<Self>| {
             if reverse {
                 window.focus_prev(cx);
@@ -1576,8 +1748,9 @@ impl DesktopView {
                     kind.is_application_menu() && self.fullscreen_diff.is_none();
                 let viewport = window.viewport_size();
                 let parent = window.bounds().origin;
+                // Keep both levels in the same window so they share pointer and keyboard focus.
                 let visible = if *allow_native
-                    && !kind.is_application_menu()
+                    && !kind.supports_submenus()
                     && !matches!(kind, MenuKind::ToolbarDropdown { .. })
                 {
                     window.display(cx).map(|d| d.visible_bounds())
@@ -1599,18 +1772,23 @@ impl DesktopView {
                 );
                 #[cfg(all(test, windows))]
                 let panel = panel.track_scroll(&self.test_menu_scroll);
-                #[cfg(windows)]
-                let panel = panel.when(kind.is_application_menu(), |panel| {
-                    panel.on_scroll(cx.listener(|view, _, window, cx| {
-                        view.close_application_submenu(window, cx);
-                    }))
+                let panel = panel.when(kind.supports_submenus(), |panel| {
+                    panel
+                        .on_mouse_move(cx.listener(|view, _, window, cx| {
+                            view.hover_menu_row(None, window, cx);
+                        }))
+                        .on_scroll(cx.listener(|view, _, window, cx| {
+                            view.close_submenu(window, cx);
+                        }))
                 });
                 let panel = panel
                     .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, w, cx| {
                         match event.keystroke.key.as_str() {
-                            "up" | "down" => view.advance_focus(event.keystroke.key == "up", w, cx),
-                            #[cfg(windows)]
-                            "left" if view.close_application_submenu(w, cx) => {}
+                            "up" | "down" => {
+                                view.close_submenu(w, cx);
+                                view.advance_focus(event.keystroke.key == "up", w, cx);
+                            }
+                            "left" if view.close_submenu(w, cx) => {}
                             #[cfg(windows)]
                             "left" | "right" => {
                                 view.step_main_menu(event.keystroke.key == "right", w, cx);
@@ -1649,9 +1827,8 @@ impl DesktopView {
                         backdrop.top(super::workflow::APPLICATION_BAR_HEIGHT)
                     }))
                     .child(panel);
-                #[cfg(windows)]
-                let menu = menu.children(self.render_application_submenu(kind, window, cx));
-                menu.into_any_element()
+                menu.children(self.render_submenu(kind, window, cx))
+                    .into_any_element()
             }
             Overlay::Toolbar(picker) => div()
                 .absolute()
@@ -1672,23 +1849,27 @@ impl DesktopView {
         Some(gpui::deferred(overlay).with_priority(2).into_any_element())
     }
 
-    #[cfg(windows)]
-    fn render_application_submenu(
+    fn render_submenu(
         &self,
         kind: &MenuKind,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Anchored> {
-        let MenuKind::Application {
-            menu,
-            submenu: Some(submenu),
-            ..
-        } = kind
-        else {
-            return None;
-        };
-        let gpui::MenuItem::Submenu(menu) = menu.items.get(submenu.entry)? else {
-            return None;
+        let submenu = kind.submenu()?;
+        let items = match submenu.entry {
+            SubmenuEntry::RepositorySettings(id) => {
+                self.menu_items(&MenuKind::RepositorySettings(id), cx)
+            }
+            #[cfg(windows)]
+            SubmenuEntry::Application(entry) => {
+                let MenuKind::Application { menu, .. } = kind else {
+                    return None;
+                };
+                let gpui::MenuItem::Submenu(menu) = menu.items.get(entry)? else {
+                    return None;
+                };
+                super::workflow::application_items(self, false, menu, None, cx)
+            }
         };
         let viewport = window.viewport_size();
         let scale = (self.ui_scale as f32 / 100.).max(1.);
@@ -1697,35 +1878,124 @@ impl DesktopView {
             .left()
             .max(viewport.width - submenu.anchor.right());
         let width = px((280. + MENU_GUTTER) * scale).min((available_width - px(16.)).max(px(120.)));
+        let opens_left = submenu.opens_left.clone();
+        let trigger_center = submenu.anchor.center().x;
+        let panel = menu_panel(
+            "menu-submenu",
+            width,
+            viewport.height - super::workflow::APPLICATION_BAR_HEIGHT - px(16.),
+        )
+        .track_focus(&submenu.focus)
+        .on_mouse_move(cx.listener(|view, _, _, _| {
+            if let Some(submenu) = view.active_submenu_mut() {
+                submenu.pending = None;
+            }
+        }))
+        .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "up" | "down" => view.advance_focus(event.keystroke.key == "up", window, cx),
+                "left" => {
+                    view.close_submenu(window, cx);
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+        }))
+        .children(items);
         Some(
             anchored()
                 .attach(submenu.anchor, gpui::Anchor::TopRight)
-                .offset(point(px(5.), px(0.)))
+                .offset(point(px(4.), px(0.)))
                 .snap_to_window_with_margin(px(8.))
                 .child(
-                    menu_panel(
-                        "application-submenu",
-                        width,
-                        viewport.height - super::workflow::APPLICATION_BAR_HEIGHT - px(16.),
-                    )
-                    .track_focus(&submenu.focus)
-                    .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                        match event.keystroke.key.as_str() {
-                            "up" | "down" => {
-                                view.advance_focus(event.keystroke.key == "up", window, cx)
+                    div()
+                        .on_children_prepainted(move |children, _, _| {
+                            // Anchored can flip the flyout near the right edge.
+                            if let Some(bounds) = children.first() {
+                                opens_left.set(bounds.center().x < trigger_center);
                             }
-                            "left" => {
-                                view.close_application_submenu(window, cx);
-                            }
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .children(super::workflow::application_items(
-                        self, None, menu, None, cx,
-                    )),
+                        })
+                        .child(panel),
                 ),
         )
+    }
+
+    pub(super) fn submenu_item(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        title: SharedString,
+        entry: SubmenuEntry,
+        active: Option<SubmenuEntry>,
+        shortcut: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bounds = Rc::new(std::cell::Cell::new(None));
+        let menu_seq = self.popup_menu_seq;
+        let open = Rc::new({
+            let bounds = bounds.clone();
+            move |view: &mut Self, focus, window: &mut Window, cx: &mut Context<Self>| {
+                if view.popup_menu_seq == menu_seq
+                    && let Some(bounds) = bounds.get()
+                {
+                    if focus {
+                        view.open_submenu(entry, bounds, true, window, cx);
+                    } else {
+                        view.hover_menu_row(Some((entry, bounds)), window, cx);
+                    }
+                }
+            }
+        });
+        let hover = open.clone();
+        let keyboard = open.clone();
+        let expanded = active == Some(entry);
+        div()
+            .on_children_prepainted(move |children, _, _| bounds.set(children.first().copied()))
+            .child(
+                menu_row(false)
+                    .id(id)
+                    .role(Role::MenuItem)
+                    .aria_label(title.clone())
+                    .aria_expanded(expanded)
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.))
+                    .min_h(px(27.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .when(expanded, |row| row.bg(rgb(theme().active)))
+                    .button_feedback()
+                    .focus_visible(|row| row.bg(rgb(theme().active)))
+                    .child(elide(title).flex_1())
+                    .when(!shortcut.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(shortcut),
+                        )
+                    })
+                    .child(icon(Icon::ChevronRight, theme().subtle))
+                    .on_mouse_move(cx.listener(move |view, _, window, cx| {
+                        hover(view, false, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        open(view, true, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(
+                        move |view, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "right" {
+                                keyboard(view, true, window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+            )
+            .into_any_element()
     }
 
     pub(super) fn active_git_menu_item(
@@ -1768,13 +2038,9 @@ impl DesktopView {
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             #[cfg(windows)]
-            MenuKind::Application {
-                section,
-                menu,
-                submenu,
-            } => super::workflow::application_items(
+            MenuKind::Application { menu, submenu, .. } => super::workflow::application_items(
                 self,
-                Some(*section),
+                true,
                 menu,
                 submenu.as_ref().map(|submenu| submenu.entry),
                 cx,
@@ -2095,11 +2361,13 @@ impl DesktopView {
                 }
                 items
             }
-            &MenuKind::Repository {
+            MenuKind::Repository {
                 id,
                 group,
                 nested_parent,
+                submenu,
             } => {
+                let (id, group, nested_parent) = (*id, *group, *nested_parent);
                 let Some(repo) = self.workspace.repo(id) else {
                     return vec![];
                 };
@@ -2311,18 +2579,17 @@ impl DesktopView {
                             view.select_path(PathOperation::Repair(id), window, cx);
                         },
                     ),
-                    super::branches::menu_item_shortcut(
+                    self.submenu_item(
                         "repo-settings",
-                        format!("{}  ›", tr!(WORKFLOW_REPO_SETTINGS)),
-                        if self.workflow_keys && active {
-                            "Alt+Enter"
+                        tr!(WORKFLOW_REPO_SETTINGS).into(),
+                        SubmenuEntry::RepositorySettings(id),
+                        submenu.as_ref().map(|submenu| submenu.entry),
+                        if active {
+                            Command::RepoSettings.hint(self.workflow_keys)
                         } else {
                             ""
                         },
                         cx,
-                        move |view, _, _, cx| {
-                            view.replace_menu(MenuKind::RepositorySettings(id), cx);
-                        },
                     ),
                 ]);
                 if let Some(parent_id) = nested_parent {
