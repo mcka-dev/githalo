@@ -721,7 +721,7 @@ fn groups(history: bool) -> [&'static [Command]; 7] {
     ]
 }
 
-fn dropdown(command: Command) -> Option<&'static [Command]> {
+pub(super) fn dropdown(command: Command) -> Option<&'static [Command]> {
     match command {
         Pull => Some(&[Pull, Fetch]),
         Push => Some(&[Push, PushTo]),
@@ -824,41 +824,54 @@ impl DesktopView {
                 } else {
                     button = button.aria_disabled(true).opacity(0.52);
                 }
-                row = row.child(button);
-                let options = if command == Sync {
-                    Some((MenuKind::SyncOrder, true))
+                let available = if command == Sync {
+                    true
+                } else if let Some(items) = dropdown(command) {
+                    items.iter().any(|&cmd| context.allows(cmd))
                 } else {
-                    dropdown(command).map(|items| {
-                        (
-                            MenuKind::Workflow(items),
-                            items.iter().any(|&cmd| context.allows(cmd)),
-                        )
-                    })
+                    row = row.child(button);
+                    continue;
                 };
-                if let Some((menu, available)) = options {
-                    row = row.child(
-                        div()
-                            .id(("workflow-dropdown", command as usize))
-                            .role(Role::Button)
-                            .aria_label(format!("{} · {}", name, tr!(WORKFLOW_MORE)))
-                            .aria_disabled(!available)
-                            .flex_shrink_0()
-                            .flex()
-                            .h_full()
-                            .items_center()
-                            .rounded(px(4.))
-                            .child(icon_sized(Icon::ChevronDown, theme().subtle, 12.))
-                            .when(!available, |b| b.opacity(0.52))
-                            .when(available, |b| {
-                                b.tab_index(0)
-                                    .button_feedback()
-                                    .focus_visible(|s| s.bg(rgb(theme().active)))
-                                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                                        v.open_menu(menu.clone(), e.position(), w, cx);
-                                    }))
-                            }),
-                    );
-                }
+                let bounds = Rc::new(std::cell::Cell::new(None));
+                let anchor = bounds.clone();
+                let arrow = div()
+                    .id(("workflow-dropdown", command as usize))
+                    .role(Role::Button)
+                    .aria_label(format!("{} · {}", name, tr!(WORKFLOW_MORE)))
+                    .aria_disabled(!available)
+                    .flex_shrink_0()
+                    .flex()
+                    .h_full()
+                    .items_center()
+                    .rounded(px(4.))
+                    .child(icon_sized(Icon::ChevronDown, theme().subtle, 12.))
+                    .when(!available, |b| b.opacity(0.52))
+                    .when(available, |b| {
+                        b.tab_index(0)
+                            .button_feedback()
+                            .focus_visible(|s| s.bg(rgb(theme().active)))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(button) = anchor.get() {
+                                    v.open_menu(
+                                        MenuKind::ToolbarDropdown { command, button },
+                                        button.bottom_left(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }))
+                    });
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .h_full()
+                        .on_children_prepainted(move |children, _, _| {
+                            bounds.set(children.first().copied());
+                        })
+                        .child(button)
+                        .child(arrow),
+                );
             }
         }
         div()

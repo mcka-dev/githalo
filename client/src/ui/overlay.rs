@@ -61,7 +61,10 @@ use super::{Confirm, DesktopView, Dismiss, TextField};
 pub(super) enum MenuKind {
     RepositorySettings(WorktreeId),
     Workflow(&'static [super::commands::Command]),
-    SyncOrder,
+    ToolbarDropdown {
+        command: super::commands::Command,
+        button: Bounds<Pixels>,
+    },
     #[cfg(windows)]
     Application {
         section: usize,
@@ -287,6 +290,9 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::EditorGutter { .. } => 272.,
         MenuKind::EditorBlameCommit { .. } => 260.,
         MenuKind::Workflow(_) | MenuKind::WorkingChange(_) => 304.,
+        MenuKind::ToolbarDropdown { command, .. } if *command != super::commands::Command::Sync => {
+            304.
+        }
         MenuKind::CommitViewOptions | MenuKind::WorkingFileStates => 260.,
         MenuKind::CommitHistory => 360.,
         MenuKind::CommitOptions => 286.,
@@ -1569,7 +1575,10 @@ impl DesktopView {
                     kind.is_application_menu() && self.fullscreen_diff.is_none();
                 let viewport = window.viewport_size();
                 let parent = window.bounds().origin;
-                let visible = if *allow_native && !kind.is_application_menu() {
+                let visible = if *allow_native
+                    && !kind.is_application_menu()
+                    && !matches!(kind, MenuKind::ToolbarDropdown { .. })
+                {
                     window.display(cx).map(|d| d.visible_bounds())
                 } else {
                     None
@@ -1616,7 +1625,14 @@ impl DesktopView {
                         gpui::Animation::new(Duration::from_millis(85)),
                         |menu, delta| menu.opacity(0.82 + 0.18 * delta),
                     );
-                let panel = if kind.is_application_menu() {
+                let panel = if let MenuKind::ToolbarDropdown { button, .. } = kind {
+                    anchored()
+                        .attach(*button, gpui::Anchor::BottomLeft)
+                        .offset(point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(4.))
+                        .child(panel)
+                        .into_any_element()
+                } else if kind.is_application_menu() {
                     anchored()
                         .position(*anchor)
                         .snap_to_window_with_margin(px(8.))
@@ -1763,7 +1779,10 @@ impl DesktopView {
                 cx,
             ),
             MenuKind::Workflow(items) => self.workflow_items(&[items], cx),
-            MenuKind::SyncOrder => {
+            MenuKind::ToolbarDropdown {
+                command: super::commands::Command::Sync,
+                ..
+            } => {
                 use githalo::branch_ops::SyncOrder;
                 [SyncOrder::PushThenPull, SyncOrder::PullThenPush]
                     .into_iter()
@@ -1785,6 +1804,10 @@ impl DesktopView {
                     })
                     .collect()
             }
+            MenuKind::ToolbarDropdown { command, .. } => self.workflow_items(
+                &[super::commands::dropdown(*command).unwrap_or_default()],
+                cx,
+            ),
             #[cfg(windows)]
             MenuKind::Spelling(report) => super::spelling::items(report, cx),
             &MenuKind::RepositorySettings(id) => {
