@@ -202,6 +202,7 @@ pub enum WriteKind {
     Sync,
     Push,
     Commit,
+    Index,
     Other,
 }
 
@@ -580,6 +581,19 @@ impl Workspace {
         );
     }
 
+    fn write_index(
+        &mut self,
+        target: WorktreeTarget,
+        f: impl FnOnce() -> Result<Effect, String> + Send + 'static,
+    ) {
+        self.write_with_progress(
+            target,
+            WriteKind::Index,
+            tr!(WORKING_RUNNING_GIT_OPERATION_ACTION).to_owned(),
+            move |_| f(),
+        );
+    }
+
     pub(super) fn write_with_progress(
         &mut self,
         target: WorktreeTarget,
@@ -618,7 +632,8 @@ impl Workspace {
         self.cancel_repo_op_preview();
         let common = self.known_common_dir(target.id);
         self.cancel_queued_auto_fetch_for(target.id, common.as_deref());
-        let auto_fetch_barriers = if kind != WriteKind::Commit {
+        // Local index changes and commits do not depend on remote-tracking refs.
+        let auto_fetch_barriers = if !matches!(kind, WriteKind::Commit | WriteKind::Index) {
             self.in_flight_auto_fetch_barriers(target.id, common.as_deref())
         } else {
             Vec::new()
@@ -732,7 +747,7 @@ impl Workspace {
                     return;
                 }
                 let target = diff.worktree.clone();
-                self.write(target.clone(), move || {
+                self.write_index(target.clone(), move || {
                     staging::update_index(&target, &diff, &hunks)?;
                     let verb = match diff.side {
                         DiffSide::Unstaged => tr!(COMMON_STAGED),
@@ -758,7 +773,7 @@ impl Workspace {
                     return;
                 }
                 let target = snapshot.worktree.clone();
-                self.write(target.clone(), move || {
+                self.write_index(target.clone(), move || {
                     let count = staging::batch_stage_paths(&target, &snapshot, &paths)?;
                     let msg = if count == 1 {
                         tr_format!(WorkingStaged, value = paths[0].display())
@@ -777,7 +792,7 @@ impl Workspace {
                     return;
                 }
                 let target = snapshot.worktree.clone();
-                self.write(target.clone(), move || {
+                self.write_index(target.clone(), move || {
                     let count = staging::batch_unstage_paths(&target, &snapshot, &paths)?;
                     let msg = if count == 1 {
                         tr_format!(WorkingUnstagedPath, value = paths[0].display())
@@ -818,11 +833,17 @@ impl Workspace {
                     return;
                 }
                 let target = snapshot.worktree.clone();
-                self.write(target.clone(), move || {
-                    let oid =
-                        staging::quick_commit_scope(&target, &snapshot, scope, &message, options)?;
-                    Ok(Effect::Committed { message, oid })
-                });
+                self.write_with_progress(
+                    target.clone(),
+                    WriteKind::Commit,
+                    tr!(WORKING_COMMITTING_ACTION).to_owned(),
+                    move |_| {
+                        let oid = staging::quick_commit_scope(
+                            &target, &snapshot, scope, &message, options,
+                        )?;
+                        Ok(Effect::Committed { message, oid })
+                    },
+                );
             }
             DailyAction::ConfirmCommit { id, options } => {
                 self.confirm_commit_with_options(id, options);

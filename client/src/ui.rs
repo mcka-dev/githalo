@@ -3953,7 +3953,8 @@ impl DesktopView {
                             githalo::workspace::WriteKind::Sync => tr!(SYNC_PROGRESS),
                             githalo::workspace::WriteKind::Push => tr!(WINDOW_PUSHING),
                             githalo::workspace::WriteKind::Commit => tr!(WINDOW_COMMITTING),
-                            githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
+                            githalo::workspace::WriteKind::Index
+                            | githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
                         }
                     } else if state.error.is_some() {
                         tr!(GIT_DIAGNOSTIC_ERROR)

@@ -596,6 +596,46 @@ fn selected_root_commit_supports_sha256_and_keeps_unselected_additions() {
 }
 
 #[test]
+fn batch_stage_keeps_paths_literal_and_skips_unselected_replacement_children() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("node", "old file\n"), ("a1.txt", "before\n")]);
+    fs::remove_file(fixture.target.root.join("node")).unwrap();
+    fs::create_dir(fixture.target.root.join("node")).unwrap();
+    fixture.write("node/excluded", "stay untracked\n");
+    fixture.write("a1.txt", "stay unstaged\n");
+    fixture.write("a[1].txt", "selected\n");
+    fixture.write("-two words.txt", "also selected\n");
+    let paths = ["node", "a[1].txt", "-two words.txt", "a[1].txt"].map(PathBuf::from);
+    let count = staging::batch_stage_paths(&fixture.target, &fixture.changes(), &paths).unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(fixture.git(&["show", ":a1.txt"]), "before\n");
+    assert_eq!(fixture.git(&["show", ":a[1].txt"]), "selected\n");
+    assert_eq!(fixture.git(&["show", ":-two words.txt"]), "also selected\n");
+    assert!(fixture.git(&["ls-files", "--", "node"]).is_empty());
+}
+
+#[test]
+fn quick_commit_rejects_empty_and_replaced_staged_content_before_hooks() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("a", "initial\n")]);
+    fixture.hook("pre-commit", "#!/bin/sh\necho ran > hook-ran\n");
+    let commit = |snapshot: &ChangesSnapshot| {
+        staging::quick_commit_staged(&fixture.target, snapshot, "quick", Default::default())
+    };
+    assert!(commit(&fixture.changes()).is_err());
+    fixture.write("a", "selected\n");
+    fixture.git(&["add", "a"]);
+    let snapshot = fixture.changes();
+    fixture.write("a", "external edit\n");
+    fixture.git(&["add", "a"]);
+    assert!(commit(&snapshot).is_err());
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(fixture.git(&["show", ":a"]), "external edit\n");
+    assert!(!fixture.target.root.join("hook-ran").exists());
+    assert!(!fixture.target.root.join(".git/index.lock").exists());
+}
+
+#[test]
 fn all_staged_confirmation_rejects_external_index_changes_and_ignores_unstaged_edits() {
     let fixture = Fixture::empty("sha1");
     let parent = fixture.seed(&[("a.txt", "original\n"), ("b.txt", "before\n")]);

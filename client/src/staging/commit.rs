@@ -2,14 +2,15 @@ mod output;
 
 use super::{
     ChangeDiff, ChangeKind, ChangesHead, ChangesSnapshot, DiffSide, Entries, Entry, FileChange,
-    Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_changed_paths, check_head, checked,
-    checked_input, command_error, copy_index_file, io_error, line, nul_records, object_id,
-    os_bytes, patch, path_bytes, run, single_entry,
+    Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_head, checked, checked_input,
+    command_error, copy_index_file, io_error, line, nul_records, object_id, os_bytes, patch,
+    path_bytes, run, single_entry,
 };
 use crate::tr;
 use crate::tr_format;
 use crate::worktree::WorktreeTarget;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
@@ -77,8 +78,8 @@ pub fn prepare_commit(
     repo.verify_identity(&snapshot.identity)?;
     repo.ensure_ordinary_commit()?;
     let scratch = repo.scratch()?;
-    let plan = repo.commit_plan(scratch.path(), snapshot, &scope)?;
-    let (files, text) = repo.describe_commit(&snapshot.head, &plan.tree)?;
+    let plan = repo.commit_plan(scratch.path(), snapshot, &scope, false)?;
+    let (files, text) = repo.describe_commit(&snapshot.head, &plan.candidate.tree)?;
     repo.check_head(&snapshot.head)?;
     if repo.entries(None)? != plan.original {
         return Err(STALE_INDEX.get().into());
@@ -90,7 +91,7 @@ pub fn prepare_commit(
         text,
         snapshot: snapshot.clone(),
         scope,
-        expected_tree: plan.tree,
+        expected_tree: plan.candidate.tree,
         expected_index: plan.original,
         expected_remaining: plan.remaining_entries,
     })
@@ -121,8 +122,14 @@ pub fn quick_commit_scope(
     message: &str,
     options: CommitOptions,
 ) -> Result<String, String> {
-    let preview = prepare_commit(worktree, snapshot, scope)?;
-    commit_with_options(worktree, &preview, message, options)
+    execute_commit(
+        worktree,
+        snapshot,
+        &scope,
+        CommitMode::Quick,
+        message,
+        options,
+    )
 }
 
 /// 使用指定提交范围原子 Amend 最近一次提交，同时保留未勾选的原有暂存区内容。
@@ -161,18 +168,19 @@ pub fn commit_with_options(
         worktree,
         &preview.snapshot,
         &preview.scope,
-        CommitMode::New(preview),
+        CommitMode::Reviewed(preview),
         message,
         options,
     )
 }
 
 enum CommitMode<'a> {
-    New(&'a CommitPreview),
+    Quick,
+    Reviewed(&'a CommitPreview),
     Amend,
 }
 
-// Both operations use a candidate index. Only index preparation may suppress
+// All commit modes use a candidate index. Only index preparation may suppress
 // hooks. The actual commit must always install the transaction guard.
 fn execute_commit(
     worktree: &WorktreeTarget,
@@ -195,13 +203,30 @@ fn execute_commit(
     let scratch = repo.scratch()?;
     let head = &snapshot.head;
     let amend = matches!(mode, CommitMode::Amend);
-    let plan = repo.commit_plan_with_mode(scratch.path(), snapshot, scope, amend)?;
-    if let CommitMode::New(preview) = mode
-        && (plan.original != preview.expected_index
-            || plan.tree != preview.expected_tree
-            || plan.remaining_entries != preview.expected_remaining)
-    {
-        return Err(STALE_INDEX.get().into());
+    let plan = match mode {
+        CommitMode::Reviewed(preview) => {
+            let plan = repo.commit_plan(scratch.path(), snapshot, scope, false)?;
+            if plan.original != preview.expected_index
+                || plan.candidate.tree != preview.expected_tree
+                || plan.remaining_entries != preview.expected_remaining
+            {
+                return Err(STALE_INDEX.get().into());
+            }
+            plan.candidate
+        }
+        CommitMode::Quick | CommitMode::Amend => match scope {
+            CommitScope::AllStaged => {
+                let (baseline, _) = repo.verified_baseline(scratch.path(), snapshot, false)?;
+                repo.staged_candidate(baseline)?
+            }
+            _ => {
+                repo.commit_plan(scratch.path(), snapshot, scope, amend)?
+                    .candidate
+            }
+        },
+    };
+    if matches!(mode, CommitMode::Quick) {
+        repo.ensure_nonempty_commit(head, &plan.tree)?;
     }
     lock.prepare(&plan.remaining)?;
     repo.verify_current(head)?;
@@ -299,11 +324,15 @@ impl CommitGuard {
     }
 }
 
-struct CommitPlan {
+struct CommitCandidate {
     tree: String,
-    original: Entries,
     commit_index: PathBuf,
     remaining: PathBuf,
+}
+
+struct CommitPlan {
+    candidate: CommitCandidate,
+    original: Entries,
     remaining_entries: Entries,
 }
 
@@ -330,25 +359,15 @@ impl Repo<'_> {
         Ok(())
     }
 
-    fn commit_plan(
+    fn verified_baseline(
         &self,
         scratch: &Path,
         snapshot: &ChangesSnapshot,
-        scope: &CommitScope,
-    ) -> Result<CommitPlan, String> {
-        self.commit_plan_with_mode(scratch, snapshot, scope, false)
-    }
-
-    fn commit_plan_with_mode(
-        &self,
-        scratch: &Path,
-        snapshot: &ChangesSnapshot,
-        scope: &CommitScope,
-        allow_empty: bool,
-    ) -> Result<CommitPlan, String> {
+        untracked: bool,
+    ) -> Result<(PathBuf, ChangesSnapshot), String> {
         let baseline = scratch.join("baseline");
         self.copy_index(&baseline)?;
-        let current = self.changes(Some(&baseline))?;
+        let current = self.read_changes(Some(&baseline), untracked, [])?;
         check_head(&snapshot.head, &current.head)?;
         if current.staged_records != snapshot.staged_records {
             return Err(STALE_INDEX.get().into());
@@ -360,14 +379,32 @@ impl Repo<'_> {
         {
             return Err(tr!(COMMIT_CHECK_INDEX_STILL_CONTAINS_UNRESOLVED_CONFLICTS).into());
         }
+        Ok((baseline, current))
+    }
+
+    fn staged_candidate(&self, baseline: PathBuf) -> Result<CommitCandidate, String> {
+        Ok(CommitCandidate {
+            tree: self.write_tree(&baseline)?,
+            commit_index: baseline.clone(),
+            remaining: baseline,
+        })
+    }
+
+    fn commit_plan(
+        &self,
+        scratch: &Path,
+        snapshot: &ChangesSnapshot,
+        scope: &CommitScope,
+        allow_empty: bool,
+    ) -> Result<CommitPlan, String> {
+        let (baseline, current) =
+            self.verified_baseline(scratch, snapshot, !matches!(scope, CommitScope::AllStaged))?;
         let original = self.entries(Some(&baseline))?;
-        let plan = match scope {
+        Ok(match scope {
             CommitScope::AllStaged => CommitPlan {
-                tree: self.write_tree(&baseline)?,
+                candidate: self.staged_candidate(baseline)?,
                 remaining_entries: original.clone(),
                 original,
-                commit_index: baseline.clone(),
-                remaining: baseline,
             },
             CommitScope::Selected(selections) => {
                 self.selected_plan(scratch, &baseline, &current, original, selections)?
@@ -384,9 +421,7 @@ impl Repo<'_> {
                 include_staged_only,
                 allow_empty,
             )?,
-        };
-        self.check_head(&snapshot.head)?;
-        Ok(plan)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -457,49 +492,55 @@ impl Repo<'_> {
 
         if full_set.is_empty() && staged_only_set.is_empty() {
             return Ok(CommitPlan {
-                tree: self.write_tree(&commit_index)?,
-                commit_index,
-                remaining,
+                candidate: CommitCandidate {
+                    tree: self.write_tree(&commit_index)?,
+                    commit_index,
+                    remaining,
+                },
                 remaining_entries: original.clone(),
                 original,
             });
         }
 
-        let mut staged_copy_paths: BTreeSet<&Path> = BTreeSet::new();
-        let mut committed_op_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut committed_op_paths = BTreeSet::new();
         for &path in staged_only_set.iter().chain(full_set.iter()) {
             if let Some(staged_file) = staged_map.get(path) {
-                for op_path in staged_file.operation_paths() {
-                    staged_copy_paths.insert(op_path);
-                    committed_op_paths.insert(op_path.to_path_buf());
-                }
+                committed_op_paths.extend(staged_file.operation_paths());
             }
         }
-        self.set_paths(&commit_index, &original, &staged_copy_paths)?;
+        let base_entries = self.set_paths_from(
+            &commit_index,
+            &original,
+            &committed_op_paths,
+            self.entries(Some(&commit_index))?,
+        )?;
 
-        let mut unstaged_files: Vec<&FileChange> = full_set
+        let unstaged_files: Vec<&FileChange> = full_set
             .iter()
             .filter_map(|path| unstaged_map.get(path).copied())
             .collect();
-        // 先执行删除以腾出路径空间，防止工作区文件与目录互相替换时产生索引冲突
-        unstaged_files.sort_by_key(|file| !matches!(file.kind, ChangeKind::Deleted));
+        let commit_entries = self.stage_files(
+            &commit_index,
+            Some(Cow::Owned(base_entries)),
+            &unstaged_files,
+        )?;
         for file in unstaged_files {
-            self.stage_file(&commit_index, file)?;
-            for op_path in file.operation_paths() {
-                committed_op_paths.insert(op_path.to_path_buf());
-            }
+            committed_op_paths.extend(file.operation_paths());
         }
 
-        let commit_entries = self.entries(Some(&commit_index))?;
-        let committed_refs: BTreeSet<&Path> =
-            committed_op_paths.iter().map(PathBuf::as_path).collect();
-        self.set_paths(&remaining, &commit_entries, &committed_refs)?;
-        let remaining_entries = self.entries(Some(&remaining))?;
+        let remaining_entries = self.set_paths_from(
+            &remaining,
+            &commit_entries,
+            &committed_op_paths,
+            original.clone(),
+        )?;
 
         Ok(CommitPlan {
-            tree: self.write_tree(&commit_index)?,
-            commit_index,
-            remaining,
+            candidate: CommitCandidate {
+                tree: self.write_tree(&commit_index)?,
+                commit_index,
+                remaining,
+            },
             original,
             remaining_entries,
         })
@@ -551,29 +592,42 @@ impl Repo<'_> {
                 CommitSelection::Hunks { diff, hunk_ids } => staged_hunks.push((diff, hunk_ids)),
             }
         }
-        self.set_paths(&commit_index, &original, &staged_files)?;
+        let mut selected = self.set_paths_from(
+            &commit_index,
+            &original,
+            &staged_files,
+            self.entries(Some(&commit_index))?,
+        )?;
         for (diff, hunk_ids) in staged_hunks {
-            self.apply_hunks(&commit_index, diff, hunk_ids, false)?;
+            selected = self.apply_hunks(&commit_index, &selected, diff, hunk_ids, false)?;
         }
         // Moving a file out of the way can make room for a selected directory entry.
         unstaged
             .sort_by_key(|selection| !matches!(selection.diff().file.kind, ChangeKind::Deleted));
         for selection in unstaged {
             let shown = selection.diff();
-            match selection {
-                CommitSelection::File(diff) => self.stage_file(&remaining, &diff.file)?,
+            let after = match selection {
+                CommitSelection::File(diff) => self.stage_files(
+                    &remaining,
+                    Some(Cow::Borrowed(&remaining_entries)),
+                    &[&diff.file],
+                )?,
                 CommitSelection::Hunks { diff, hunk_ids } => {
-                    self.apply_hunks(&remaining, diff, hunk_ids, false)?
+                    self.apply_hunks(&remaining, &remaining_entries, diff, hunk_ids, false)?
                 }
-            }
-            let after = self.entries(Some(&remaining))?;
-            check_changed_paths(&remaining_entries, &after, shown.file.operation_paths())?;
+            };
             if after == remaining_entries {
                 return Err(
                     tr!(COMMIT_CHECK_SELECTED_WORKING_TREE_CHANGES_DID_NOT_CHANGE_INDEX).into(),
                 );
             }
-            self.apply_unstaged_selection(&commit_index, &shown.file, &remaining_entries, &after)?;
+            selected = self.apply_unstaged_selection(
+                &commit_index,
+                selected,
+                &shown.file,
+                &remaining_entries,
+                &after,
+            )?;
             remaining_entries = after;
         }
         // Selected worktree files can be saved by an editor while the plan is being built.
@@ -584,9 +638,11 @@ impl Repo<'_> {
             self.confirm_diff(self.worktree, Some(baseline), current, selection.diff())?;
         }
         Ok(CommitPlan {
-            tree: self.write_tree(&commit_index)?,
-            commit_index,
-            remaining,
+            candidate: CommitCandidate {
+                tree: self.write_tree(&commit_index)?,
+                commit_index,
+                remaining,
+            },
             original,
             remaining_entries,
         })
@@ -595,19 +651,19 @@ impl Repo<'_> {
     fn apply_unstaged_selection(
         &self,
         commit_index: &Path,
+        selected: Entries,
         file: &FileChange,
         previous: &Entries,
         after: &Entries,
-    ) -> Result<(), String> {
+    ) -> Result<Entries, String> {
         let paths: BTreeSet<_> = file.operation_paths().collect();
-        let selected = self.entries(Some(commit_index))?;
         if paths.iter().all(|path| {
             let prior = previous
                 .get(*path)
                 .filter(|entries| !entries.iter().any(|entry| entry.intent_to_add));
             selected.get(*path) == prior
         }) {
-            return self.set_paths(commit_index, after, &paths);
+            return self.set_paths_from(commit_index, after, &paths, selected);
         }
 
         let overlap = || {
@@ -650,7 +706,7 @@ impl Repo<'_> {
                 intent_to_add: false,
             }],
         )]);
-        self.set_paths(commit_index, &result, &paths)
+        self.set_paths_from(commit_index, &result, &paths, selected)
     }
 
     fn read_tree(&self, index: &Path, tree: Option<&str>) -> Result<(), String> {
@@ -707,6 +763,27 @@ impl Repo<'_> {
         }
     }
 
+    fn ensure_nonempty_commit(&self, head: &ChangesHead, tree: &str) -> Result<(), String> {
+        let base = if let Some(oid) = &head.oid {
+            checked(
+                self.command(None)
+                    .args(["rev-parse", "--verify", &format!("{oid}^{{tree}}")]),
+                tr!(COMMIT_CHECK_FAILED_READ_COMMIT_TREE),
+            )?
+        } else {
+            checked_input(
+                self.command(None)
+                    .args(["hash-object", "-t", "tree", "--stdin"]),
+                b"",
+                tr!(COMMIT_CHECK_FAILED_READ_BASE_TREE_INITIAL_COMMIT),
+            )?
+        };
+        if object_id(line(&base)?)? == tree {
+            return Err(tr!(COMMIT_CHECK_NO_CHANGES_COMMIT).into());
+        }
+        Ok(())
+    }
+
     fn describe_commit(
         &self,
         head: &ChangesHead,
@@ -754,7 +831,7 @@ impl Repo<'_> {
         &self,
         scratch: &Path,
         head: &ChangesHead,
-        plan: &CommitPlan,
+        plan: &CommitCandidate,
         amend: bool,
     ) -> Result<(Command, CommitGuard), String> {
         // Let this worktree's Git resolve relative paths, linked worktrees,

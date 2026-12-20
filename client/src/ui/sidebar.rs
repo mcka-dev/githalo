@@ -2829,7 +2829,7 @@ impl DesktopView {
                     theme().brand_border,
                     theme().brand_text,
                 )),
-                githalo::workspace::WriteKind::Other => None,
+                githalo::workspace::WriteKind::Index | githalo::workspace::WriteKind::Other => None,
             }
         } else if repo.fetching {
             Some((

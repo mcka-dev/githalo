@@ -16,6 +16,7 @@ use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -257,25 +258,26 @@ pub fn update_index(
     let snapshot = repo.changes_for_file(Some(&index), &preview.file)?;
     let confirmed = repo.confirm_diff(worktree, Some(&index), &snapshot, preview)?;
     let before = repo.entries(Some(&index))?;
-    if hunk_ids.is_empty() {
+    let after = if hunk_ids.is_empty() {
         match confirmed.side {
-            DiffSide::Unstaged => repo.stage_file(&index, &confirmed.file)?,
+            DiffSide::Unstaged => {
+                repo.stage_files(&index, Some(Cow::Borrowed(&before)), &[&confirmed.file])?
+            }
             DiffSide::Staged => {
                 let paths = confirmed.file.operation_paths().collect();
                 let head = repo.tree_entries(snapshot.head.oid.as_deref(), &paths)?;
-                repo.set_paths(&index, &head, &paths)?;
+                repo.set_paths_from(&index, &head, &paths, before.clone())?
             }
         }
     } else {
         repo.apply_hunks(
             &index,
+            &before,
             &confirmed,
             hunk_ids,
             confirmed.side == DiffSide::Staged,
-        )?;
-    }
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, confirmed.file.operation_paths())?;
+        )?
+    };
     if before == after {
         return Err(tr!(STAGING_SELECTED_CHANGES_DID_NOT_CHANGE_INDEX).into());
     }
@@ -369,15 +371,15 @@ pub fn apply_diff_block_to_index(
         && updated_bytes.is_empty()
         && blocks_count <= 1;
 
-    if remove_from_index {
+    let after = if remove_from_index {
         let paths: BTreeSet<&Path> = [path.as_path()].into_iter().collect();
-        repo.set_paths(&index, &Entries::new(), &paths)?;
+        repo.set_paths_from(&index, &Entries::new(), &paths, before.clone())?
     } else {
         editor::write_blob(&repo, &index, path, &mode, &updated_bytes)?;
-    }
-
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, [path.as_path()])?;
+        let after = repo.entries(Some(&index))?;
+        check_changed_paths(&before, &after, [path.as_path()])?;
+        after
+    };
     if before == after {
         return Err(tr!(STAGING_SELECTED_HUNKS_DID_NOT_CHANGE_INDEX).into());
     }
@@ -400,7 +402,7 @@ pub fn batch_stage_paths(
     if targets.is_empty() {
         return Ok(0);
     }
-    let mut to_stage: Vec<&FileChange> = snapshot
+    let to_stage: Vec<&FileChange> = snapshot
         .unstaged
         .iter()
         .filter(|file| {
@@ -410,8 +412,6 @@ pub fn batch_stage_paths(
     if to_stage.is_empty() {
         return Ok(0);
     }
-    // Deletions first so a removed file can make room for a new directory entry.
-    to_stage.sort_by_key(|file| !matches!(file.kind, ChangeKind::Deleted));
 
     let repo = Repo::open(worktree)?;
     repo.verify_identity(&snapshot.identity)?;
@@ -419,14 +419,7 @@ pub fn batch_stage_paths(
     let scratch = repo.scratch()?;
     let index = scratch.path().join("index");
     repo.copy_index(&index)?;
-    let before = repo.entries(Some(&index))?;
-    let mut allowed: BTreeSet<&Path> = BTreeSet::new();
-    for file in &to_stage {
-        allowed.extend(file.operation_paths());
-        repo.stage_file(&index, file)?;
-    }
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, allowed)?;
+    repo.stage_files(&index, None, &to_stage)?;
     repo.verify_current(&snapshot.head)?;
     lock.install(&index)?;
     Ok(to_stage.len())
@@ -462,15 +455,12 @@ pub fn batch_unstage_paths(
     let scratch = repo.scratch()?;
     let index = scratch.path().join("index");
     repo.copy_index(&index)?;
-    let before = repo.entries(Some(&index))?;
     let mut op_paths: BTreeSet<&Path> = BTreeSet::new();
     for file in &to_unstage {
         op_paths.extend(file.operation_paths());
     }
     let head = repo.tree_entries(snapshot.head.oid.as_deref(), &op_paths)?;
-    repo.set_paths(&index, &head, &op_paths)?;
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, op_paths)?;
+    repo.set_paths_from(&index, &head, &op_paths, repo.entries(Some(&index))?)?;
     repo.verify_current(&snapshot.head)?;
     lock.install(&index)?;
     Ok(to_unstage.len())
@@ -690,7 +680,7 @@ impl<'a> Repo<'a> {
                 .args(paths),
             tr!(STAGING_FAILED_READ_INDEX_WORKING_TREE_STATUS),
         )?;
-        parse_status(self, &data)
+        parse_status(self, &data, index.is_none())
     }
 
     fn diff_with_options(
@@ -890,21 +880,17 @@ impl<'a> Repo<'a> {
         parse_entries(&data, true)
     }
 
-    fn set_paths(
+    fn set_paths_from(
         &self,
         index: &Path,
         source: &Entries,
         paths: &BTreeSet<&Path>,
-    ) -> Result<(), String> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let before = self.entries(Some(index))?;
+        mut expected: Entries,
+    ) -> Result<Entries, String> {
         let mut data = Vec::new();
-        let mut expected = before.clone();
         // Remove all old paths before adding replacements, including case-only renames.
         for path in paths {
-            if let Some(entries) = before.get(*path)
+            if let Some(entries) = expected.get(*path)
                 && Some(entries) != source.get(*path)
             {
                 let zero = "0".repeat(entries[0].oid.len());
@@ -913,7 +899,7 @@ impl<'a> Repo<'a> {
             }
         }
         for path in paths {
-            if before.get(*path) == source.get(*path) {
+            if expected.get(*path) == source.get(*path) {
                 continue;
             }
             if let Some(entries) = source.get(*path) {
@@ -924,7 +910,7 @@ impl<'a> Repo<'a> {
             }
         }
         if data.is_empty() {
-            return Ok(());
+            return Ok(expected);
         }
         checked_input(
             self.command(Some(index))
@@ -935,37 +921,93 @@ impl<'a> Repo<'a> {
         if self.entries(Some(index))? != expected {
             return Err(tr!(STAGING_SELECTED_PATHS_CONFLICT_OTHER_INDEX_ENTRIES_SELECT).into());
         }
-        Ok(())
+        Ok(expected)
     }
 
-    fn stage_file(&self, index: &Path, file: &FileChange) -> Result<(), String> {
-        match file.kind {
-            ChangeKind::Conflicted(_) => {
-                return Err(tr!(COMMON_RESOLVE_FILE_CONFLICTS_FIRST).into());
+    // With no baseline supplied, index is a private copy of the locked real index.
+    fn stage_files(
+        &self,
+        index: &Path,
+        before: Option<Cow<'_, Entries>>,
+        files: &[&FileChange],
+    ) -> Result<Entries, String> {
+        let mut deletions = BTreeSet::new();
+        let mut additions = Vec::new();
+        for file in files {
+            match file.kind {
+                ChangeKind::Conflicted(_) => {
+                    return Err(tr!(COMMON_RESOLVE_FILE_CONFLICTS_FIRST).into());
+                }
+                ChangeKind::Deleted => deletions.extend(file.operation_paths()),
+                _ => additions.extend(file.operation_paths()),
             }
-            ChangeKind::Deleted => {
-                return self.set_paths(index, &Entries::new(), &file.operation_paths().collect());
-            }
-            _ => {}
         }
-        checked(
-            self.command(Some(index))
-                .args(["add", "-A", "--"])
-                .args(file.operation_paths()),
-            tr!(STAGING_FAILED_STAGE_SELECTED_FILES),
-        )?;
+        // A deleted file may now be a directory. Never pass it to recursive git add.
+        let before = if !deletions.is_empty() {
+            let entries = match before {
+                Some(entries) => entries.into_owned(),
+                None => self.entries(Some(index))?,
+            };
+            Some(Cow::Owned(self.set_paths_from(
+                index,
+                &Entries::new(),
+                &deletions,
+                entries,
+            )?))
+        } else {
+            before
+        };
+        let before = if let Some(entries) = before {
+            if additions.is_empty() {
+                return Ok(entries.into_owned());
+            }
+            self.add_paths(index, &additions)?;
+            entries
+        } else {
+            // Read the locked original while Git modifies only the scratch copy.
+            Cow::Owned(std::thread::scope(|scope| {
+                let original = scope.spawn(|| self.entries(Some(&self.index)));
+                self.add_paths(index, &additions)?;
+                original.join().expect("Git index reader")
+            })?)
+        };
+        let after = self.entries(Some(index))?;
+        check_changed_paths(&before, &after, additions)?;
+        Ok(after)
+    }
+
+    fn add_paths(&self, index: &Path, paths: &[&Path]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut command = self.command(Some(index));
+        command.args(["add", "-A"]);
+        let task = tr!(STAGING_FAILED_STAGE_SELECTED_FILES);
+        if let [path] = paths {
+            checked(command.arg("--").arg(path), task)?;
+        } else {
+            let mut data = Vec::new();
+            for path in paths {
+                write_relative_path(&mut data, path);
+            }
+            checked_input(
+                command.args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
+                &data,
+                task,
+            )?;
+        }
         Ok(())
     }
 
     fn apply_hunks(
         &self,
         index: &Path,
+        source: &Entries,
         diff: &ChangeDiff,
         ids: &[usize],
         reverse: bool,
-    ) -> Result<(), String> {
-        let source = self.entries(Some(index))?;
-        let entry = single_entry(&source, &diff.file.path)
+    ) -> Result<Entries, String> {
+        let entry = single_entry(source, &diff.file.path)
             .ok_or(tr!(STAGING_INDEX_FILE_SELECTED_HUNK_MISSING))?;
         let contents = checked(
             self.command(Some(index))
@@ -1000,7 +1042,8 @@ impl<'a> Repo<'a> {
         if actual != expected || result_entry.mode != entry.mode {
             return Err(tr!(STAGING_CANNOT_SAFELY_APPLY_HUNK_ORIGINAL_PREVIEW_LOCATION).into());
         }
-        check_changed_paths(&source, &result, [&*diff.file.path])
+        check_changed_paths(source, &result, [&*diff.file.path])?;
+        Ok(result)
     }
 }
 
@@ -1018,7 +1061,7 @@ struct StagedRecord {
     state: Vec<u8>,
 }
 
-fn parse_status(repo: &Repo<'_>, data: &[u8]) -> Result<ChangesSnapshot, String> {
+fn parse_status(repo: &Repo<'_>, data: &[u8], live_index: bool) -> Result<ChangesSnapshot, String> {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut staged_records = Vec::new();
@@ -1127,7 +1170,17 @@ fn parse_status(repo: &Repo<'_>, data: &[u8]) -> Result<ChangesSnapshot, String>
         }
     }
     let branch = branch.ok_or(tr!(STAGING_MISSING_CURRENT_BRANCH_GIT_STATUS))?;
-    let branch_ref = repo.symbolic_head()?;
+    let oid = oid.ok_or(tr!(STAGING_MISSING_CURRENT_COMMIT_GIT_STATUS))?;
+    // Reuse a verified loose tip on refresh. Candidate indexes always query Git.
+    let branch_ref = if live_index
+        && let Some((reference, tip)) =
+            git::preview_tip(&repo.worktree.root, &repo.identity.git_dir)
+        && oid.as_ref() == Some(&tip)
+    {
+        reference
+    } else {
+        repo.symbolic_head()?
+    };
     let short_ref = branch_ref
         .as_ref()
         .and_then(|name| name.as_encoded_bytes().strip_prefix(b"refs/heads/"));
@@ -1136,10 +1189,7 @@ fn parse_status(repo: &Repo<'_>, data: &[u8]) -> Result<ChangesSnapshot, String>
     }
     Ok(ChangesSnapshot {
         worktree: repo.worktree.clone(),
-        head: ChangesHead {
-            branch_ref,
-            oid: oid.ok_or(tr!(STAGING_MISSING_CURRENT_COMMIT_GIT_STATUS))?,
-        },
+        head: ChangesHead { branch_ref, oid },
         staged,
         unstaged,
         identity: repo.identity.clone(),
@@ -1212,7 +1262,16 @@ fn parse_entries(bytes: &[u8], tree: bool) -> Result<Entries, String> {
 
 fn write_entry(bytes: &mut Vec<u8>, mode: &str, oid: &str, stage: u8, path: &Path) {
     bytes.extend_from_slice(format!("{mode} {oid} {stage}\t").as_bytes());
-    bytes.extend_from_slice(crate::platform::git_path(path).as_encoded_bytes());
+    write_relative_path(bytes, path);
+}
+
+fn write_relative_path(bytes: &mut Vec<u8>, path: &Path) {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if cfg!(windows) && raw.contains(&b'\\') {
+        bytes.extend_from_slice(crate::platform::git_path(path).as_encoded_bytes());
+    } else {
+        bytes.extend_from_slice(raw);
+    }
     bytes.push(0);
 }
 
@@ -1222,15 +1281,25 @@ fn check_changed_paths<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
     let paths: BTreeSet<_> = paths.into_iter().collect();
-    for path in before.keys().chain(after.keys()) {
-        if !paths.contains(path.as_path()) && before.get(path) != after.get(path) {
-            return Err(tr_format!(
-                StagingOperationWouldAlsoModifyUnselectedPathAdjustSelection,
-                path = path.display()
-            ));
-        }
+    // Both maps are ordered. Walk unselected entries once, without per-file tree lookups.
+    let mut left = before
+        .iter()
+        .filter(|(path, _)| !paths.contains(path.as_path()));
+    let mut right = after
+        .iter()
+        .filter(|(path, _)| !paths.contains(path.as_path()));
+    loop {
+        let path = match (left.next(), right.next()) {
+            (None, None) => return Ok(()),
+            (Some(a), Some(b)) if a == b => continue,
+            (Some((a, _)), Some((b, _))) => a.min(b),
+            (Some((path, _)), None) | (None, Some((path, _))) => path,
+        };
+        return Err(tr_format!(
+            StagingOperationWouldAlsoModifyUnselectedPathAdjustSelection,
+            path = path.display()
+        ));
     }
-    Ok(())
 }
 
 fn copy_index_file(source: &Path, destination: &Path) -> Result<(), String> {
