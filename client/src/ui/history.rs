@@ -254,13 +254,6 @@ impl DesktopView {
                     .bg(rgb(theme().sidebar_bg))
                     .border_b_1()
                     .border_color(rgb(theme().border))
-                    .when(log_active, |row| {
-                        row.child(
-                            self.log_meta(cx)
-                                .pl(px(2.))
-                                .when(has_documents, |meta| meta.flex_none().max_w(relative(0.42))),
-                        )
-                    })
                     .when(has_documents, |row| {
                         row.child(
                             div()
@@ -311,98 +304,42 @@ impl DesktopView {
                                                 == Some(&open.path);
                                         let name = file_name(&open.path);
                                         let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
-                                        let label = if dirty {
-                                            format!("● {name}")
-                                        } else {
-                                            name.clone()
-                                        };
+                                        let label =
+                                            if dirty { format!("● {name}") } else { name };
                                         let tip = open.path.display().to_string();
                                         let p_open = open.path.clone();
                                         let p_close = open.path.clone();
-                                        div()
-                                            .flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(2.))
+                                        workspace_tab(("project-file-tab", idx), tip, is_active)
+                                            .pl(px(8.))
+                                            .pr(px(4.))
+                                            .child(file_type_icon(&open.path))
+                                            .child(elide(label).max_w(px(150.)).when(dirty, |t| {
+                                                t.text_color(rgb(theme().warning))
+                                            }))
                                             .child(
-                                                div()
-                                                    .id(("project-file-tab", idx))
-                                                    .role(Role::Tab)
-                                                    .aria_label(tip)
-                                                    .aria_selected(is_active)
-                                                    .tab_index(0)
-                                                    .flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .h(rems(1.5625))
-                                                    .pl(px(8.))
-                                                    .pr(px(4.))
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .border_color(rgb(if is_active {
-                                                        theme().border_strong
-                                                    } else {
-                                                        theme().sidebar_bg
-                                                    }))
-                                                    .bg(rgb(if is_active {
-                                                        theme().panel
-                                                    } else {
-                                                        theme().sidebar_bg
-                                                    }))
-                                                    .selectable_button_feedback(is_active)
-                                                    .child(file_type_icon(&open.path))
-                                                    .child(
-                                                        elide(label)
-                                                            .max_w(px(150.))
-                                                            .when(is_active, |t| {
-                                                                t.font_weight(FontWeight::MEDIUM)
-                                                            })
-                                                            .text_color(rgb(if dirty {
-                                                                theme().warning
-                                                            } else if is_active {
-                                                                theme().text
-                                                            } else {
-                                                                theme().muted
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("close-project-file-tab", idx))
-                                                            .block_mouse_except_scroll()
-                                                            .role(Role::Button)
-                                                            .aria_label(tr!(LOG_CLOSE_FILE_TAB))
-                                                            .size(px(16.))
-                                                            .rounded(px(3.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(theme().subtle))
-                                                            .button_feedback()
-                                                            .child("×")
-                                                            .on_click(cx.listener(
-                                                                move |view, _, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    view.request_close_project_file(
-                                                                    p_close.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |view, _, window, cx| {
-                                                            view.open_project_file_tab(
-                                                                p_open.clone(),
-                                                                true,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                workspace_tab_close(
+                                                    ("close-project-file-tab", idx),
+                                                    tr!(LOG_CLOSE_FILE_TAB),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        view.request_close_project_file(
+                                                            p_close.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             )
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.open_project_file_tab(
+                                                    p_open.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
                                     },
                                 ))
                                 .when(has_commit_file, |tabs| {
@@ -490,6 +427,13 @@ impl DesktopView {
                                     },
                                 )
                                 .children(self.render_custom_main_tab_strip(cx)),
+                        )
+                    })
+                    .when(log_active, |row| {
+                        row.child(
+                            self.log_meta(cx)
+                                .pl(px(2.))
+                                .when(has_documents, |meta| meta.flex_none().max_w(relative(0.42))),
                         )
                     })
                     .when(log_active, |tabs| {

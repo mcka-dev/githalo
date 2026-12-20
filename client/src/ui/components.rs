@@ -1539,7 +1539,7 @@ pub(super) fn pill(text: impl Into<SharedString>, bg: u32, border: u32, fg: u32)
 }
 
 pub(super) fn workspace_tab(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
@@ -1564,10 +1564,30 @@ pub(super) fn workspace_tab(
             t.sidebar_bg
         }))
         .bg(rgb(if active { t.panel } else { t.sidebar_bg }))
-        .text_color(rgb(if active { t.text } else { t.muted }))
-        .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
+        // Keep text metrics stable when selection moves between tabs.
+        .text_color(rgb(if active { t.brand_text } else { t.muted }))
         .selectable_button_feedback(active)
         .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
+}
+
+pub(super) fn workspace_tab_close(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .block_mouse_except_scroll()
+        .role(Role::Button)
+        .aria_label(label.into())
+        .size(px(16.))
+        .rounded(px(3.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .text_color(rgb(theme().subtle))
+        .button_feedback()
+        .child("×")
 }
 
 pub(super) fn app_mark(size: f32) -> impl IntoElement {

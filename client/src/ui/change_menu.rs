@@ -16,7 +16,7 @@ use githalo::workspace::{Action, ProjectFileContent, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, Pixels, Role,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
 };
 
 use super::code_editor::CodeEditor;
@@ -1888,70 +1888,32 @@ impl DesktopView {
                     CustomMainTabKind::Diff { path, .. } => file_type_icon(path),
                     CustomMainTabKind::RepoVersion { path, .. } => file_type_icon(path),
                 };
-                div()
-                    .id(("custom-main-tab", tab_id as usize))
-                    .role(Role::Tab)
-                    .aria_label(tab.tooltip.clone())
-                    .aria_selected(is_active)
-                    .tab_index(0)
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(5.))
-                    .h(rems(1.5625))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(if is_active {
-                        theme().border_strong
-                    } else {
-                        theme().sidebar_bg
-                    }))
-                    .bg(rgb(if is_active {
-                        theme().panel
-                    } else {
-                        theme().sidebar_bg
-                    }))
-                    .selectable_button_feedback(is_active)
-                    .child(leading)
-                    .child(
-                        elide(tab.title.clone())
-                            .max_w(px(190.))
-                            .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
-                            .text_color(rgb(if is_active {
-                                theme().text
-                            } else {
-                                theme().muted
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("close-custom-tab", close_id as usize))
-                            .block_mouse_except_scroll()
-                            .role(Role::Button)
-                            .aria_label(tr!(CHANGE_CLOSE_TAB))
-                            .size(px(16.))
-                            .rounded(px(3.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme().subtle))
-                            .button_feedback()
-                            .child("×")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.custom_tabs.close(close_id);
-                                cx.notify();
-                            })),
+                workspace_tab(
+                    ("custom-main-tab", tab_id as usize),
+                    tab.tooltip.clone(),
+                    is_active,
+                )
+                .pl(px(8.))
+                .pr(px(4.))
+                .child(leading)
+                .child(elide(tab.title.clone()).max_w(px(190.)))
+                .child(
+                    workspace_tab_close(
+                        ("close-custom-tab", close_id as usize),
+                        tr!(CHANGE_CLOSE_TAB),
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.deactivate_other_main_panes(cx);
-                        view.custom_tabs.active_id = Some(tab_id);
+                        cx.stop_propagation();
+                        view.custom_tabs.close(close_id);
                         cx.notify();
-                    }))
-                    .into_any_element()
+                    })),
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.deactivate_other_main_panes(cx);
+                    view.custom_tabs.active_id = Some(tab_id);
+                    cx.notify();
+                }))
+                .into_any_element()
             })
             .collect()
     }
