@@ -4,7 +4,10 @@ mod blobs;
 mod commit;
 mod editor;
 pub use editor::{CompareDocument, DraftBlock, IndexDocument, IndexRevision, compare_drafts};
+mod local;
 mod patch;
+pub use local::FileOperation;
+pub(crate) use local::apply_files;
 
 pub use commit::{
     CommitOptions, CommitPreview, CommitScope, CommitSelection, amend_with_scope, commit,
@@ -1702,6 +1705,108 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    fn command_repo() -> (TempDir, WorktreeTarget) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        run_git(&root, &["init", "-b", "main"]);
+        run_git(&root, &["config", "user.name", "GitHalo Tester"]);
+        run_git(&root, &["config", "user.email", "tester@example.invalid"]);
+        run_git(&root, &["config", "core.autocrlf", "false"]);
+        run_git(&root, &["config", "commit.gpgsign", "false"]);
+        for name in ["file [1]", "file 1"] {
+            fs::write(root.join(name), "original\n").unwrap();
+        }
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-m", "initial"]);
+        (
+            dir,
+            WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root,
+                path_revision: 1,
+            },
+        )
+    }
+
+    fn git_text(target: &WorktreeTarget, args: &[&str]) -> String {
+        let bytes = checked(git::read_command(&target.root).args(args), "read test data").unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn file_flags_keep_the_staged_blob_and_remove_keeps_the_file() {
+        let (_dir, target) = command_repo();
+        let path = target.root.join("file [1]");
+        let apply = |op| apply_files(&changes(&target).unwrap(), &["file [1]".into()], op, "");
+        fs::write(&path, "indexed\n").unwrap();
+        run_git(&target.root, &["add", "."]);
+        fs::write(&path, "edited\n").unwrap();
+        for (op, tag) in [
+            (FileOperation::Assume, 'h'),
+            (FileOperation::Skip, 's'),
+            (FileOperation::Executable(true), 's'),
+            (FileOperation::Assume, 'S'),
+            (FileOperation::Skip, 'H'),
+            (FileOperation::Executable(false), 'H'),
+        ] {
+            apply(op).unwrap();
+            assert!(git_text(&target, &["ls-files", "-v", "--", "file [1]"]).starts_with(tag));
+            assert_eq!(git_text(&target, &["show", ":file [1]"]), "indexed\n");
+            if let FileOperation::Executable(on) = op {
+                assert!(
+                    git_text(&target, &["ls-files", "-s", "--", "file [1]"]).starts_with(if on {
+                        "100755"
+                    } else {
+                        "100644"
+                    })
+                );
+            }
+        }
+        assert!(apply(FileOperation::Remove).is_err());
+        run_git(&target.root, &["add", "."]);
+        apply(FileOperation::Remove).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "edited\n");
+        assert_eq!(git_text(&target, &["ls-files"]), "file 1\n");
+    }
+
+    #[test]
+    fn stash_selection_controls_other_staged_entries_and_preserves_unselected_edits() {
+        for include_staged in [false, true] {
+            let (_dir, target) = command_repo();
+            for name in ["file [1]", "file 1"] {
+                fs::write(target.root.join(name), "staged\n").unwrap();
+            }
+            run_git(&target.root, &["add", "."]);
+            for name in ["file [1]", "file 1", "new", "other"] {
+                fs::write(target.root.join(name), "edited\n").unwrap();
+            }
+            apply_files(
+                &changes(&target).unwrap(),
+                &["file [1]".into(), "new".into()],
+                FileOperation::Stash { include_staged },
+                "selected",
+            )
+            .unwrap();
+            assert_eq!(
+                git_text(&target, &["show", "stash^2:file 1"]),
+                if include_staged {
+                    "staged\n"
+                } else {
+                    "original\n"
+                }
+            );
+            assert_eq!(git_text(&target, &["show", "stash:file [1]"]), "edited\n");
+            assert_eq!(git_text(&target, &["show", "stash^3:new"]), "edited\n");
+            assert_eq!(git_text(&target, &["show", ":file 1"]), "staged\n");
+            assert_eq!(git_text(&target, &["show", ":file [1]"]), "original\n");
+            assert_eq!(
+                fs::read_to_string(target.root.join("file 1")).unwrap(),
+                "edited\n"
+            );
+            assert!(target.root.join("other").exists() && !target.root.join("new").exists());
+        }
     }
 
     #[test]

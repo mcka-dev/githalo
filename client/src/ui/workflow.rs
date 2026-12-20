@@ -142,6 +142,7 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
                 ("ctrl-t", Command::Stage),
                 ("ctrl-shift-t", Command::Unstage),
                 ("ctrl-shift-l", Command::Blame),
+                ("ctrl-alt-shift-l", Command::Investigate),
                 ("ctrl-z", Command::Discard),
                 ("ctrl-i", Command::Ignore),
                 ("enter", Command::Open),
@@ -155,6 +156,7 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
             Some("WorkflowKeys > HistoryFiles"),
             &[
                 ("ctrl-shift-l", Command::Blame),
+                ("ctrl-alt-shift-l", Command::Investigate),
                 ("alt-insert", Command::CopyPath),
                 ("alt-shift-insert", Command::CopyRelative),
                 ("enter", Command::Show),

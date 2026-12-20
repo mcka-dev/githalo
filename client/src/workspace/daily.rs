@@ -25,6 +25,24 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum DailyAction {
     ReloadChanges,
+    LocalFiles {
+        snapshot: Arc<ChangesSnapshot>,
+        paths: Vec<PathBuf>,
+        operation: staging::FileOperation,
+        message: String,
+    },
+    GitFlow {
+        snapshot: Arc<BranchSnapshot>,
+        flow: branch_ops::flow::Flow,
+        step: branch_ops::flow::Step,
+        name: String,
+    },
+    CreateReview {
+        snapshot: Arc<BranchSnapshot>,
+        verdict: crate::inspection::Verdict,
+        oid: String,
+        message: String,
+    },
     CleanWorkingTree(Arc<crate::clean::CleanPreview>),
     OpenChange {
         snapshot: Arc<ChangesSnapshot>,
@@ -723,6 +741,59 @@ impl Workspace {
     pub(super) fn dispatch_daily(&mut self, action: DailyAction) {
         match action {
             DailyAction::ReloadChanges => self.load_working_changes(),
+            DailyAction::LocalFiles {
+                snapshot,
+                paths,
+                operation,
+                message,
+            } => {
+                let target = snapshot.worktree.clone();
+                if self.active_target() != Some(&target) {
+                    return;
+                }
+                let stash = matches!(operation, staging::FileOperation::Stash { .. });
+                let execute = move || {
+                    staging::apply_files(&snapshot, &paths, operation, &message)?;
+                    Ok(if stash {
+                        Effect::Changed(tr!(LOCAL_STASH_DONE).into())
+                    } else {
+                        Effect::IndexChanged(tr!(LOCAL_INDEX_DONE).into())
+                    })
+                };
+                if stash {
+                    self.write(target, execute);
+                } else {
+                    self.write_index(target, execute);
+                }
+            }
+            DailyAction::GitFlow {
+                snapshot,
+                flow,
+                step,
+                name,
+            } => {
+                if self.active_target() != Some(snapshot.worktree()) {
+                    return;
+                }
+                self.write(snapshot.worktree().clone(), move || {
+                    flow.run(&snapshot, step, &name)?;
+                    Ok(Effect::Changed(tr!(LOCAL_FLOW_DONE).into()))
+                });
+            }
+            DailyAction::CreateReview {
+                snapshot,
+                oid,
+                verdict,
+                message,
+            } => {
+                if self.active_target() != Some(snapshot.worktree()) {
+                    return;
+                }
+                self.write(snapshot.worktree().clone(), move || {
+                    crate::inspection::add_review(&snapshot, &oid, verdict, &message)?;
+                    Ok(Effect::Changed(tr!(LOCAL_REVIEW_DONE).into()))
+                });
+            }
             DailyAction::CleanWorkingTree(preview) => {
                 let target = preview.target().clone();
                 if self.active_target() != Some(&target) {

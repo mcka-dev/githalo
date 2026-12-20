@@ -19,6 +19,7 @@ pub mod git_env;
 pub mod gravatar;
 pub mod history;
 pub mod history_ops;
+pub mod inspection;
 pub mod i18n;
 #[cfg(feature = "desktop")]
 pub mod image_diff;

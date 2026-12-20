@@ -46,6 +46,7 @@ pub(in crate::ui) struct WorkingSelection {
     grouped: bool,
     pub(in crate::ui) clean: bool,
     pub(in crate::ui) untracked: bool,
+    pub(in crate::ui) tracked: bool,
     pub(in crate::ui) stage: bool,
     pub(in crate::ui) unstage: bool,
 }
@@ -67,6 +68,7 @@ impl WorkingSelection {
             grouped,
             clean: true,
             untracked: true,
+            tracked: true,
             stage: false,
             unstage: false,
         }
@@ -210,6 +212,7 @@ impl WorkingSelection {
         for &i in &self.indices {
             let entry = file(&self.rows, i)?;
             self.untracked &= entry.is_untracked;
+            self.tracked &= !entry.is_untracked && entry.display_kind != ChangeKind::Deleted;
             if matches!(entry.display_kind, ChangeKind::Conflicted(_)) {
                 self.clean = false;
             } else {
@@ -231,7 +234,8 @@ impl DesktopView {
         let mut items = self.workflow_items(
             &[
                 &[Stage, Unstage, Commit],
-                &[Shelve, Discard, Ignore],
+                &[StashSelection, Shelve, Discard, Ignore],
+                &[SetExec, UnsetExec, Assume, Skip, Remove],
                 &[CopyName, CopyPath, CopyRelative, Root],
             ],
             cx,

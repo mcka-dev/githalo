@@ -354,6 +354,10 @@ fn operation_failure(task: &str, output: &Output) -> String {
     failure(task, output)
 }
 
+pub(crate) fn verify_stash_target(target: &WorktreeTarget) -> Result<(), String> {
+    ensure_direct_stash(&CheckoutIdentity::read(target)?)
+}
+
 fn ensure_direct_stash(identity: &CheckoutIdentity) -> Result<(), String> {
     let output =
         run(identity

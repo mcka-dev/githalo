@@ -14,6 +14,7 @@ use crate::git::{
 };
 use crate::worktree::WorktreeTarget;
 
+pub mod flow;
 mod remote;
 
 pub use remote::{
@@ -131,6 +132,10 @@ pub struct BranchSnapshot {
 }
 
 impl BranchSnapshot {
+    pub(crate) fn verify_checkout(&self) -> Result<(), String> {
+        self.state.verify()
+    }
+
     pub fn worktree(&self) -> &WorktreeTarget {
         &self.state.target
     }

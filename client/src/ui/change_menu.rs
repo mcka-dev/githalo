@@ -491,6 +491,28 @@ impl DesktopView {
                 }
                 _ => None,
             };
+            if action == History {
+                let target = item.clone();
+                items.push(ctx_item(
+                    "chg-investigate",
+                    tr!(WORKFLOW_INVESTIGATE),
+                    self.workflow_keys.then_some("Ctrl+Alt+Shift+L"),
+                    None,
+                    state.single && !state.deleted && !state.git_unavailable,
+                    None,
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        if v.active_worktree() == Some(&target.worktree)
+                            && v.active_git_ready()
+                            && v.active_selected_commit_oids() == target.oids
+                            && let [oid] = target.oids.as_slice()
+                        {
+                            v.open_investigate(oid.clone(), target.file.path.clone(), w, cx);
+                        }
+                    },
+                ));
+            }
             let item = item.clone();
             items.push(ctx_item(
                 ("commit-file-command", action as usize),

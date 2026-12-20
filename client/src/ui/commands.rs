@@ -134,7 +134,7 @@ impl Command {
             Ignore => (tr!(WORKFLOW_IGNORE), Icon::EyeOff, "Ctrl+I"),
             Assume => (tr!(WORKFLOW_ASSUME), Icon::EyeOff, ""),
             Skip => (tr!(WORKFLOW_SKIP), Icon::EyeOff, ""),
-            Remove => (tr!(WORKFLOW_REMOVE), Icon::Minus, "Ctrl+-"),
+            Remove => (tr!(WORKFLOW_REMOVE), Icon::Minus, ""),
             Delete => (tr!(WORKFLOW_DELETE), Icon::Close, "Delete"),
             CopyName => (tr!(WORKFLOW_COPY_NAME), Icon::Copy, ""),
             CopyPath => (tr!(WORKFLOW_COPY_PATH), Icon::Copy, "Alt+Insert"),
@@ -210,19 +210,18 @@ impl Command {
             _ => "",
         }
     }
-    fn unsupported(self) -> bool {
-        matches!(
-            self,
-            StashSelection
-                | Investigate
-                | Flow
-                | SetExec
-                | UnsetExec
-                | Assume
-                | Skip
-                | Remove
-                | Review
-        )
+    pub(super) fn file_operation(self) -> Option<githalo::staging::FileOperation> {
+        use githalo::staging::FileOperation as Op;
+        Some(match self {
+            StashSelection => Op::Stash {
+                include_staged: true,
+            },
+            SetExec | UnsetExec => Op::Executable(self == SetExec),
+            Assume => Op::Assume,
+            Skip => Op::Skip,
+            Remove => Op::Remove,
+            _ => return None,
+        })
     }
 }
 
@@ -283,6 +282,7 @@ struct SelectedFile<'a> {
     file: &'a FileChange,
     staged: bool,
     unstaged: bool,
+    added: bool,
 }
 
 impl<'a> SelectedFile<'a> {
@@ -305,6 +305,7 @@ impl<'a> SelectedFile<'a> {
             file,
             staged: staged.is_some(),
             unstaged: unstaged.is_some(),
+            added: staged.is_some_and(|f| f.kind == ChangeKind::Added),
         })
     }
     fn allows(&self, command: Command, writable: bool) -> bool {
@@ -317,6 +318,11 @@ impl<'a> SelectedFile<'a> {
             Index => writable && self.file.kind == ChangeKind::Modified,
             Conflict | Resolve => writable && conflict,
             Ignore => writable && !tracked,
+            StashSelection => writable && !conflict && self.snapshot.head.oid.is_some(),
+            SetExec | UnsetExec | Assume | Skip | Remove => {
+                writable && !conflict && tracked && present
+            }
+            Investigate => tracked && !conflict && !self.added && self.snapshot.head.oid.is_some(),
             Discard | Shelve => writable && !conflict,
             Rename | Delete => writable && present && !conflict,
             Open | Edit | OpenFile | Reveal => present,
@@ -381,6 +387,18 @@ impl<'a> Availability<'a> {
                 Stage => return writable && group.stage,
                 Unstage => return writable && group.unstage,
                 Ignore => return writable && group.untracked,
+                StashSelection => {
+                    return writable
+                        && group.clean
+                        && v.workspace
+                            .daily
+                            .changes
+                            .as_ref()
+                            .is_some_and(|s| s.head.oid.is_some());
+                }
+                SetExec | UnsetExec | Assume | Skip | Remove => {
+                    return writable && group.clean && group.tracked;
+                }
                 Discard | Shelve | Commit => return writable && group.clean,
                 CopyName | CopyPath | CopyRelative | Root => return ready,
                 Log => return false,
@@ -393,6 +411,23 @@ impl<'a> Availability<'a> {
         match c {
             Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,
             Sync => v.can_start_repo_op() && v.has_sync_upstream(),
+            Flow => {
+                v.can_start_repo_op()
+                    && v.active_branch_snapshot()
+                        .is_some_and(|s| s.head_oid().is_some())
+            }
+            Review => self.writable && v.review_target().is_some(),
+            Investigate if history => v
+                .selected_history_file()
+                .is_some_and(|file| !file.status.starts_with('D')),
+            Investigate | SetExec | UnsetExec | Assume | Skip | Remove
+                if v.workspace.panel == Panel::ProjectFiles =>
+            {
+                v.workspace
+                    .active_project_file
+                    .as_deref()
+                    .is_some_and(|p| v.project_command_available(c, p))
+            }
             PushTo => self.writable && v.can_push_current_to(),
             Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
                 v.active_worktree().is_some()
@@ -495,6 +530,39 @@ impl DesktopView {
         if !context.allows(c) {
             return;
         }
+        if c.file_operation().is_some() {
+            let paths = if self.workspace.panel == Panel::ProjectFiles {
+                self.workspace.active_project_file.iter().cloned().collect()
+            } else if let Some(group) = self.working_group() {
+                group.paths()
+            } else if let Some(file) = &context.file {
+                vec![file.file.path.clone()]
+            } else {
+                return;
+            };
+            return self.open_local_files(c, paths, w, cx);
+        }
+        if c == Investigate {
+            let revision = if let Some(file) = &context.file {
+                file.snapshot
+                    .head
+                    .oid
+                    .clone()
+                    .map(|oid| (oid, file.log_path().to_path_buf()))
+            } else if self.workspace.panel == Panel::ProjectFiles {
+                self.local_head()
+                    .zip(self.workspace.active_project_file.clone())
+            } else {
+                self.workspace
+                    .selected_commit
+                    .clone()
+                    .zip(self.workspace.selected_file.clone())
+            };
+            if let Some((oid, path)) = revision {
+                self.open_investigate(oid, path, w, cx);
+            }
+            return;
+        }
         if let Some(group) = self.working_group()
             && let Some(snapshot) = self.workspace.daily.changes.clone()
         {
@@ -559,6 +627,8 @@ impl DesktopView {
             NewBranch => w.dispatch_action(Box::new(app_menu::MenuNewBranch), cx),
             SaveStash => w.dispatch_action(Box::new(app_menu::MenuOpenStash), cx),
             Clean => self.open_clean_dialog(w, cx),
+            Flow => self.open_flow(w, cx),
+            Review => self.open_review(w, cx),
             UndoLastCommit => self.open_undo_commit_dialog(None, w, cx),
             ApplyStash => self.choose_stash_to_apply(w, cx),
             Refresh => self.dispatch(Action::RefreshActive, cx),
@@ -777,8 +847,6 @@ impl DesktopView {
                     problem
                 } else if command == Sync && !self.has_sync_upstream() {
                     tr!(SYNC_NEEDS_UPSTREAM)
-                } else if command.unsupported() {
-                    tr!(WORKFLOW_UNSUPPORTED_ACTION)
                 } else {
                     tr!(WORKFLOW_UNAVAILABLE)
                 };
@@ -943,7 +1011,7 @@ impl Availability<'_> {
         let shortcut = command.hint(self.view.workflow_keys);
         let id = ("workflow-command", command as usize);
         if !enabled {
-            return disabled_item(id, label, shortcut, command.unsupported());
+            return disabled_item(id, label, shortcut, false);
         }
         let expected = self
             .file
@@ -957,6 +1025,8 @@ impl Availability<'_> {
             .then(|| self.view.active_branch_snapshot())
             .flatten();
         let commit = self.view.workspace.selected_commit.clone();
+        let project_file = self.view.workspace.active_project_file.clone();
+        let history_file = self.view.workspace.selected_file.clone();
         branches::menu_item_shortcut(id, label, shortcut, cx, move |v, _, w, cx| {
             v.close_overlay(w, cx);
             let same_selection = match (&selection, v.working_group()) {
@@ -972,7 +1042,11 @@ impl Availability<'_> {
                             .as_ref()
                             .zip(v.active_branch_snapshot())
                             .is_some_and(|(a, b)| Arc::ptr_eq(a, &b))))
-                || (matches!(command, Pick | Revert) && commit != v.workspace.selected_commit)
+                || (matches!(command, Pick | Revert | Review | Investigate)
+                    && commit != v.workspace.selected_commit)
+                || (command == Investigate && history_file != v.workspace.selected_file)
+                || ((command.file_operation().is_some() || command == Investigate)
+                    && project_file != v.workspace.active_project_file)
             {
                 return;
             }
@@ -1109,7 +1183,7 @@ mod tests {
             .copied()
             .flatten()
             .map(|&cmd| {
-                assert!(cmd.branch_action() && !cmd.unsupported());
+                assert!(cmd.branch_action());
                 (cmd, cmd.hint(true))
             })
             .collect::<Vec<_>>();
@@ -1170,19 +1244,9 @@ mod tests {
             }
         }
         assert_eq!(FILE_MENU.iter().copied().flatten().count(), 29);
-        assert!(!Sync.unsupported());
-        for c in [
-            Investigate,
-            Flow,
-            StashSelection,
-            SetExec,
-            UnsetExec,
-            Assume,
-            Skip,
-            Remove,
-            Review,
-        ] {
-            assert!(c.unsupported(), "{c:?}");
+        for c in [StashSelection, SetExec, UnsetExec, Assume, Skip, Remove] {
+            assert!(c.file_operation().is_some(), "{c:?}");
+            assert!(FILE_MENU.iter().any(|group| group.contains(&c)));
         }
     }
 

@@ -175,6 +175,7 @@ pub(super) enum Overlay {
 }
 
 pub(super) enum Dialog {
+    Local(super::local::LocalForm),
     CrossHistory,
     GroupName {
         group: Option<GroupId>,
@@ -3143,6 +3144,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_ROLLBACK_LOCAL_CHANGES))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
+            }
+            Dialog::Local(form) => {
+                container = container
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(560.)))
+                    .aria_label(form.command.label())
+                    .child(self.local_dialog(form, viewport_height, cx));
             }
             Dialog::Clean(dialog) => {
                 container = container

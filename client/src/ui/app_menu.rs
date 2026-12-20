@@ -492,6 +492,8 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         command(Command::Conflict),
         command(Command::Resolve),
         command(Command::Ignore),
+        command(Command::SetExec),
+        command(Command::UnsetExec),
         command(Command::Assume),
         command(Command::Skip),
         MenuItem::separator(),

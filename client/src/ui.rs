@@ -59,6 +59,7 @@ mod image_diff;
 mod index_editor;
 #[cfg(target_os = "linux")]
 mod linux_window;
+mod local;
 mod markdown_preview;
 mod navigation;
 mod nested;
@@ -305,6 +306,7 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("enter", Confirm, Some("GroupNameDialog")),
         KeyBinding::new(primary_keystroke!("enter"), Confirm, Some("RepositoryNote")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
+        KeyBinding::new("enter", Confirm, Some("InvestigateDialog > TextField")),
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
         KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),

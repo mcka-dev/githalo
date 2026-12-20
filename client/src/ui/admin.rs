@@ -1647,7 +1647,7 @@ impl DesktopView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_blame_commit(
+    pub(super) fn open_blame_commit(
         &mut self,
         target: WorktreeTarget,
         oid: &str,

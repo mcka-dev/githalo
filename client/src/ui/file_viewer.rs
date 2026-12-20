@@ -2613,6 +2613,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| view.open_project_entry(&blame, true, window, cx),
                 ));
+                self.append_local_file_items(&mut items, &repo, path, cx);
                 if let Some(head_oid) = self
                     .active_branch_snapshot()
                     .and_then(|s| s.head_oid().map(ToOwned::to_owned))
