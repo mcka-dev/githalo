@@ -1070,12 +1070,7 @@ impl Workspace {
                 reference,
                 new_name,
             } => {
-                if self
-                    .daily
-                    .branches
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
-                {
+                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }
@@ -1092,12 +1087,7 @@ impl Workspace {
                 reference,
                 force,
             } => {
-                if self
-                    .daily
-                    .branches
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
-                {
+                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }
@@ -1115,12 +1105,7 @@ impl Workspace {
                 remote_ref,
                 local_name,
             } => {
-                if self
-                    .daily
-                    .branches
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
-                {
+                if !self.matches_branch_selection(&snapshot, Some(&remote_ref)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }
@@ -2046,12 +2031,7 @@ impl Workspace {
                 snapshot,
                 reference,
             } => {
-                if self
-                    .daily
-                    .branches
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
-                {
+                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }
@@ -2070,12 +2050,7 @@ impl Workspace {
                 reference,
                 upstream,
             } => {
-                if self
-                    .daily
-                    .branches
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &snapshot))
-                {
+                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }

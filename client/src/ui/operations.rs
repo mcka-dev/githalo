@@ -322,8 +322,8 @@ impl DesktopView {
         ];
         let enabled = self.daily_can_write() && self.active_worktree() == Some(snapshot.worktree());
         if !self
-            .active_branch_snapshot()
-            .is_some_and(|s| Arc::ptr_eq(&s, snapshot))
+            .workspace
+            .matches_branch_selection(snapshot, Some(reference))
             || self.selected_reference() != Some(reference)
         {
             return items;
@@ -415,6 +415,14 @@ impl DesktopView {
         };
         if target.as_ref() != Some(form.snapshot.worktree()) {
             form.error = Some(tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_REOPEN_BRANCH_MENU).into());
+            cx.notify();
+            return;
+        }
+        if !self
+            .workspace
+            .matches_branch_selection(&form.snapshot, None)
+        {
+            form.error = Some(tr!(WORKTREE_CHANGED).into());
             cx.notify();
             return;
         }

@@ -2457,8 +2457,8 @@ impl DesktopView {
         } = target
             && (self.selected_reference() != Some(reference.as_os_str())
                 || !self
-                    .active_branch_snapshot()
-                    .is_some_and(|s| Arc::ptr_eq(&s, snapshot)))
+                    .workspace
+                    .matches_branch_selection(snapshot, Some(reference)))
         {
             return vec![];
         }

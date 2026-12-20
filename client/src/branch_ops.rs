@@ -140,6 +140,34 @@ impl BranchSnapshot {
         self.state.verify()
     }
 
+    /// A dialog may outlive a refresh. New Branch depends only on the checkout.
+    /// Other commands also need the selected ref to still identify the same target.
+    pub(crate) fn matches_action_target(&self, shown: &Self, reference: Option<&OsStr>) -> bool {
+        if std::ptr::eq(self, shown) {
+            return true;
+        }
+        if self.state != shown.state {
+            return false;
+        }
+        let Some(reference) = reference else {
+            return true;
+        };
+        if let Some(old) = shown.branches.iter().find(|b| b.reference == reference) {
+            return self.branches.iter().any(|b| {
+                b.reference == reference
+                    && b.oid == old.oid
+                    && b.worktree_path == old.worktree_path
+                    && b.upstream == old.upstream
+                    && b.upstream_gone == old.upstream_gone
+            });
+        }
+        shown
+            .remote_branches
+            .iter()
+            .find(|b| b.reference == reference)
+            .is_some_and(|old| self.remote_branches.contains(old))
+    }
+
     pub fn worktree(&self) -> &WorktreeTarget {
         &self.state.target
     }

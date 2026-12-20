@@ -1,7 +1,7 @@
 use crate::tr;
 use crate::tr_format;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::SystemTime,
@@ -554,6 +554,19 @@ impl Workspace {
                 branch_ops::read_branches(&target).map(Arc::new),
             ))
         });
+    }
+
+    pub fn matches_branch_selection(
+        &self,
+        shown: &BranchSnapshot,
+        reference: Option<&OsStr>,
+    ) -> bool {
+        self.active_target() == Some(shown.worktree())
+            && self
+                .daily
+                .branches
+                .as_deref()
+                .is_some_and(|current| current.matches_action_target(shown, reference))
     }
 
     fn valid_target(&mut self, target: &WorktreeTarget) -> bool {
@@ -1134,7 +1147,7 @@ impl Workspace {
                 snapshot,
                 reference,
             } => {
-                if !same(&self.daily.branches, &snapshot) {
+                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
                     self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
                     return;
                 }
@@ -1153,8 +1166,8 @@ impl Workspace {
                 name,
                 checkout,
             } => {
-                if !same(&self.daily.branches, &snapshot) {
-                    self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
+                if !self.matches_branch_selection(&snapshot, None) {
+                    self.daily_error(tr!(WORKTREE_CHANGED));
                     return;
                 }
                 self.write(snapshot.worktree().clone(), move || {
@@ -1433,7 +1446,10 @@ impl Workspace {
                             self.daily.branch_checked = Some(std::time::Instant::now());
                         }
                         self.refresh_discovered_modules(&b);
-                        self.daily.branches = Some(b);
+                        // Preserve the tree cache and open menus when Git returned identical data.
+                        if self.daily.branches.as_ref() != Some(&b) {
+                            self.daily.branches = Some(b);
+                        }
                     }
                     Err(error) => {
                         self.daily.branches = None;
