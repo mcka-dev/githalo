@@ -61,6 +61,7 @@ use super::{Confirm, DesktopView, Dismiss, TextField};
 pub(super) enum MenuKind {
     RepositorySettings(WorktreeId),
     Workflow(&'static [super::commands::Command]),
+    SyncOrder,
     #[cfg(windows)]
     Application {
         section: usize,
@@ -1762,6 +1763,28 @@ impl DesktopView {
                 cx,
             ),
             MenuKind::Workflow(items) => self.workflow_items(&[items], cx),
+            MenuKind::SyncOrder => {
+                use githalo::branch_ops::SyncOrder;
+                [SyncOrder::PushThenPull, SyncOrder::PullThenPush]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, order)| {
+                        marked_menu_item(
+                            ("sync-order", index),
+                            order.label(),
+                            order == self.sync_order,
+                            None,
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.sync_order = order;
+                                view.save_preferences();
+                                cx.notify();
+                            },
+                        )
+                    })
+                    .collect()
+            }
             #[cfg(windows)]
             MenuKind::Spelling(report) => super::spelling::items(report, cx),
             &MenuKind::RepositorySettings(id) => {
@@ -2159,7 +2182,7 @@ impl DesktopView {
                             ("inactive-repo", c as usize),
                             c.label().into(),
                             c.hint(self.workflow_keys),
-                            c == Command::Sync,
+                            false,
                         ));
                     }
                 }

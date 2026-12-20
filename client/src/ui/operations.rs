@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use githalo::branch_ops::{
     BranchSnapshot, LocalBranch, PullStrategy, PushOptions, RemoteOperation, RemotePreview,
+    SyncOrder,
 };
 use githalo::workspace::{DailyAction, DailyReview, RepoOpAction, ReviewKind};
 use githalo::worktree::WorktreeTarget;
@@ -29,6 +30,10 @@ pub(super) enum ReviewDialog {
     Pull {
         strategy: PullStrategy,
         branch_ref: Option<OsString>,
+    },
+    Sync {
+        order: SyncOrder,
+        strategy: PullStrategy,
     },
     Push {
         force_with_lease: bool,
@@ -58,6 +63,7 @@ impl ReviewDialog {
                 ..
             } => tr!(REVIEW_FAST_FORWARD_BRANCH),
             Self::Pull { .. } => tr!(REVIEW_PULL_PREVIEW),
+            Self::Sync { .. } => tr!(SYNC_TITLE),
             Self::Push {
                 force_with_lease: true,
                 ..
@@ -80,6 +86,7 @@ impl ReviewDialog {
                 ..
             } => tr!(REVIEW_FAST_FORWARD),
             Self::Pull { .. } => tr!(COMMON_PULL),
+            Self::Sync { .. } => tr!(SYNC_TITLE),
             Self::Push {
                 force_with_lease: true,
                 ..
@@ -92,6 +99,11 @@ impl ReviewDialog {
         match (self, &review.kind) {
             (Self::Commit { .. }, ReviewKind::Commit { preview, .. }) => {
                 &preview.worktree == target
+            }
+            (Self::Sync { order, .. }, ReviewKind::Remote(preview)) => {
+                preview.kind() == RemoteOperation::Sync(*order)
+                    && preview.worktree() == target
+                    && preview.is_current_branch()
             }
             (Self::Pull { branch_ref, .. }, ReviewKind::Remote(preview)) => {
                 preview.kind() == RemoteOperation::Pull
@@ -866,6 +878,10 @@ impl DesktopView {
             && let Some(target) = self.active_worktree().cloned()
         {
             let dialog_kind = match kind {
+                RemoteOperation::Sync(order) => ReviewDialog::Sync {
+                    order,
+                    strategy: self.default_pull_strategy,
+                },
                 RemoteOperation::Pull => ReviewDialog::Pull {
                     strategy: self.default_pull_strategy,
                     branch_ref: branch_ref.clone(),
@@ -1054,7 +1070,7 @@ impl DesktopView {
                     cx,
                 );
             }
-            ReviewDialog::Pull { strategy, .. } => {
+            ReviewDialog::Pull { strategy, .. } | ReviewDialog::Sync { strategy, .. } => {
                 let effective_strategy = if preview_is_current {
                     self.default_pull_strategy = strategy;
                     self.save_preferences();
@@ -1353,7 +1369,8 @@ impl DesktopView {
         dialog_kind: &ReviewDialog,
         cx: &mut Context<Self>,
     ) -> Div {
-        let pull = preview.kind() == RemoteOperation::Pull;
+        let sync = matches!(preview.kind(), RemoteOperation::Sync(_));
+        let pull = preview.kind() != RemoteOperation::Push;
         let is_current = preview.is_current_branch();
         let remote = if preview.remote() == "." {
             tr!(REVIEW_LOCAL_REPOSITORY).into()
@@ -1458,8 +1475,13 @@ impl DesktopView {
         };
         let local = endpoint(local_label, &local_name);
         let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name);
-        let (from, to) = if pull { (dest, local) } else { (local, dest) };
-        let quick_switcher = (!preview.explicit_destination()
+        let (from, to) = if pull && !sync {
+            (dest, local)
+        } else {
+            (local, dest)
+        };
+        let quick_switcher = (!sync
+            && !preview.explicit_destination()
             && !matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
         .then(|| self.remote_branch_quick_switcher(preview, cx))
         .flatten();
@@ -1474,10 +1496,27 @@ impl DesktopView {
                     .items_center()
                     .gap(px(10.))
                     .child(from)
-                    .child("→")
+                    .child(if sync { "↔" } else { "→" })
                     .child(to),
             );
-        if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
+        if let ReviewDialog::Sync { order, .. } = dialog_kind {
+            body = body
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(order.label()))
+                .child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(order.description()),
+                );
+            if let Some(url) = preview.sync_push_url()
+                && Some(url) != preview.remote_url()
+            {
+                body = body.child(review_detail(
+                    tr!(SYNC_PUSH_URL),
+                    url.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if sync || matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
             if let Some(rows) = preview.outgoing() {
                 let summary = match rows.len() {
                     0 => tr!(REVIEW_NO_NEW_COMMITS_COMPARED_LOCAL_TRACKING_REF).to_owned(),
@@ -1536,7 +1575,7 @@ impl DesktopView {
             )
             .when(self.remote_details_expanded, |d| d.child(technical));
         match dialog_kind {
-            ReviewDialog::Pull { strategy, .. } => {
+            ReviewDialog::Pull { strategy, .. } | ReviewDialog::Sync { strategy, .. } => {
                 if !is_current {
                     let banner = if preview.is_known_diverged() {
                         div()
@@ -1629,7 +1668,9 @@ impl DesktopView {
                                         .child(item.label())
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(Overlay::Dialog(Dialog::GitReview {
-                                                kind: ReviewDialog::Pull { strategy, .. },
+                                                kind:
+                                                    ReviewDialog::Pull { strategy, .. }
+                                                    | ReviewDialog::Sync { strategy, .. },
                                                 ..
                                             })) = &mut view.overlay
                                             {

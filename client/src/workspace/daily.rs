@@ -199,6 +199,7 @@ impl DailyState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteKind {
     Pull,
+    Sync,
     Push,
     Commit,
     Other,
@@ -977,6 +978,10 @@ impl Workspace {
                 }
                 self.prepare_review(move || {
                     let preview = match (kind, branch_ref.as_deref()) {
+                        (RemoteOperation::Sync(order), None) => {
+                            branch_ops::preview_sync(&target, order)
+                        }
+                        (RemoteOperation::Sync(_), Some(_)) => Err(tr!(SYNC_NEEDS_UPSTREAM).into()),
                         (RemoteOperation::Pull, None) => branch_ops::preview_pull(&target),
                         (RemoteOperation::Pull, Some(branch_ref)) => {
                             branch_ops::preview_pull_branch(&target, branch_ref)
@@ -1103,6 +1108,9 @@ impl Workspace {
                     format!("{remote_name}/{short_ref}")
                 };
                 let (kind, label) = match preview.kind() {
+                    RemoteOperation::Sync(_) => {
+                        (WriteKind::Sync, tr_format!(SyncWorking, target_desc))
+                    }
                     RemoteOperation::Pull => (
                         WriteKind::Pull,
                         match is_current_branch {
@@ -1331,6 +1339,9 @@ impl Workspace {
                     }
                     _ => head.map(|oid| {
                         let short = short_oid(&oid);
+                        if record.active.kind == WriteKind::Sync {
+                            return tr_format!(SyncComplete, branch_name, short);
+                        }
                         match is_current_branch {
                             true => tr_format!(WorkingPulledHead, branch_name, short),
                             false => tr_format!(

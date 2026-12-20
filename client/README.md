@@ -25,6 +25,7 @@ Use the **+** menu in **Repos** to add an existing worktree, clone a repository,
 
 | View or command | What you can do |
 | --- | --- |
+| **Sync** | Choose **Remote → Synchronize** or **Synchronize** in the active repository's menu. Review the checked-out branch, tracked remote branch, and pull strategy before confirming. The arrow beside **Sync** saves the order. **Push, then Pull** (default) still pulls after a rejected push. Review the result and sync again to publish any new local commits. **Pull, then Push** publishes the result of a successful pull, including merges or rebases. Resolve conflicts before syncing again. |
 | **Working Tree** | Review, stage, unstage, and discard changes by file or text hunk. Enable **View → Separate Working Tree and Index** for independently scrolling **Unstaged** and **Staged** lists. The selected list determines whether the diff compares Index to Working Tree or HEAD to Index. |
 | **Log Graph** | Filter commit history by text, hash, `author:`, `branch:`, `after:`, or `before:`. Select commits and changed files to review their diffs. **Window → Open Log Window** opens the loaded history in a separate window. |
 | **Compare** | Open a file comparison with **Query → Show Changes** or `F4` in the file and history shortcut profile. For supported working files, **Edit working file** opens the Index draft on the left and the Working Tree draft on the right. **Take Left Block** and **Take Right Block** transfer the selected change block to the opposite draft. Each draft has its own **Save** button. |

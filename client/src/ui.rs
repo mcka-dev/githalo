@@ -95,7 +95,7 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use githalo::branch_ops::{PullStrategy, RemoteOperation};
+use githalo::branch_ops::{PullStrategy, RemoteOperation, SyncOrder};
 use githalo::code_style::{
     self, CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
     MAX_CODE_FONT_SIZE, MIN_CODE_FONT_SIZE, normalize_code_font_size, normalize_tab_size,
@@ -472,6 +472,7 @@ pub struct DesktopView {
     pub(super) editor_show_inline_blame: bool,
     pub(super) monospace_fonts_cache: Option<Vec<String>>,
     pub(super) default_pull_strategy: PullStrategy,
+    pub(super) sync_order: SyncOrder,
     commit_time_format: CommitTimeFormat,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
@@ -949,6 +950,7 @@ impl DesktopView {
             editor_show_inline_blame: prefs.editor_show_inline_blame,
             monospace_fonts_cache: None,
             default_pull_strategy: prefs.pull_strategy,
+            sync_order: prefs.sync_order,
             commit_time_format: prefs.commit_time_format,
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
@@ -1144,6 +1146,7 @@ impl DesktopView {
             editor_show_git_markers: self.editor_show_git_markers,
             editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
+            sync_order: self.sync_order,
             commit_time_format: self.commit_time_format,
             show_commit_details: self.show_commit_details,
             use_gravatar: self.use_gravatar,
@@ -3704,12 +3707,23 @@ impl DesktopView {
         let active = self.workspace.active_write(id)?;
         if !matches!(
             active.kind,
-            githalo::workspace::WriteKind::Pull | githalo::workspace::WriteKind::Push
+            githalo::workspace::WriteKind::Pull
+                | githalo::workspace::WriteKind::Push
+                | githalo::workspace::WriteKind::Sync
         ) {
             return None;
         }
         let is_pull = active.kind == githalo::workspace::WriteKind::Pull;
-        let (bg, border, accent, track_bg, ico) = if is_pull {
+        let syncing = active.kind == githalo::workspace::WriteKind::Sync;
+        let (bg, border, accent, track_bg, ico) = if syncing {
+            (
+                theme().brand_bg,
+                theme().brand_border,
+                theme().brand_text,
+                theme().card,
+                Icon::Refresh,
+            )
+        } else if is_pull {
             (
                 theme().accent_bg,
                 theme().accent_border,
@@ -3727,7 +3741,9 @@ impl DesktopView {
             )
         };
         let detail = active.progress.as_deref().unwrap_or_else(|| {
-            if is_pull {
+            if syncing {
+                tr!(SYNC_PROGRESS)
+            } else if is_pull {
                 tr!(COMMON_CONNECTING_REMOTE_ACTION)
             } else {
                 tr!(COMMON_CONNECTING_REMOTE_ACTION_REMOTE)
@@ -3934,6 +3950,7 @@ impl DesktopView {
                     .child(if let Some(active) = active_write {
                         match active.kind {
                             githalo::workspace::WriteKind::Pull => tr!(WINDOW_PULLING),
+                            githalo::workspace::WriteKind::Sync => tr!(SYNC_PROGRESS),
                             githalo::workspace::WriteKind::Push => tr!(WINDOW_PUSHING),
                             githalo::workspace::WriteKind::Commit => tr!(WINDOW_COMMITTING),
                             githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
@@ -4403,6 +4420,9 @@ fn format_remote_action_tip(
         .map(|b| format!(" {b}"))
         .unwrap_or_default();
     let (base, shortcut, count_label, synced) = match op {
+        RemoteOperation::Sync(order) => {
+            return format!("{}{} · {}", tr!(SYNC_TITLE), branch_suffix, order.label());
+        }
         RemoteOperation::Pull => (
             tr!(WINDOW_PULL_CURRENT_BRANCH),
             if workflow_keys {

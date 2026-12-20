@@ -401,6 +401,26 @@ fn switching_worktrees_or_changing_the_index_invalidates_a_commit_review() {
 }
 
 #[test]
+fn sync_workspace_reviews_before_writing_and_refreshes_after_a_rejected_push_and_fast_forward() {
+    let mut c = Case::new();
+    let (id, path) = c.add("A");
+    let old = git(&path, &["rev-parse", "HEAD"]);
+    let new = git(&c.remote, &["rev-parse", "refs/heads/upstream"]);
+    git(&c.remote, &["update-ref", "refs/heads/base", &new, &old]);
+    let token = c.remote_review(id, RemoteOperation::Sync(Default::default()));
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), old);
+    c.action(DailyAction::Confirm(token));
+    assert_eq!(
+        c.ws.active_write(id).unwrap().kind,
+        githalo::workspace::WriteKind::Sync
+    );
+    c.wait(|w| !w.writing(id) && w.repo(id).unwrap().last_fetch.is_some());
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), new);
+    assert_eq!(git(&path, &["rev-parse", "origin/base"]), new);
+}
+
+#[test]
 fn preview_and_execute_use_separate_pull_and_push_destinations() {
     let mut c = Case::new();
     let (id, path) = c.add("A");

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use crate::branch_ops::PullStrategy;
+use crate::branch_ops::{PullStrategy, SyncOrder};
 use crate::code_style::{
     CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
     normalize_code_font_size, normalize_tab_size,
@@ -491,6 +491,7 @@ pub struct AppPreferences {
     /// 内置代码编辑器默认是否开启行内 Git Blame。
     pub editor_show_inline_blame: bool,
     pub pull_strategy: PullStrategy,
+    pub sync_order: SyncOrder,
     pub commit_time_format: CommitTimeFormat,
     pub show_commit_details: bool,
     pub use_gravatar: bool,
@@ -610,6 +611,7 @@ impl Default for AppPreferences {
             editor_show_git_markers: true,
             editor_show_inline_blame: false,
             pull_strategy: PullStrategy::FastForwardOnly,
+            sync_order: SyncOrder::default(),
             commit_time_format: CommitTimeFormat::default(),
             show_commit_details: true,
             use_gravatar: false,
@@ -749,6 +751,12 @@ impl AppPreferences {
                 "editor_show_line_numbers" => prefs.editor_show_line_numbers = parse_bool(value),
                 "editor_show_git_markers" => prefs.editor_show_git_markers = parse_bool(value),
                 "editor_show_inline_blame" => prefs.editor_show_inline_blame = parse_bool(value),
+                "sync_order" => {
+                    prefs.sync_order = match value.trim() {
+                        "pull_then_push" => SyncOrder::PullThenPush,
+                        _ => SyncOrder::PushThenPull,
+                    };
+                }
                 "pull_strategy" => {
                     prefs.pull_strategy = match value.trim().to_ascii_lowercase().as_str() {
                         "merge" => PullStrategy::Merge,
@@ -1092,6 +1100,10 @@ impl AppPreferences {
             "working_journal_collapsed={}\nallow_published_amend={}\n",
             self.working_journal_collapsed, self.allow_published_amend
         ));
+        content.push_str(match self.sync_order {
+            SyncOrder::PushThenPull => "sync_order=push_then_pull\n",
+            SyncOrder::PullThenPush => "sync_order=pull_then_push\n",
+        });
         if let Some(height) = self.working_journal_height {
             content.push_str(&format!("working_journal_height={height}\n"));
         }
@@ -1359,6 +1371,7 @@ mod tests {
         assert!(!legacy.show_commit_details);
         assert!(!legacy.use_gravatar);
         assert!(!legacy.allow_published_amend);
+        assert_eq!(legacy.sync_order, SyncOrder::PushThenPull);
         fs::write(&path, "use_gravatar=invalid\n").unwrap();
         assert!(!AppPreferences::load(&path).use_gravatar);
         assert!(legacy.commit_refs_expanded);
@@ -1410,6 +1423,7 @@ mod tests {
             editor_show_git_markers: false,
             editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
+            sync_order: SyncOrder::PullThenPush,
             commit_time_format: CommitTimeFormat::Absolute,
             show_commit_details: false,
             use_gravatar: true,

@@ -7,8 +7,9 @@ use std::{
 
 use githalo::{
     branch_ops::{
-        self, PullStrategy, PushOptions, RemoteOutcome, preview_pull, preview_pull_branch,
-        preview_push, preview_push_branch, run_remote_with_options,
+        self, PullStrategy, PushOptions, RemoteOutcome, SyncOrder, preview_pull,
+        preview_pull_branch, preview_push, preview_push_branch, preview_sync,
+        run_remote_with_options,
     },
     merge_ops, rebase_ops,
     worktree::{WorktreeId, WorktreeTarget},
@@ -106,6 +107,137 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) -> String 
     git(root, &["add", "--", path]);
     git(root, &["commit", "-m", message]);
     git(root, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn sync_push_first_integrates_after_rejection_without_retrying_or_forcing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, peer) = setup_remote_and_clones(&dir);
+    let local_tip = commit_file(&local, "local.txt", "local\n", "ours");
+    let remote_tip = commit_file(&peer, "remote.txt", "peer\n", "theirs");
+    git(&peer, &["push", "origin", "main"]);
+    let preview = preview_sync(&target, SyncOrder::PushThenPull).unwrap();
+    let options = PushOptions {
+        force_with_lease: true,
+        up_to_oid: None,
+    };
+    let error = run_remote_with_options(&preview, PullStrategy::Merge, &options).unwrap_err();
+    assert!(error.fetched.is_some(), "{error}");
+    assert_eq!(git(&bare, &["rev-parse", "main"]), remote_tip);
+    assert_eq!(git(&local, &["rev-parse", "HEAD^1"]), local_tip);
+    assert_eq!(git(&local, &["rev-parse", "HEAD^2"]), remote_tip);
+    let merged = git(&local, &["rev-parse", "HEAD"]);
+    let retry = preview_sync(&target, SyncOrder::PushThenPull).unwrap();
+    branch_ops::run_remote(&retry).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "main"]), merged);
+}
+
+#[test]
+fn sync_pull_first_publishes_rebased_tip_only_to_tracked_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, peer) = setup_remote_and_clones(&dir);
+    git(&local, &["branch", "-m", "topic"]);
+    git(&local, &["config", "push.default", "current"]);
+    commit_file(&local, "local.txt", "local\n", "ours");
+    let remote_tip = commit_file(&peer, "remote.txt", "peer\n", "theirs");
+    git(&peer, &["push", "origin", "main"]);
+    let preview = preview_sync(&target, SyncOrder::PullThenPush).unwrap();
+    let mut progress = Vec::new();
+    branch_ops::run_remote_with_progress(
+        &preview,
+        PullStrategy::Rebase,
+        &PushOptions::default(),
+        &mut |p| progress.push(p.detail),
+    )
+    .unwrap();
+    let tip = git(&local, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&bare, &["rev-parse", "main"]), tip);
+    assert_eq!(git(&local, &["rev-parse", "origin/main"]), tip);
+    assert_eq!(git(&bare, &["rev-parse", "main^"]), remote_tip);
+    assert_eq!(git(&bare, &["branch", "--list", "topic"]), "");
+    assert!(progress.first().unwrap().starts_with("1/2"));
+    assert!(progress.last().unwrap().starts_with("2/2"));
+}
+
+#[test]
+fn sync_pull_first_stops_on_failed_pull_or_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, peer) = setup_remote_and_clones(&dir);
+    commit_file(&local, "shared.txt", "ours\n", "ours");
+    let remote_tip = commit_file(&peer, "shared.txt", "theirs\n", "theirs");
+    git(&peer, &["push", "origin", "main"]);
+    for strategy in [PullStrategy::FastForwardOnly, PullStrategy::Merge] {
+        let preview = preview_sync(&target, SyncOrder::PullThenPush).unwrap();
+        let result = branch_ops::run_remote_with_progress(
+            &preview,
+            strategy,
+            &PushOptions::default(),
+            &mut |p| assert!(!p.detail.starts_with("2/2")),
+        );
+        if strategy == PullStrategy::Merge {
+            assert!(matches!(
+                result,
+                Ok(RemoteOutcome::PulledWithConflict { .. })
+            ));
+            assert!(preview_sync(&target, SyncOrder::PushThenPull).is_err());
+        } else {
+            assert!(result.unwrap_err().fetched.is_some());
+        }
+        assert_eq!(git(&bare, &["rev-parse", "main"]), remote_tip);
+    }
+}
+
+#[test]
+fn sync_does_not_push_a_branch_selected_by_a_post_merge_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, peer) = setup_remote_and_clones(&dir);
+    commit_file(&local, "local.txt", "local\n", "ours");
+    git(&local, &["branch", "--track", "another", "origin/main"]);
+    let remote_tip = commit_file(&peer, "remote.txt", "peer\n", "theirs");
+    git(&peer, &["push", "origin", "main"]);
+    let hooks = local.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    git(&local, &["config", "core.hooksPath", ".git/hooks"]);
+    let hook = hooks.join("post-merge");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/another\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let preview = preview_sync(&target, SyncOrder::PullThenPush).unwrap();
+    let failure = run_remote_with_options(&preview, PullStrategy::Merge, &PushOptions::default())
+        .unwrap_err();
+    assert!(failure.fetched.is_some());
+    assert!(failure.message.contains("changed"), "{failure}");
+    assert_eq!(git(&local, &["branch", "--show-current"]), "another");
+    assert_eq!(git(&bare, &["rev-parse", "main"]), remote_tip);
+}
+
+#[test]
+fn sync_refuses_stale_push_endpoint_and_missing_or_local_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, _) = setup_remote_and_clones(&dir);
+    let initial = git(&bare, &["rev-parse", "main"]);
+    commit_file(&local, "local.txt", "local\n", "ours");
+    let preview = preview_sync(&target, SyncOrder::PushThenPull).unwrap();
+    git(&local, &["config", "remote.origin.pushurl", "../other.git"]);
+    assert!(
+        branch_ops::run_remote(&preview)
+            .unwrap_err()
+            .message
+            .contains("changed")
+    );
+    assert_eq!(git(&bare, &["rev-parse", "main"]), initial);
+    git(&local, &["branch", "--unset-upstream"]);
+    assert!(preview_sync(&target, SyncOrder::PushThenPull).is_err());
+    git(&local, &["branch", "other"]);
+    git(&local, &["branch", "--set-upstream-to=other"]);
+    assert!(preview_sync(&target, SyncOrder::PullThenPush).is_err());
 }
 
 #[test]

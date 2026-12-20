@@ -1287,7 +1287,7 @@ impl DesktopView {
                         NewBranch, Checkout, Merge, Rebase, Reset, BranchLog, CopyBranch,
                     ][..],
                 ),
-                (tr!(COMMON_REMOTE), &[Pull, Push, Refresh][..]),
+                (tr!(COMMON_REMOTE), &[Pull, Sync, Push, Refresh][..]),
             ] {
                 sections.push((
                     title,

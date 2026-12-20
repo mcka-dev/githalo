@@ -171,7 +171,11 @@ impl Command {
     }
 
     pub(super) fn label(self) -> &'static str {
-        self.descriptor().0
+        if self == Sync {
+            tr!(SYNC_TITLE)
+        } else {
+            self.descriptor().0
+        }
     }
     fn branch_action(self) -> bool {
         matches!(
@@ -209,7 +213,7 @@ impl Command {
     fn unsupported(self) -> bool {
         matches!(
             self,
-            Sync | StashSelection
+            StashSelection
                 | Investigate
                 | Flow
                 | SetExec
@@ -388,6 +392,7 @@ impl<'a> Availability<'a> {
             && v.workspace.selected_commits.len() <= 1;
         match c {
             Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,
+            Sync => v.can_start_repo_op() && v.has_sync_upstream(),
             PushTo => self.writable && v.can_push_current_to(),
             Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
                 v.active_worktree().is_some()
@@ -418,6 +423,14 @@ impl<'a> Availability<'a> {
 }
 
 impl DesktopView {
+    fn has_sync_upstream(&self) -> bool {
+        matches!(self.workspace.active_upstream(), Some((_, false)))
+            && matches!(
+                self.workspace.active_sync_counts(),
+                Some((Some(_), None, false))
+            )
+    }
+
     pub(super) fn working_file_side(&self, path: &std::path::Path) -> Option<DiffSide> {
         let daily = &self.workspace.daily;
         let snapshot = daily.changes.as_ref()?;
@@ -538,6 +551,7 @@ impl DesktopView {
         }
         match c {
             Pull => w.dispatch_action(Box::new(TriggerPull), cx),
+            Sync => self.prepare_remote(RemoteOperation::Sync(self.sync_order), w, cx),
             Push => w.dispatch_action(Box::new(TriggerPush), cx),
             PushTo => self.push_current_to(w, cx),
             Fetch => w.dispatch_action(Box::new(app_menu::TriggerFetch), cx),
@@ -752,13 +766,17 @@ impl DesktopView {
                 let (name, glyph, _) = command.descriptor();
                 let enabled = context.allows(command);
                 let shortcut = command.hint(self.workflow_keys);
-                let info = if enabled {
+                let info = if command == Sync && enabled {
+                    self.sync_order.label()
+                } else if enabled {
                     shortcut
                 } else if command.requires_git()
                     && !context.git_ready
                     && let Some(problem) = self.active_git_problem()
                 {
                     problem
+                } else if command == Sync && !self.has_sync_upstream() {
+                    tr!(SYNC_NEEDS_UPSTREAM)
                 } else if command.unsupported() {
                     tr!(WORKFLOW_UNSUPPORTED_ACTION)
                 } else {
@@ -807,8 +825,17 @@ impl DesktopView {
                     button = button.aria_disabled(true).opacity(0.52);
                 }
                 row = row.child(button);
-                if let Some(items) = dropdown(command) {
-                    let available = items.iter().any(|&cmd| context.allows(cmd));
+                let options = if command == Sync {
+                    Some((MenuKind::SyncOrder, true))
+                } else {
+                    dropdown(command).map(|items| {
+                        (
+                            MenuKind::Workflow(items),
+                            items.iter().any(|&cmd| context.allows(cmd)),
+                        )
+                    })
+                };
+                if let Some((menu, available)) = options {
                     row = row.child(
                         div()
                             .id(("workflow-dropdown", command as usize))
@@ -827,7 +854,7 @@ impl DesktopView {
                                     .button_feedback()
                                     .focus_visible(|s| s.bg(rgb(theme().active)))
                                     .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                                        v.open_menu(MenuKind::Workflow(items), e.position(), w, cx);
+                                        v.open_menu(menu.clone(), e.position(), w, cx);
                                     }))
                             }),
                     );
@@ -1130,8 +1157,8 @@ mod tests {
             }
         }
         assert_eq!(FILE_MENU.iter().copied().flatten().count(), 29);
+        assert!(!Sync.unsupported());
         for c in [
-            Sync,
             Investigate,
             Flow,
             StashSelection,

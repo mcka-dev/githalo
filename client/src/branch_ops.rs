@@ -18,8 +18,9 @@ mod remote;
 
 pub use remote::{
     PullStrategy, PushOptions, RemoteFailure, RemoteOperation, RemoteOutcome, RemotePreview,
-    RemoteProgress, preview_pull, preview_pull_branch, preview_push, preview_push_branch,
-    preview_push_to, run_remote, run_remote_with_options, run_remote_with_progress,
+    RemoteProgress, SyncOrder, preview_pull, preview_pull_branch, preview_push,
+    preview_push_branch, preview_push_to, preview_sync, run_remote, run_remote_with_options,
+    run_remote_with_progress,
 };
 
 const HEADS: &[u8] = b"refs/heads/";

@@ -2798,6 +2798,12 @@ impl DesktopView {
         let active_remote_pill: Option<(String, u32, u32, u32)> = if let Some(active) = active_write
         {
             match active.kind {
+                githalo::workspace::WriteKind::Sync => Some((
+                    tr!(SYNC_PROGRESS).to_owned(),
+                    theme().brand_bg,
+                    theme().brand_border,
+                    theme().brand_text,
+                )),
                 githalo::workspace::WriteKind::Pull => {
                     let text = match active.percent {
                         Some(p) => tr_format!(CommonPullP, p),

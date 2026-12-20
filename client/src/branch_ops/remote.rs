@@ -19,7 +19,9 @@ use crate::git::{
 use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
 mod recovery;
+mod sync;
 use recovery::fast_forward;
+pub use sync::{SyncOrder, preview_sync};
 
 /// Throttled real-time progress snapshot emitted while a remote Pull or Push is running.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +33,7 @@ pub struct RemoteProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemoteOperation {
     Pull,
+    Sync(SyncOrder),
     Push,
 }
 
@@ -71,6 +74,7 @@ pub struct PushOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemotePreview {
     kind: RemoteOperation,
+    sync_push: Option<Box<RemotePreview>>,
     explicit_destination: bool,
     state: WorktreeState,
     branch_ref: OsString,
@@ -93,11 +97,18 @@ impl RemotePreview {
 
     /// Up to seven local commits compared with the actual push target's tracking ref.
     pub fn outgoing(&self) -> Option<&[(String, String)]> {
+        if let Some(push) = &self.sync_push {
+            return push.outgoing();
+        }
         self.outgoing.as_deref()
     }
 
     pub fn kind(&self) -> RemoteOperation {
         self.kind
+    }
+
+    pub fn sync_push_url(&self) -> Option<&OsStr> {
+        self.sync_push.as_ref()?.remote_url()
     }
 
     pub fn worktree(&self) -> &WorktreeTarget {
@@ -239,6 +250,7 @@ fn preview_pull_for_branch(
     };
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
+        sync_push: None,
         explicit_destination: false,
         state,
         branch_ref,
@@ -363,6 +375,7 @@ fn preview_push_for_branch(
     });
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
+        sync_push: None,
         explicit_destination: destination.is_some(),
         state,
         branch_ref,
@@ -666,7 +679,7 @@ fn remote_endpoint(
         return Err(tr!(REMOTE_MUST_HAVE_SINGLE_VALID_URL).into());
     }
     let pack_key = match kind {
-        RemoteOperation::Pull => ".uploadpack",
+        RemoteOperation::Pull | RemoteOperation::Sync(_) => ".uploadpack",
         RemoteOperation::Push => ".receivepack",
     };
     let pack = config_values(&state.target.root, &remote_key(remote, pack_key))?
@@ -817,17 +830,19 @@ pub fn run_remote_with_progress(
     push: &PushOptions,
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<RemoteOutcome, Box<RemoteFailure>> {
-    verify_preview(preview)?;
+    let verified = verify_preview(preview)?;
     match preview.kind {
         RemoteOperation::Pull => run_pull(preview, pull, on_progress),
+        RemoteOperation::Sync(order) => sync::run_sync(verified, order, pull, on_progress),
         RemoteOperation::Push => {
             run_push(preview, push, on_progress).map_err(Box::<RemoteFailure>::from)
         }
     }
 }
 
-fn verify_preview(preview: &RemotePreview) -> Result<(), String> {
+fn verify_preview(preview: &RemotePreview) -> Result<RemotePreview, String> {
     let current = match (preview.kind, preview.is_current_branch) {
+        (RemoteOperation::Sync(order), _) => preview_sync(preview.worktree(), order),
         (RemoteOperation::Pull, true) => preview_pull(preview.worktree()),
         (RemoteOperation::Pull, false) => {
             preview_pull_branch(preview.worktree(), preview.branch_ref())
@@ -846,7 +861,7 @@ fn verify_preview(preview: &RemotePreview) -> Result<(), String> {
     if current != *preview {
         return Err(STALE.get().into());
     }
-    Ok(())
+    Ok(current)
 }
 
 enum PullIntegration {
@@ -1495,7 +1510,7 @@ fn pin_endpoint(
     let url_key = remote_key(
         &preview.remote,
         match preview.kind {
-            RemoteOperation::Pull => ".url",
+            RemoteOperation::Pull | RemoteOperation::Sync(_) => ".url",
             RemoteOperation::Push => ".pushurl",
         },
     );

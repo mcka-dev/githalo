@@ -34,6 +34,13 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
     let mut keys = vec![
         KeyBinding::new(primary_keystroke!("t"), TriggerPull, original),
         KeyBinding::new(
+            "ctrl-y",
+            Invoke(Command::Sync),
+            Some(
+                "WorkflowKeys > (WorkingFiles || CommitLog || HistoryFiles || BranchesTree || RepositoryRow || ProjectFileTree)",
+            ),
+        ),
+        KeyBinding::new(
             primary_keystroke!("shift-t"),
             app_menu::TriggerFetch,
             original,
@@ -848,8 +855,26 @@ mod tests {
                 .0
         };
         let profile = "GitClient WorkflowKeys";
+        for focus in [
+            "WorkingFiles",
+            "CommitLog",
+            "HistoryFiles",
+            "BranchesTree",
+            "RepositoryRow",
+            "ProjectFileTree",
+        ] {
+            assert_eq!(
+                resolve("ctrl-y", profile, focus)[0]
+                    .action()
+                    .as_any()
+                    .downcast_ref::<Invoke>(),
+                Some(&Invoke(Command::Sync))
+            );
+            assert!(resolve("ctrl-y", "GitClient", focus).is_empty());
+        }
         for context in ["GitClient", profile] {
             for focus in ["TextField", "CommitMessageInput", "CodeEditor"] {
+                assert!(resolve("ctrl-y", context, focus).is_empty());
                 assert!(resolve("ctrl-alt-r", context, focus).is_empty());
                 assert!(resolve("ctrl-alt-t", context, focus).is_empty());
             }
