@@ -2847,8 +2847,10 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PendingDirtyAction::CloseFile(path) => {
-                self.force_close_project_file(path, cx);
+            PendingDirtyAction::CloseFiles { target, paths } => {
+                if self.active_worktree() == Some(&target) {
+                    self.force_close_project_files(&paths, cx);
+                }
             }
             PendingDirtyAction::ReloadFile(path) => {
                 self.force_reload_project_file(path, cx);
@@ -2885,12 +2887,21 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.close_overlay(window, cx);
+        if let PendingDirtyAction::CloseFiles { target, .. } = &action
+            && self.active_worktree() != Some(target)
+        {
+            return;
+        }
         if !save_first {
             self.apply_pending_dirty_action_now(action, window, cx);
             return;
         }
         let saves = match &action {
-            PendingDirtyAction::CloseFile(path) | PendingDirtyAction::ReloadFile(path) => self
+            PendingDirtyAction::CloseFiles { paths, .. } => paths
+                .iter()
+                .filter_map(|path| self.file_viewer_ui.collect_dirty_save_for_path(path, cx))
+                .collect(),
+            PendingDirtyAction::ReloadFile(path) => self
                 .file_viewer_ui
                 .collect_dirty_save_for_path(path, cx)
                 .into_iter()
@@ -2898,10 +2909,22 @@ impl DesktopView {
             _ => self.file_viewer_ui.collect_dirty_saves(cx),
         };
         if saves.is_empty() {
-            self.apply_pending_dirty_action_now(action, window, cx);
+            if !self.pending_action_has_edits(&action, cx) {
+                self.apply_pending_dirty_action_now(action, window, cx);
+            }
             return;
         }
         self.save_editor_changes(saves, Some(action), window, cx);
+    }
+
+    fn pending_action_has_edits(&self, action: &PendingDirtyAction, cx: &App) -> bool {
+        match action {
+            PendingDirtyAction::CloseFiles { paths, .. } => paths
+                .iter()
+                .any(|path| self.file_viewer_ui.is_dirty(path, cx)),
+            PendingDirtyAction::ReloadFile(path) => self.file_viewer_ui.is_dirty(path, cx),
+            _ => self.file_viewer_ui.has_dirty_editors(cx),
+        }
     }
 
     fn save_editor_changes(
@@ -2940,14 +2963,7 @@ impl DesktopView {
                         );
                     } else if let Some(action) = action {
                         // Never close on edits made while the save was in flight.
-                        let dirty = match &action {
-                            PendingDirtyAction::CloseFile(path)
-                            | PendingDirtyAction::ReloadFile(path) => {
-                                view.file_viewer_ui.is_dirty(path, cx)
-                            }
-                            _ => view.file_viewer_ui.has_dirty_editors(cx),
-                        };
-                        if !dirty {
+                        if !view.pending_action_has_edits(&action, cx) {
                             view.apply_pending_dirty_action_now(action, window, cx);
                         }
                     }
@@ -2959,14 +2975,20 @@ impl DesktopView {
 
     fn unsaved_changes_dialog(&self, action: &PendingDirtyAction, cx: &mut Context<Self>) -> Div {
         let dirty_paths: Vec<PathBuf> = match action {
-            PendingDirtyAction::CloseFile(path) | PendingDirtyAction::ReloadFile(path) => {
-                vec![path.clone()]
-            }
+            PendingDirtyAction::CloseFiles { paths, .. } => paths
+                .iter()
+                .filter(|path| self.file_viewer_ui.is_dirty(path, cx))
+                .cloned()
+                .collect(),
+            PendingDirtyAction::ReloadFile(path) => vec![path.clone()],
             _ => self.file_viewer_ui.dirty_editor_paths(cx),
         };
         let count = dirty_paths.len().max(1);
         let desc = match action {
-            PendingDirtyAction::CloseFile(_) => {
+            PendingDirtyAction::CloseFiles { paths, .. } if paths.len() > 1 => {
+                tr_format!(WindowUnsavedCloseTabs, count)
+            }
+            PendingDirtyAction::CloseFiles { .. } => {
                 tr!(WINDOW_FILE_HAS_UNSAVED_CHANGES_SAVE_BEFORE_CLOSING_TAB).to_owned()
             }
             PendingDirtyAction::ReloadFile(_) => {

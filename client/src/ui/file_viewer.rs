@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
@@ -29,7 +30,26 @@ use super::operations::review_detail;
 use super::overlay::{
     Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading, menu_item, menu_rule,
 };
+use super::repo_tabs::CloseScope;
 use super::{Confirm, DesktopView, TextField, text_field};
+
+pub(super) struct FileTabTarget {
+    worktree: WorktreeTarget,
+    path: Rc<Path>,
+    active: bool,
+}
+
+impl FileTabTarget {
+    fn index(&self, view: &DesktopView) -> Option<usize> {
+        if view.active_worktree() != Some(&self.worktree) {
+            return None;
+        }
+        view.workspace
+            .open_project_files
+            .iter()
+            .position(|file| file.path == self.path.as_ref())
+    }
+}
 
 struct MarkdownLayout {
     mode: MarkdownViewMode,
@@ -940,29 +960,151 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn open_file_tab_menu(
+        &mut self,
+        path: Rc<Path>,
+        active: bool,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.active_worktree().cloned() else {
+            return;
+        };
+        let tab = FileTabTarget {
+            worktree,
+            path,
+            active,
+        };
+        self.open_menu(MenuKind::FileTab(Rc::new(tab)), position, window, cx);
+    }
+
+    pub(super) fn file_tab_menu(
+        &self,
+        tab: &Rc<FileTabTarget>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(anchor) = tab.index(self) else {
+            return Vec::new();
+        };
+        let copy = Rc::clone(tab);
+        let mut items = Vec::with_capacity(6);
+        items.extend([
+            menu_item(
+                "copy-file-tab-path",
+                tr!(COMMON_COPY_FILE_PATH),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    let absolute = copy.worktree.root.join(&copy.path);
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        absolute.to_string_lossy().into_owned(),
+                    ));
+                    view.close_overlay(window, cx);
+                },
+            ),
+            menu_rule(),
+        ]);
+        let count = self.workspace.open_project_files.len();
+        for (key, label, scope) in CloseScope::menu("close-file", tr!(LOG_CLOSE_FILE_TAB)) {
+            if !(0..count).any(|index| scope.includes(index, anchor)) {
+                items.push(super::commands::disabled_item(key, label.into(), "", false));
+                continue;
+            }
+            let hint = match (scope, tab.active) {
+                (CloseScope::This, true) if cfg!(target_os = "macos") => "Cmd+W",
+                (CloseScope::This, true) => "Ctrl+W",
+                _ => "",
+            };
+            let tab = Rc::clone(tab);
+            items.push(super::branches::menu_item_shortcut(
+                key,
+                label,
+                hint,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    let Some(anchor) = tab.index(view) else {
+                        return;
+                    };
+                    let paths = view
+                        .workspace
+                        .open_project_files
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| scope.includes(*index, anchor))
+                        .map(|(_, file)| file.path.clone())
+                        .collect();
+                    view.request_close_project_files(paths, window, cx);
+                },
+            ));
+        }
+        items
+    }
+
     pub(super) fn request_close_project_file(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_viewer_ui.is_dirty(&path, cx) {
+        self.request_close_project_files(vec![path], window, cx);
+    }
+
+    fn request_close_project_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths
+            .iter()
+            .any(|path| self.file_viewer_ui.is_dirty(path, cx))
+        {
+            let Some(target) = self.active_worktree().cloned() else {
+                return;
+            };
             self.open_confirmation(
-                Dialog::UnsavedChanges(PendingDirtyAction::CloseFile(path)),
+                Dialog::UnsavedChanges(PendingDirtyAction::CloseFiles {
+                    target,
+                    paths: paths.into(),
+                }),
                 window,
                 cx,
             );
             return;
         }
-        self.force_close_project_file(path, cx);
+        self.force_close_project_files(&paths, cx);
     }
 
-    pub(super) fn force_close_project_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.file_viewer_ui.pending_inline_blame.remove(&path);
-        self.file_viewer_ui.force_reload_paths.remove(&path);
-        self.file_viewer_ui.pending_markdown_anchors.remove(&path);
-        self.file_viewer_ui.markdown_previews.remove(&path);
-        self.dispatch(Action::CloseProjectFile(path), cx);
+    pub(super) fn force_close_project_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        // Close the active file last so the workspace selects a single surviving tab.
+        let mut active = None;
+        for path in paths.iter().rev() {
+            self.file_viewer_ui.pending_inline_blame.remove(path);
+            self.file_viewer_ui.force_reload_paths.remove(path);
+            self.file_viewer_ui.pending_markdown_anchors.remove(path);
+            if self.file_viewer_ui.pending_focus_path.as_ref() == Some(path) {
+                self.file_viewer_ui.pending_focus_path = None;
+            }
+            if self.workspace.active_project_file.as_ref() == Some(path) {
+                active = Some(path);
+            } else {
+                self.workspace
+                    .dispatch(Action::CloseProjectFile(path.clone()));
+            }
+        }
+        if let Some(path) = active {
+            self.workspace
+                .dispatch(Action::CloseProjectFile(path.clone()));
+            if self.file_viewer_ui.selected_tree_path.as_ref() == Some(path) {
+                self.file_viewer_ui.selected_tree_path = self.workspace.active_project_file.clone();
+            }
+        }
+        self.sync_after_dispatch(cx);
     }
 
     pub(super) fn request_reload_project_file(

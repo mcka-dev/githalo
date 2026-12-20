@@ -946,6 +946,7 @@ common-continue = Continue
 common-copy = Copy
 common-copy-absolute-path = Copy Absolute Path
 common-copy-relative-path = Copy Relative Path
+common-copy-file-path = Copy File Path
 common-copy-repository-path = Copy Repository Path
 common-create-branch = Create Branch
 common-create-branch-commit = Create Branch from Commit
@@ -3720,6 +3721,11 @@ window-unsaved-close =
     { $count ->
         [1] { $count } file has unsaved changes. Save before closing the window?
        *[other] { $count } files have unsaved changes. Save before closing the window?
+    }
+window-unsaved-close-tabs =
+    { $count ->
+        [1] { $count } file has unsaved changes. Save before closing the tabs?
+       *[other] { $count } files have unsaved changes. Save before closing the tabs?
     }
 window-unsaved-quit =
     { $count ->

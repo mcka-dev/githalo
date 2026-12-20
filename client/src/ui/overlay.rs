@@ -74,6 +74,7 @@ pub(super) enum MenuKind {
     #[cfg(windows)]
     Spelling(Rc<super::spelling::Report>),
     RepoTab(githalo::worktree::WorktreeId),
+    FileTab(Rc<super::file_viewer::FileTabTarget>),
     EditorTools,
     HistoryScope,
     WorkingDiffActions,
@@ -162,7 +163,10 @@ pub(super) enum PathOperation {
 
 #[derive(Clone, Debug)]
 pub(super) enum PendingDirtyAction {
-    CloseFile(PathBuf),
+    CloseFiles {
+        target: WorktreeTarget,
+        paths: Arc<[PathBuf]>,
+    },
     ReloadFile(PathBuf),
     SwitchRepo(super::repo_tabs::Switch),
     SwitchLinkedWorktree {
@@ -2174,6 +2178,7 @@ impl DesktopView {
                 settings
             }
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
+            MenuKind::FileTab(tab) => self.file_tab_menu(tab, cx),
             MenuKind::EditorTools => self.editor_tools(cx),
             MenuKind::HistoryScope => [
                 (true, tr!(COMMON_CURRENT_BRANCH)),

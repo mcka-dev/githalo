@@ -308,8 +308,9 @@ impl DesktopView {
                                         let label =
                                             if dirty { format!("● {name}") } else { name };
                                         let tip = open.path.display().to_string();
-                                        let p_open = open.path.clone();
-                                        let p_close = open.path.clone();
+                                        let p_open = Rc::<Path>::from(open.path.as_path());
+                                        let p_close = Rc::clone(&p_open);
+                                        let p_menu = Rc::clone(&p_open);
                                         workspace_tab(("project-file-tab", idx), tip, is_active)
                                             .pl(px(8.))
                                             .pr(px(4.))
@@ -326,16 +327,29 @@ impl DesktopView {
                                                     move |view, _, window, cx| {
                                                         cx.stop_propagation();
                                                         view.request_close_project_file(
-                                                            p_close.clone(),
+                                                            p_close.to_path_buf(),
                                                             window,
                                                             cx,
                                                         );
                                                     },
                                                 )),
                                             )
+                                            .on_aux_click(cx.listener(
+                                                move |view, event: &gpui::ClickEvent, window, cx| {
+                                                    if event.is_right_click() {
+                                                        view.open_file_tab_menu(
+                                                            Rc::clone(&p_menu),
+                                                            is_active,
+                                                            event.position(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ))
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 view.open_project_file_tab(
-                                                    p_open.clone(),
+                                                    p_open.to_path_buf(),
                                                     true,
                                                     window,
                                                     cx,

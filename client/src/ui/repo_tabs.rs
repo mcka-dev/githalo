@@ -134,11 +134,34 @@ impl PendingTabFile {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CloseScope {
+pub(super) enum CloseScope {
     This,
     Others,
     Left,
     Right,
+}
+
+impl CloseScope {
+    pub(super) fn includes(self, index: usize, anchor: usize) -> bool {
+        match self {
+            Self::This => index == anchor,
+            Self::Others => index != anchor,
+            Self::Left => index < anchor,
+            Self::Right => index > anchor,
+        }
+    }
+
+    pub(super) fn menu(
+        close_id: &'static str,
+        close_label: &'static str,
+    ) -> [(&'static str, &'static str, Self); 4] {
+        [
+            (close_id, close_label, Self::This),
+            ("close-others", tr!(NAV_CLOSE_OTHERS), Self::Others),
+            ("close-left", tr!(NAV_CLOSE_LEFT), Self::Left),
+            ("close-right", tr!(NAV_CLOSE_RIGHT), Self::Right),
+        ]
+    }
 }
 
 #[derive(Default)]
@@ -163,16 +186,10 @@ impl Rail {
         scope: CloseScope,
     ) -> impl Iterator<Item = WorktreeId> + '_ {
         let position = self.positions.get(&anchor).copied();
-        self.ids.iter().enumerate().filter_map(move |(index, id)| {
-            let at = position?;
-            let close = match scope {
-                CloseScope::This => index == at,
-                CloseScope::Others => index != at,
-                CloseScope::Left => index < at,
-                CloseScope::Right => index > at,
-            };
-            close.then_some(*id)
-        })
+        self.ids
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, id)| scope.includes(index, position?).then_some(*id))
     }
 
     fn rebuild(&mut self) {
@@ -1257,12 +1274,7 @@ impl DesktopView {
             },
         ));
         items.push(overlay::menu_rule());
-        for (key, label, scope) in [
-            ("close-repo", tr!(NAV_CLOSE), CloseScope::This),
-            ("close-others", tr!(NAV_CLOSE_OTHERS), CloseScope::Others),
-            ("close-left", tr!(NAV_CLOSE_LEFT), CloseScope::Left),
-            ("close-right", tr!(NAV_CLOSE_RIGHT), CloseScope::Right),
-        ] {
+        for (key, label, scope) in CloseScope::menu("close-repo", tr!(NAV_CLOSE)) {
             let hint = commands::close_repository_hint(
                 self.workflow_keys
                     && scope == CloseScope::This
