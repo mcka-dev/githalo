@@ -12,7 +12,7 @@ use githalo::diff_apply;
 use githalo::staging::{
     self, ChangeDiff, ChangeKind, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
 };
-use githalo::workspace::{Action, DailyAction, Panel, RepoOpAction, ReviewKind, WorktreeId};
+use githalo::workspace::{Action, DailyAction, Panel, ReviewKind, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
@@ -650,7 +650,8 @@ pub(super) struct DailyUi {
     drafts: BTreeMap<(WorktreeId, u64), Entity<TextField>>,
     recent_messages: Vec<String>,
     last_commit: Option<u64>,
-    amend: bool,
+    pub(super) amend: Option<super::commit_dialog::AmendDraft>,
+    pub(super) amend_check: Option<super::commit_dialog::AmendCheck>,
     selected_hunks: BTreeSet<usize>,
     pub(super) collapsed: HashSet<String>,
     pub(super) before_filter: Option<HashSet<String>>,
@@ -712,7 +713,8 @@ impl Default for DailyUi {
             drafts: BTreeMap::new(),
             recent_messages: Vec::new(),
             last_commit: None,
-            amend: false,
+            amend: None,
+            amend_check: None,
             selected_hunks: BTreeSet::new(),
             collapsed: HashSet::new(),
             before_filter: None,
@@ -884,6 +886,7 @@ impl DesktopView {
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_commit_amend(cx);
         if self.current_file_selection().is_none() {
             self.daily_ui.file_selection = None;
         }
@@ -893,7 +896,7 @@ impl DesktopView {
         let worktree = self.active_worktree().cloned();
         if self.daily_ui.worktree != worktree {
             self.daily_ui.worktree = worktree;
-            self.daily_ui.amend = false;
+            self.daily_ui.amend = None;
             self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
             self.daily_ui.before_filter = None;
@@ -917,7 +920,7 @@ impl DesktopView {
             self.daily_ui.last_commit = Some(receipt.id);
             if self.active_worktree() == Some(&receipt.worktree) {
                 // A rejected hook leaves the draft and Amend mode intact for retry.
-                self.daily_ui.amend = false;
+                self.daily_ui.amend = None;
             }
             let receipt_key = draft_key(&receipt.worktree);
             if let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&receipt_key) {
@@ -1002,8 +1005,7 @@ impl DesktopView {
             && let Some(worktree) = &self.daily_ui.worktree
         {
             let draft_height = self.daily_ui.draft_height;
-            let draft = self
-                .daily_ui
+            self.daily_ui
                 .drafts
                 .entry(draft_key(worktree))
                 .or_insert_with(|| {
@@ -1023,13 +1025,6 @@ impl DesktopView {
                     .detach();
                     draft
                 });
-            if self.daily_ui.amend
-                && let Some((msg_target, head_msg)) = self.workspace.repo_ops.head_message.take()
-                && &msg_target == worktree
-                && draft.read(cx).text().trim().is_empty()
-            {
-                draft.update(cx, |field, cx| field.set_text(head_msg, cx));
-            }
         }
         // A refresh can change a file's status while its tab is inactive.
         if self.daily_ui.filter.active()
@@ -1483,21 +1478,29 @@ impl DesktopView {
                 include_staged_only,
             }
         };
-        let amend = self
-            .daily_ui
-            .amend
-            .then(|| snapshot.head.oid.clone())
-            .flatten();
-        if self.daily_ui.amend && amend.is_none() {
-            return;
-        }
-        self.submit_commit_scope(scope, amend.as_deref(), push_after, window, cx);
+        let amend = if let Some(amend) = &self.daily_ui.amend {
+            if !amend.matches(snapshot) {
+                return;
+            }
+            snapshot.head.oid.clone()
+        } else {
+            None
+        };
+        self.submit_commit_scope(
+            scope,
+            amend.as_deref(),
+            self.commit_options(),
+            push_after,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn submit_commit_scope(
         &mut self,
         scope: CommitScope,
         amend: Option<&str>,
+        options: CommitOptions,
         push_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1511,8 +1514,6 @@ impl DesktopView {
         let Some(message) = self.draft().map(|d| d.read(cx).text().to_owned()) else {
             return;
         };
-        let options = self.commit_options();
-
         let (count, summary) = match &scope {
             CommitScope::AllStaged => {
                 let n = snapshot.staged.len();
@@ -1541,7 +1542,7 @@ impl DesktopView {
             CommitScope::Selected(_) => return,
         };
         if let Some(oid) = amend {
-            if snapshot.head.oid.as_deref() != Some(oid) || !self.can_start_repo_op() {
+            if snapshot.head.oid.as_deref() != Some(oid) || !self.can_amend_head() {
                 return;
             }
             let head = snapshot.head.clone();
@@ -1579,7 +1580,10 @@ impl DesktopView {
                     CommitScope::Selected(_) => return,
                 };
                 self.open_git_review(
-                    ReviewDialog::Commit { push_after },
+                    ReviewDialog::Commit {
+                        push_after,
+                        options,
+                    },
                     target,
                     action,
                     window,
@@ -2143,14 +2147,23 @@ impl DesktopView {
             return div();
         };
         let state = &self.workspace.daily;
-        let amend = self.daily_ui.amend;
+        let amend = self.daily_ui.amend.is_some();
+        let amend_problem = if self
+            .daily_ui
+            .amend
+            .as_ref()
+            .is_some_and(|a| state.changes.as_ref().is_some_and(|s| !a.matches(s)))
+        {
+            Some(tr!(COMMIT_FORM_HEAD_CHANGED))
+        } else {
+            self.amend_unavailable()
+        };
         let head_oid = state
             .changes
             .as_ref()
             .and_then(|s| s.head.oid.as_ref())
             .cloned();
-        let has_head = head_oid.is_some();
-        let can_toggle_amend = has_head && (amend || self.active_git_ready());
+        let can_toggle_amend = amend || amend_problem.is_none();
         let head_subject = head_oid.as_deref().filter(|_| amend).and_then(|oid| {
             self.workspace
                 .commits
@@ -2172,7 +2185,11 @@ impl DesktopView {
             && !self.has_ongoing_operation()
             && self.draft_ready(cx)
             && no_conflicts
-            && if amend { has_head } else { target_count > 0 };
+            && if amend {
+                amend_problem.is_none()
+            } else {
+                target_count > 0
+            };
 
         let draft_text = draft.read(cx).text();
         let first_line_chars = draft_text
@@ -2190,6 +2207,8 @@ impl DesktopView {
             tr!(COMMIT_WAITING_CURRENT_REPOSITORY_OPERATION).to_owned()
         } else if !no_conflicts {
             tr!(COMMIT_RESOLVE_CONFLICTS_BEFORE_COMMITTING).to_owned()
+        } else if let Some(reason) = amend_problem.filter(|_| amend) {
+            reason.to_owned()
         } else if let Some(hint) = scope_hint {
             if !self.draft_ready(cx) {
                 format!("{} · {}", hint, tr!(COMMIT_ENTER_MESSAGE))
@@ -2304,25 +2323,15 @@ impl DesktopView {
                             } else {
                                 theme().subtle
                             }))
-                            .when(can_toggle_amend, |row| {
-                                row.button_feedback()
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if !view.daily_ui.amend && !view.active_git_ready() {
-                                            return;
-                                        }
-                                        view.daily_ui.amend = !view.daily_ui.amend;
-                                        if view.daily_ui.amend
-                                            && let Some(target) = view.active_worktree().cloned()
-                                        {
-                                            view.dispatch_repo_op(
-                                                RepoOpAction::LoadHeadMessage { target },
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    }))
+                            .when_some(amend_problem, |row, reason| {
+                                row.tooltip(tooltip(reason.to_owned()))
                             })
-                            .child(check_indicator(amend && has_head))
+                            .when(can_toggle_amend, |row| {
+                                row.button_feedback().on_click(
+                                    cx.listener(|view, _, _, cx| view.toggle_commit_amend(cx)),
+                                )
+                            })
+                            .child(check_indicator(amend))
                             .child(tr!(COMMIT_AMEND_LAST_COMMIT_COMMIT))
                             .when(amend, |row| {
                                 row.when_some(head_oid.as_deref(), |r, oid| {
@@ -5615,7 +5624,10 @@ impl DesktopView {
         });
         let target = snapshot.worktree.clone();
         self.open_git_review(
-            ReviewDialog::Commit { push_after },
+            ReviewDialog::Commit {
+                push_after,
+                options: self.commit_options(),
+            },
             target,
             DailyAction::PrepareCommit {
                 snapshot,
@@ -5762,7 +5774,7 @@ fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::process::Command;
 
@@ -5803,7 +5815,7 @@ mod tests {
         }
     }
 
-    pub(super) fn run_test_git(root: &Path, args: &[&str]) {
+    pub(in crate::ui) fn run_test_git(root: &Path, args: &[&str]) {
         let mut cmd = Command::new("git");
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -5828,7 +5840,7 @@ mod tests {
         );
     }
 
-    pub(super) fn init_test_repo() -> (tempfile::TempDir, WorktreeTarget) {
+    pub(in crate::ui) fn init_test_repo() -> (tempfile::TempDir, WorktreeTarget) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         run_test_git(&root, &["init", "--quiet", "--initial-branch=main"]);

@@ -667,6 +667,9 @@ fn native_workflow_round_trip() {
                                 }
                                 10 => {
                                     assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))));
+                                    if !v.can_amend_head() {
+                                        return false;
+                                    }
                                     let draft = v.draft().unwrap().clone();
                                     // An empty draft receives the full original message.
                                     draft.update(cx, |field, cx| field.set_text(String::new(), cx));

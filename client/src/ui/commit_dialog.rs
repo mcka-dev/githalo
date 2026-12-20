@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -8,7 +8,7 @@ use std::{
 use githalo::{
     history::{self, Commit},
     i18n::msg,
-    staging::{ChangeKind, ChangesSnapshot, CommitScope, FileChange},
+    staging::{ChangeKind, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, FileChange},
     tr, tr_format,
     workspace::{Action, Panel},
     worktree::WorktreeTarget,
@@ -33,12 +33,59 @@ enum Source {
     Selected,
 }
 
-struct AmendDraft {
-    request: Rc<()>,
-    oid: String,
-    previous: String,
-    prefill: Option<String>,
+pub(super) struct AmendCheck {
+    target: WorktreeTarget,
+    head: Rc<ChangesHead>,
+    branches: Option<std::sync::Weak<githalo::branch_ops::BranchSnapshot>>,
+    result: Option<Result<Rc<AmendInfo>, String>>,
+}
+
+struct AmendInfo {
     published: bool,
+    message: String,
+}
+
+impl AmendInfo {
+    fn read(root: &Path, oid: &str) -> Result<Self, String> {
+        Ok(Self {
+            published: history::on_remote_tracking_branch(root, oid)?,
+            message: history::commit_message(root, oid)?,
+        })
+    }
+
+    fn unavailable(
+        result: Option<&Result<Rc<Self>, String>>,
+        allow_published: bool,
+    ) -> Option<&str> {
+        match result {
+            None => Some(tr!(COMMIT_FORM_CHECKING)),
+            Some(Err(error)) => Some(error),
+            Some(Ok(info)) if info.published && !allow_published => {
+                Some(tr!(COMMIT_FORM_AMEND_DISABLED))
+            }
+            Some(Ok(_)) => None,
+        }
+    }
+}
+
+pub(super) struct AmendDraft {
+    head: Rc<ChangesHead>,
+    previous: Option<String>,
+    info: Rc<AmendInfo>,
+}
+
+impl AmendDraft {
+    pub(super) fn matches(&self, snapshot: &ChangesSnapshot) -> bool {
+        snapshot.head == *self.head
+    }
+
+    fn restore(self, draft: &Entity<TextField>, cx: &mut Context<DesktopView>) {
+        if let Some(previous) = self.previous
+            && draft.read(cx).text() == self.info.message
+        {
+            draft.update(cx, |field, cx| field.set_text(previous, cx));
+        }
+    }
 }
 
 struct MessageLog {
@@ -71,28 +118,30 @@ pub(super) struct CommitDialog {
     source: Option<Source>,
     selected: Option<Rc<WorkingSelection>>,
     selection: BTreeMap<PathBuf, bool>,
+    excluded_staged: BTreeSet<PathBuf>,
     amend: Option<AmendDraft>,
     log: Option<MessageLog>,
     #[cfg(windows)]
     spelling: Option<Rc<super::spelling::Report>>,
     more: bool,
-    allow_published_amend: bool,
+    options: CommitOptions,
     error: Option<String>,
 }
 
 impl CommitDialog {
-    fn new(target: WorktreeTarget) -> Self {
+    fn new(target: WorktreeTarget, options: CommitOptions) -> Self {
         Self {
             target,
             source: None,
             selected: None,
             selection: BTreeMap::new(),
+            excluded_staged: BTreeSet::new(),
             amend: None,
             log: None,
             #[cfg(windows)]
             spelling: None,
-            more: false,
-            allow_published_amend: false,
+            more: options.sign_off || options.no_verify,
+            options,
             error: None,
         }
     }
@@ -123,7 +172,16 @@ impl CommitDialog {
                 .as_ref()
                 .expect("selected source")
                 .commit_scope(),
-            Source::Staged => CommitScope::AllStaged,
+            Source::Staged if self.excluded_staged.is_empty() => CommitScope::AllStaged,
+            Source::Staged => CommitScope::CheckedPaths {
+                include_full: Vec::new(),
+                include_staged_only: snapshot
+                    .staged
+                    .iter()
+                    .filter(|file| !self.excluded_staged.contains(&file.path))
+                    .map(|file| file.path.clone())
+                    .collect(),
+            },
             Source::Local => CommitScope::CheckedPaths {
                 include_full: snapshot
                     .unstaged
@@ -138,10 +196,10 @@ impl CommitDialog {
 
     fn amend_oid(&self, snapshot: &ChangesSnapshot) -> Option<&str> {
         let amend = self.amend.as_ref()?;
-        (amend.prefill.is_some()
-            && snapshot.head.oid.as_deref() == Some(amend.oid.as_str())
-            && (!amend.published || self.allow_published_amend))
-            .then_some(amend.oid.as_str())
+        amend
+            .matches(snapshot)
+            .then_some(amend.head.oid.as_deref())
+            .flatten()
     }
 }
 
@@ -174,7 +232,7 @@ impl DesktopView {
             self.dispatch(Action::ShowPanel(Panel::Commit), cx);
             self.graph_worktree = graph;
         }
-        let mut form = CommitDialog::new(target);
+        let mut form = CommitDialog::new(target, self.commit_options());
         if let Some(group) = self.working_group() {
             if !self.files_ready() || !group.clean {
                 return;
@@ -182,6 +240,7 @@ impl DesktopView {
             form.source = Some(Source::Selected);
             form.selected = Some(group.clone());
         }
+        self.sync_commit_amend(cx);
         self.open_confirmation(Dialog::Commit(form), w, cx);
         self.focus_commit_message(w, cx);
         self.refresh_app_menus(cx);
@@ -226,6 +285,10 @@ impl DesktopView {
                 self.focus_commit_message(w, cx);
                 true
             }
+            Some(Overlay::Dialog(Dialog::Commit(form))) if form.amend.is_some() => {
+                self.toggle_commit_amend(cx);
+                false
+            }
             Some(Overlay::Dialog(Dialog::AmendCommit(dialog))) if dialog.back.is_some() => {
                 let Some(form) = dialog.back.take() else {
                     return false;
@@ -239,81 +302,146 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn toggle_commit_amend(&mut self, cx: &mut Context<Self>) {
-        let git_ready = self.active_git_ready();
-        let target = self.active_worktree().cloned();
-        let Some(draft) = self.draft().cloned() else {
+    pub(super) fn sync_commit_amend(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.workspace.daily.changes.as_ref().filter(|s| {
+            self.workspace.panel == Panel::Commit && Some(&s.worktree) == self.active_worktree()
+        }) else {
+            self.daily_ui.amend_check = None;
             return;
         };
-        let text = draft.read(cx).text().to_owned();
-        let oid = self
-            .workspace
-            .daily
-            .changes
-            .as_ref()
-            .filter(|snapshot| Some(&snapshot.worktree) == target.as_ref())
-            .and_then(|snapshot| snapshot.head.oid.clone());
-        let Some(form) = self
-            .commit_form_mut()
-            .filter(|form| Some(&form.target) == target.as_ref())
-        else {
+        let Some(oid) = &snapshot.head.oid else {
+            self.daily_ui.amend_check = None;
             return;
         };
-        form.error = None;
-        if let Some(amend) = form.amend.take() {
-            if amend.prefill.as_deref() == Some(text.as_str()) {
-                draft.update(cx, |field, cx| field.set_text(amend.previous, cx));
-            }
-            cx.notify();
+        if !self.active_git_ready() || self.amend_check().is_some() {
             return;
         }
-        let Some(oid) = oid.filter(|_| git_ready) else {
-            return;
-        };
-        let root = form.target.root.clone();
-        let request = Rc::new(());
-        form.amend = Some(AmendDraft {
-            request: request.clone(),
-            oid: oid.clone(),
-            previous: text,
-            prefill: None,
-            published: false,
+        let head = Rc::new(snapshot.head.clone());
+        let root = snapshot.worktree.root.clone();
+        let oid = oid.clone();
+        self.daily_ui.amend_check = Some(AmendCheck {
+            target: snapshot.worktree.clone(),
+            head: head.clone(),
+            branches: self
+                .workspace
+                .daily
+                .branches
+                .as_ref()
+                .map(std::sync::Arc::downgrade),
+            result: None,
         });
-        let task = cx.background_spawn(async move {
-            let message = history::commit_message(&root, &oid)?;
-            let published = history::on_remote_tracking_branch(&root, &oid)?;
-            Ok::<_, String>((message, published))
-        });
+        let task = cx.background_spawn(async move { AmendInfo::read(&root, &oid) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                let Some(form) = view.commit_form_mut() else {
-                    return;
-                };
-                let Some(amend) = form
-                    .amend
+                if let Some(check) = view
+                    .daily_ui
+                    .amend_check
                     .as_mut()
-                    .filter(|amend| Rc::ptr_eq(&amend.request, &request))
-                else {
-                    return;
-                };
-                match result {
-                    Ok((message, published)) => {
-                        amend.published = published;
-                        if draft.read(cx).text() == amend.previous {
-                            draft.update(cx, |field, cx| field.set_text(message.clone(), cx));
-                        }
-                        amend.prefill = Some(message);
-                    }
-                    Err(error) => {
-                        form.amend = None;
-                        form.error = Some(error);
-                    }
+                    .filter(|check| Rc::ptr_eq(&check.head, &head))
+                {
+                    check.result = Some(result.map(Rc::new));
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn amend_check(&self) -> Option<&AmendCheck> {
+        let snapshot = self.workspace.daily.changes.as_ref()?;
+        let check = self.daily_ui.amend_check.as_ref()?;
+        // A fetch or push can change publication without changing HEAD.
+        let same_refs = match (&check.branches, &self.workspace.daily.branches) {
+            (Some(old), Some(new)) => old.as_ptr() == std::sync::Arc::as_ptr(new),
+            (None, None) => true,
+            _ => false,
+        };
+        (same_refs
+            && *check.head == snapshot.head
+            && check.target == snapshot.worktree
+            && Some(&check.target) == self.active_worktree())
+        .then_some(check)
+    }
+
+    pub(super) fn amend_unavailable(&self) -> Option<&str> {
+        if let Some(problem) = self.active_git_problem() {
+            return Some(problem);
+        }
+        let daily = &self.workspace.daily;
+        if daily.changes_summary.has_conflicts {
+            return Some(tr!(COMMIT_RESOLVE_CONFLICTS_BEFORE_COMMITTING));
+        }
+        if self.has_ongoing_operation() {
+            return Some(tr!(
+                COMMIT_CHECK_FINISH_CURRENT_GIT_OPERATION_BEFORE_COMMITTING
+            ));
+        }
+        if daily.changes.is_none() || daily.changes_loading || daily.awaiting_validation() {
+            return Some(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION));
+        }
+        if daily.changes.as_ref().is_some_and(|s| s.head.oid.is_none()) {
+            return Some(tr!(COMMIT_FORM_NO_HEAD));
+        }
+        if !self.can_start_repo_op() {
+            return Some(tr!(COMMIT_WAITING_CURRENT_REPOSITORY_OPERATION));
+        }
+        AmendInfo::unavailable(
+            self.amend_check().and_then(|check| check.result.as_ref()),
+            self.allow_published_amend,
+        )
+    }
+
+    pub(super) fn can_amend_head(&self) -> bool {
+        self.amend_unavailable().is_none()
+    }
+
+    pub(super) fn toggle_commit_amend(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft().cloned() else {
+            return;
+        };
+        let dialog = if let Some(Overlay::Dialog(Dialog::Commit(form))) = &self.overlay {
+            if form.amend.is_none() && self.form_snapshot(form).is_none() {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        let active = if let Some(form) = self.commit_form_mut() {
+            form.amend.take()
+        } else {
+            self.daily_ui.amend.take()
+        };
+        if let Some(amend) = active {
+            amend.restore(&draft, cx);
+        } else {
+            if !self.can_amend_head() {
+                return;
+            }
+            let Some(check) = self.amend_check() else {
+                return;
+            };
+            let Some(Ok(info)) = &check.result else {
+                return;
+            };
+            let text = draft.read(cx).text();
+            let amend = AmendDraft {
+                head: check.head.clone(),
+                previous: (dialog || text.trim().is_empty()).then(|| text.to_owned()),
+                info: info.clone(),
+            };
+            if amend.previous.is_some() {
+                draft.update(cx, |field, cx| {
+                    field.set_text(amend.info.message.clone(), cx)
+                });
+            }
+            if let Some(form) = self.commit_form_mut() {
+                form.amend = Some(amend);
+            } else {
+                self.daily_ui.amend = Some(amend);
+            }
+        }
         cx.notify();
     }
 
@@ -488,11 +616,13 @@ impl DesktopView {
             return;
         };
         let amend = form.amend_oid(snapshot).map(str::to_owned);
-        if form.log.is_some() || (form.amend.is_some() && amend.is_none()) {
+        if form.log.is_some()
+            || (form.amend.is_some() && (amend.is_none() || !self.can_amend_head()))
+        {
             return;
         }
         let scope = form.scope(snapshot);
-        self.submit_commit_scope(scope, amend.as_deref(), push, w, cx);
+        self.submit_commit_scope(scope, amend.as_deref(), form.options, push, w, cx);
     }
 
     #[cfg(windows)]
@@ -552,7 +682,17 @@ impl DesktopView {
         let snapshot = self.form_snapshot(form);
         let source = form.source(snapshot);
         let (rows, count) = snapshot.map_or((0, 0), |snap| match source {
-            Source::Staged => (snap.staged.len(), snap.staged.len()),
+            Source::Staged => {
+                let excluded = if form.excluded_staged.is_empty() {
+                    0
+                } else {
+                    snap.staged
+                        .iter()
+                        .filter(|file| form.excluded_staged.contains(&file.path))
+                        .count()
+                };
+                (snap.staged.len(), snap.staged.len() - excluded)
+            }
             Source::Local => (
                 snap.unstaged.len(),
                 snap.unstaged
@@ -566,36 +706,27 @@ impl DesktopView {
             }
         });
         let amend = form.amend.is_some();
-        let amend_ready = snapshot.is_some_and(|snapshot| form.amend_oid(snapshot).is_some());
+        let same_head = snapshot.is_some_and(|snapshot| form.amend_oid(snapshot).is_some());
         let git_ready = self.active_git_ready();
-        let can_amend = git_ready && snapshot.is_some_and(|snapshot| snapshot.head.oid.is_some());
+        let can_amend = snapshot.is_some() && self.can_amend_head();
         let enabled = snapshot.is_some()
             && self.commit_request_ready(cx)
-            && if amend { amend_ready } else { count > 0 };
-        let published = form.amend.as_ref().is_some_and(|amend| amend.published);
-        let status = if let Some(problem) = self.active_git_problem() {
-            problem
-        } else if published && !form.allow_published_amend {
-            tr!(COMMIT_FORM_PUBLISHED)
-        } else if amend && !amend_ready {
-            if form
-                .amend
-                .as_ref()
-                .is_some_and(|amend| amend.prefill.is_none())
-            {
-                tr!(COMMIT_FORM_LOADING_MESSAGE)
+            && if amend {
+                same_head && can_amend
             } else {
-                tr!(COMMIT_FORM_HEAD_CHANGED)
-            }
-        } else if self.workspace.daily.changes_summary.has_conflicts {
-            tr!(COMMIT_RESOLVE_CONFLICTS_BEFORE_COMMITTING)
-        } else if snapshot.is_none()
+                count > 0
+            };
+        let status = if snapshot.is_none()
             && source == Source::Selected
             && !self.workspace.daily.changes_loading
         {
             tr!(COMMIT_FORM_SELECTION_CHANGED)
-        } else if snapshot.is_none() || self.workspace.daily.changes_loading {
-            tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)
+        } else if amend && !same_head && snapshot.is_some() {
+            tr!(COMMIT_FORM_HEAD_CHANGED)
+        } else if let Some(reason) = self.amend_unavailable() {
+            reason
+        } else if form.amend.as_ref().is_some_and(|a| a.info.published) {
+            tr!(COMMIT_FORM_PUBLISHED)
         } else {
             ""
         };
@@ -625,13 +756,17 @@ impl DesktopView {
                         } else {
                             file?.path.as_path()
                         };
-                        let enabled = source == Source::Local
-                            && file.is_some_and(|f| !matches!(f.kind, ChangeKind::Conflicted(_)));
-                        let checked = file.is_some_and(|f| form.includes_local(f));
+                        let enabled =
+                            file.is_some_and(|f| !matches!(f.kind, ChangeKind::Conflicted(_)));
+                        let checked = match source {
+                            Source::Staged => !form.excluded_staged.contains(path),
+                            Source::Local => file.is_some_and(|f| form.includes_local(f)),
+                            Source::Selected => true,
+                        };
                         Some(
                             div()
                                 .id(("commit-form-file", index))
-                                .h(px(26.))
+                                .h(px(28.))
                                 .px(px(8.))
                                 .flex()
                                 .items_center()
@@ -648,15 +783,26 @@ impl DesktopView {
                                         .button_feedback()
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(form) = view.commit_form_mut() {
-                                                form.selection
-                                                    .insert(toggle_path.clone(), !checked);
+                                                if source == Source::Staged {
+                                                    if checked {
+                                                        form.excluded_staged
+                                                            .insert(toggle_path.clone());
+                                                    } else {
+                                                        form.excluded_staged.remove(&toggle_path);
+                                                    }
+                                                } else {
+                                                    form.selection
+                                                        .insert(toggle_path.clone(), !checked);
+                                                }
                                                 cx.notify();
                                             }
                                         }))
                                 })
-                                .when(source == Source::Local, |row| {
-                                    row.child(check_indicator(checked))
-                                })
+                                .child(
+                                    check_indicator(checked)
+                                        .when(!enabled, |mark| mark.opacity(0.5)),
+                                )
+                                .child(super::file_icons::file_type_icon(path).size(px(16.)))
                                 .child(elide(file_name(path)).w(px(200.)))
                                 .child(
                                     elide(directory_name(path))
@@ -669,19 +815,29 @@ impl DesktopView {
             }),
         )
         .h((height * 0.26).clamp(px(84.), px(280.)));
+        let staged = snapshot.is_some_and(|s| !s.staged.is_empty());
+        let local = snapshot.is_some_and(|s| !s.unstaged.is_empty());
+        let selected = form.selected.is_some() && snapshot.is_some();
+        let switchable = (staged && local) || (selected && (staged || local));
         let mode = |value, id, label, cx: &mut Context<Self>| {
-            text_button(id, label, source == value)
-                .aria_toggled(if source == value {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
+            let available = match value {
+                Source::Staged => staged,
+                Source::Local => local,
+                Source::Selected => selected,
+            };
+            commit_option(
+                id,
+                label,
+                source == value,
+                available && (switchable || source != value),
+                Role::RadioButton,
+                cx.listener(move |view, _, _, cx| {
                     if let Some(form) = view.commit_form_mut() {
                         form.source = Some(value);
                         cx.notify();
                     }
-                }))
+                }),
+            )
         };
         div().min_h_0().child(
             div()
@@ -699,7 +855,12 @@ impl DesktopView {
                 .on_action(cx.listener(|view, _: &CommitAndPushNow, w, cx| {
                     view.submit_commit_dialog(true, w, cx)
                 }))
-                .child(dialog_heading(tr!(COMMIT_FORM_TITLE)))
+                .child(dialog_heading(tr!(COMMIT_FORM_HEADING)))
+                .child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(COMMIT_FORM_INSTRUCTIONS)),
+                )
                 .child(
                     div()
                         .flex()
@@ -741,15 +902,7 @@ impl DesktopView {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .bg(rgb(theme().panel))
-                                .child(
-                                    div()
-                                        .w(if source == Source::Local {
-                                            px(222.)
-                                        } else {
-                                            px(200.)
-                                        })
-                                        .child(tr!(COMMIT_FORM_NAME)),
-                                )
+                                .child(div().w(px(246.)).pl(px(46.)).child(tr!(COMMIT_FORM_NAME)))
                                 .child(tr!(COMMIT_FORM_DIRECTORY)),
                         )
                         .child(list),
@@ -758,12 +911,13 @@ impl DesktopView {
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(px(8.))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(tr!(COMMON_COMMIT_MESSAGE)),
                         )
+                        .child(div().flex_1())
                         .children({
                             #[cfg(windows)]
                             {
@@ -792,109 +946,112 @@ impl DesktopView {
                 )
                 .children(self.draft().cloned())
                 .child(
-                    command_button(
-                        "commit-form-amend",
-                        tr!(COMMIT_AMEND_LAST_COMMIT),
-                        false,
-                        can_amend || amend,
-                    )
-                    .role(Role::CheckBox)
-                    .aria_toggled(if amend { Toggled::True } else { Toggled::False })
-                    .when(can_amend || amend, |button| {
-                        button.on_click(cx.listener(|view, _, _, cx| view.toggle_commit_amend(cx)))
-                    }),
-                )
-                .child(
-                    text_button("commit-form-more", tr!(COMMIT_FORM_MORE), form.more).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            if let Some(form) = view.commit_form_mut() {
-                                form.more = !form.more;
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                )
-                .when(published, |panel| {
-                    panel.child(
-                        text_button(
-                            "commit-form-allow-published",
-                            tr!(COMMIT_FORM_ALLOW_PUBLISHED),
-                            form.allow_published_amend,
-                        )
-                        .role(Role::CheckBox)
-                        .aria_toggled(if form.allow_published_amend {
-                            Toggled::True
-                        } else {
-                            Toggled::False
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(form) = view.commit_form_mut() {
-                                form.allow_published_amend = !form.allow_published_amend;
-                                cx.notify();
-                            }
-                        })),
-                    )
-                })
-                .when(form.more, |panel| {
-                    panel.child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                text_button(
-                                    "commit-form-sign-off",
-                                    tr!(COMMIT_FORM_SIGN_OFF),
-                                    self.commit_sign_off,
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.commit_sign_off = !view.commit_sign_off;
-                                        view.save_preferences();
-                                        cx.notify();
-                                    },
-                                )),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(4.))
+                        .child(commit_option(
+                            "commit-form-amend",
+                            tr!(COMMIT_AMEND_LAST_COMMIT),
+                            amend,
+                            amend || can_amend,
+                            Role::CheckBox,
+                            cx.listener(|view, _, _, cx| view.toggle_commit_amend(cx)),
+                        ))
+                        .when(!status.is_empty(), |panel| {
+                            panel.child(
+                                div()
+                                    .pl(px(24.))
+                                    .text_sm()
+                                    .text_color(rgb(theme().muted))
+                                    .child(status.to_owned()),
                             )
-                            .child(
-                                text_button(
-                                    "commit-form-review",
-                                    tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT),
-                                    self.commit_review_before,
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.commit_review_before = !view.commit_review_before;
-                                        view.save_preferences();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                })
-                .when(self.commit_no_verify, |panel| {
+                        })
+                        .child(commit_option(
+                            "commit-form-more",
+                            tr!(COMMIT_FORM_MORE),
+                            form.more,
+                            true,
+                            Role::CheckBox,
+                            cx.listener(|view, _, _, cx| {
+                                if let Some(form) = view.commit_form_mut() {
+                                    form.more = !form.more;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .when(form.more, |panel| {
+                            panel.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .pl(px(24.))
+                                    .gap(px(4.))
+                                    .child(commit_option(
+                                        "commit-form-sign-off",
+                                        tr!(COMMIT_FORM_SIGN_OFF),
+                                        form.options.sign_off,
+                                        true,
+                                        Role::CheckBox,
+                                        cx.listener(|view, _, _, cx| {
+                                            if let Some(form) = view.commit_form_mut() {
+                                                form.options.sign_off = !form.options.sign_off;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(commit_option(
+                                        "commit-form-bypass",
+                                        tr!(COMMIT_FORM_BYPASS),
+                                        form.options.no_verify,
+                                        true,
+                                        Role::CheckBox,
+                                        cx.listener(|view, _, _, cx| {
+                                            if let Some(form) = view.commit_form_mut() {
+                                                form.options.no_verify = !form.options.no_verify;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(commit_option(
+                                        "commit-form-review",
+                                        tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT),
+                                        self.commit_review_before,
+                                        true,
+                                        Role::CheckBox,
+                                        cx.listener(|view, _, _, cx| {
+                                            view.commit_review_before = !view.commit_review_before;
+                                            view.save_preferences();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        }),
+                )
+                .when(form.options.no_verify, |panel| {
                     panel.child(super::daily::skipped_checks_notice())
-                })
-                .when(!status.is_empty(), |panel| {
-                    panel.child(div().text_color(rgb(theme().muted)).child(status))
                 })
                 .when_some(form.error.clone(), |panel, error| {
                     panel.child(div().text_color(rgb(theme().warning)).child(error))
                 })
                 .child(
                     div()
+                        .border_t_1()
+                        .border_color(rgb(theme().border))
+                        .pt(px(8.))
                         .flex()
                         .gap(px(8.))
                         .justify_end()
                         .child(
                             command_button(
                                 "commit-form-submit",
-                                if amend {
-                                    tr!(COMMIT_AMEND_COMMIT)
-                                } else {
-                                    tr!(COMMIT_FORM_TITLE)
-                                },
+                                tr!(COMMIT_FORM_TITLE),
                                 true,
                                 enabled,
                             )
+                            .w(px(120.))
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(|view, _, w, cx| {
                                     view.submit_commit_dialog(false, w, cx)
@@ -908,6 +1065,7 @@ impl DesktopView {
                                 false,
                                 enabled,
                             )
+                            .w(px(120.))
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(|view, _, w, cx| {
                                     view.submit_commit_dialog(true, w, cx)
@@ -916,6 +1074,7 @@ impl DesktopView {
                         )
                         .child(
                             text_button("commit-form-cancel", tr!(COMMON_CANCEL), false)
+                                .w(px(120.))
                                 .on_click(cx.listener(|view, _, w, cx| view.close_overlay(w, cx))),
                         ),
                 ),
@@ -1070,6 +1229,42 @@ impl DesktopView {
     }
 }
 
+fn commit_option(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    enabled: bool,
+    role: Role,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .role(role)
+        .aria_label(label)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .aria_disabled(!enabled)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(24.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .when(enabled, |row| {
+            row.tab_index(0).button_feedback().on_click(on_click)
+        })
+        .when(!enabled, |row| row.opacity(0.5))
+        .child(if role == Role::RadioButton {
+            super::admin::radio_dot(checked)
+        } else {
+            check_indicator(checked)
+        })
+        .child(label)
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -1081,4 +1276,71 @@ fn directory_name(path: &Path) -> String {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| ".".into(), |path| path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::daily::tests::{init_test_repo, run_test_git};
+    use githalo::staging::changes;
+
+    #[test]
+    fn amend_requires_a_successful_check_and_explicit_permission_for_published_history() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        assert!(AmendInfo::unavailable(None, true).is_some());
+        assert!(AmendInfo::unavailable(Some(&Err("read failed".into())), true).is_some());
+        run_test_git(
+            root,
+            &["commit", "--allow-empty", "-qm", "subject", "-m", "body"],
+        );
+        let head = changes(&target).unwrap().head;
+        let read = || AmendInfo::read(root, head.oid.as_deref().unwrap()).map(Rc::new);
+        let local = read();
+        assert_eq!(local.as_ref().unwrap().message, "subject\n\nbody");
+        assert!(AmendInfo::unavailable(Some(&local), false).is_none());
+        run_test_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let published = read();
+        assert!(AmendInfo::unavailable(Some(&published), false).is_some());
+        assert!(AmendInfo::unavailable(Some(&published), true).is_none());
+
+        let draft = AmendDraft {
+            head: Rc::new(head),
+            previous: None,
+            info: local.unwrap(),
+        };
+        assert!(draft.matches(&changes(&target).unwrap()));
+        run_test_git(root, &["switch", "-qc", "another"]);
+        assert!(!draft.matches(&changes(&target).unwrap()));
+    }
+
+    #[test]
+    fn staged_selection_and_local_edits_use_independent_scopes() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        for path in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(path), "staged").unwrap();
+        }
+        run_test_git(root, &["add", "a.txt", "b.txt"]);
+        std::fs::write(root.join("a.txt"), "local edit").unwrap();
+        let snapshot = changes(&target).unwrap();
+        let mut form = CommitDialog::new(target, CommitOptions::default());
+        assert_eq!(form.scope(&snapshot), CommitScope::AllStaged);
+        form.excluded_staged.insert("b.txt".into());
+        assert_eq!(
+            form.scope(&snapshot),
+            CommitScope::CheckedPaths {
+                include_full: vec![],
+                include_staged_only: vec!["a.txt".into()],
+            }
+        );
+        form.source = Some(Source::Local);
+        assert_eq!(
+            form.scope(&snapshot),
+            CommitScope::CheckedPaths {
+                include_full: vec!["a.txt".into()],
+                include_staged_only: vec![],
+            }
+        );
+    }
 }

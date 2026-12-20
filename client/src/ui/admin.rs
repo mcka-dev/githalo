@@ -6202,6 +6202,20 @@ impl DesktopView {
                     ),
             )
             .child(self.settings_default_clone_dir_section(cx))
+            .child(settings_section_label(tr!(COMMIT_FORM_TITLE)))
+            .child(settings_toggle_row(
+                "settings-allow-published-amend",
+                tr!(COMMIT_FORM_ALLOW_PUBLISHED),
+                tr!(COMMIT_FORM_ALLOW_PUBLISHED_HINT),
+                None,
+                self.allow_published_amend,
+                true,
+                cx.listener(|view, _, _, cx| {
+                    view.allow_published_amend = !view.allow_published_amend;
+                    view.save_preferences();
+                    cx.notify();
+                }),
+            ))
             .child(self.settings_git_paths_section(cx))
     }
 
@@ -7322,7 +7336,7 @@ fn settings_card() -> Div {
         .flex_col()
 }
 
-fn radio_dot(selected: bool) -> Div {
+pub(super) fn radio_dot(selected: bool) -> Div {
     div()
         .size(px(15.))
         .flex_shrink_0()

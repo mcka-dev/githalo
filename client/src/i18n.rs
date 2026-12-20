@@ -523,6 +523,7 @@ pub struct AppPreferences {
     pub commit_review_before: bool,
     pub commit_sign_off: bool,
     pub commit_no_verify: bool,
+    pub allow_published_amend: bool,
     pub commit_show_conventional: bool,
     pub show_changes_to_parents: bool,
     /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
@@ -636,6 +637,7 @@ impl Default for AppPreferences {
             commit_review_before: false,
             commit_sign_off: false,
             commit_no_verify: false,
+            allow_published_amend: false,
             commit_show_conventional: false,
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
@@ -835,6 +837,7 @@ impl AppPreferences {
                 "commit_review_before" => prefs.commit_review_before = parse_bool(value),
                 "commit_sign_off" => prefs.commit_sign_off = parse_bool(value),
                 "commit_no_verify" => prefs.commit_no_verify = parse_bool(value),
+                "allow_published_amend" => prefs.allow_published_amend = parse_bool(value),
                 "commit_show_conventional" => prefs.commit_show_conventional = parse_bool(value),
                 "show_changes_to_parents" => prefs.show_changes_to_parents = parse_bool(value),
                 "markdown_view_mode" => {
@@ -1086,8 +1089,8 @@ impl AppPreferences {
             self.start_working_tree, self.workflow_keys, self.working_files_height, self.show_workflow_toolbar,
         ));
         content.push_str(&format!(
-            "working_journal_collapsed={}\n",
-            self.working_journal_collapsed
+            "working_journal_collapsed={}\nallow_published_amend={}\n",
+            self.working_journal_collapsed, self.allow_published_amend
         ));
         if let Some(height) = self.working_journal_height {
             content.push_str(&format!("working_journal_height={height}\n"));
@@ -1355,6 +1358,7 @@ mod tests {
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
         assert!(!legacy.use_gravatar);
+        assert!(!legacy.allow_published_amend);
         fs::write(&path, "use_gravatar=invalid\n").unwrap();
         assert!(!AppPreferences::load(&path).use_gravatar);
         assert!(legacy.commit_refs_expanded);
@@ -1436,6 +1440,7 @@ mod tests {
             commit_review_before: true,
             commit_sign_off: true,
             commit_no_verify: true,
+            allow_published_amend: true,
             commit_show_conventional: true,
             show_changes_to_parents: true,
             markdown_view_mode: MarkdownViewMode::Preview,

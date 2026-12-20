@@ -164,11 +164,9 @@ pub enum RepoOpAction {
         head: ChangesHead,
         files: Vec<(DiffSide, FileChange)>,
     },
-    LoadHeadMessage {
-        target: WorktreeTarget,
-    },
     AmendCommit {
         target: WorktreeTarget,
+        allow_published: bool,
         snapshot: Arc<ChangesSnapshot>,
         head_oid: String,
         scope: CommitScope,
@@ -387,7 +385,6 @@ pub struct RepoOpsState {
     pub conflict_loading: bool,
     pub conflict_attention_seq: u64,
     pub conflict_attention_target: Option<WorktreeTarget>,
-    pub head_message: Option<(WorktreeTarget, String)>,
     pub remotes: Option<(WorktreeTarget, Vec<RemoteEntry>)>,
     pub remotes_loading: bool,
     pub tags: Option<(WorktreeTarget, Vec<TagInfo>)>,
@@ -416,7 +413,6 @@ pub struct RepoOpsState {
     state_request: u64,
     preview_request: u64,
     conflict_request: u64,
-    head_msg_request: u64,
     remotes_request: u64,
     tags_request: u64,
     remote_branches_request: u64,
@@ -506,7 +502,6 @@ pub(super) enum RepoOpEvent {
     States(u64, Box<RepoOpStates>),
     Preview(u64, Result<RepoOpPreview, String>),
     Conflict(u64, Result<Box<ThreeWayConflict>, String>),
-    HeadMessage(u64, WorktreeTarget, Result<String, String>),
     Remotes(u64, WorktreeTarget, Result<Vec<RemoteEntry>, String>),
     Tags(u64, WorktreeTarget, Result<Vec<TagInfo>, String>),
     RemoteBranches(u64, WorktreeTarget, Result<Vec<String>, String>),
@@ -1263,19 +1258,9 @@ impl Workspace {
                     )))
                 });
             }
-            RepoOpAction::LoadHeadMessage { target } => {
-                if self.current_target().as_ref() != Some(&target) {
-                    return;
-                }
-                let request = self.next_id();
-                self.repo_ops.head_msg_request = request;
-                self.runtime.detail.run(move || {
-                    let result = conflict_ops::read_head_message(&target);
-                    event(RepoOpEvent::HeadMessage(request, target, result))
-                });
-            }
             RepoOpAction::AmendCommit {
                 target,
+                allow_published,
                 snapshot,
                 head_oid,
                 scope,
@@ -1283,6 +1268,11 @@ impl Workspace {
                 options,
             } => {
                 self.write(target.clone(), move || {
+                    if !allow_published
+                        && crate::history::on_remote_tracking_branch(&target.root, &head_oid)?
+                    {
+                        return Err(tr!(COMMIT_FORM_AMEND_DISABLED).to_owned());
+                    }
                     let oid = staging::amend_with_scope(
                         &target, &snapshot, &head_oid, scope, &message, options,
                     )?;
@@ -2288,15 +2278,6 @@ impl Workspace {
                         self.repo_ops.error = Some(err.clone());
                         self.daily_error(err);
                     }
-                }
-            }
-            RepoOpEvent::HeadMessage(serial, target, result)
-                if serial == self.repo_ops.head_msg_request =>
-            {
-                if let Ok(message) = result
-                    && self.current_target().as_ref() == Some(&target)
-                {
-                    self.repo_ops.head_message = Some((target, message));
                 }
             }
             RepoOpEvent::Remotes(serial, target, result)

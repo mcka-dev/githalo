@@ -24,6 +24,7 @@ use super::{Confirm, DesktopView, TextField};
 pub(super) enum ReviewDialog {
     Commit {
         push_after: bool,
+        options: githalo::staging::CommitOptions,
     },
     Pull {
         strategy: PullStrategy,
@@ -46,8 +47,12 @@ fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> 
 impl ReviewDialog {
     fn title(&self) -> &'static str {
         match self {
-            Self::Commit { push_after: true } => tr!(REVIEW_CONFIRM_COMMIT_PUSH),
-            Self::Commit { push_after: false } => tr!(REVIEW_CONFIRM_COMMIT),
+            Self::Commit {
+                push_after: true, ..
+            } => tr!(REVIEW_CONFIRM_COMMIT_PUSH),
+            Self::Commit {
+                push_after: false, ..
+            } => tr!(REVIEW_CONFIRM_COMMIT),
             Self::Pull {
                 branch_ref: Some(_),
                 ..
@@ -64,8 +69,12 @@ impl ReviewDialog {
 
     fn confirm_label(&self) -> &'static str {
         match self {
-            Self::Commit { push_after: true } => tr!(REVIEW_COMMIT_OPEN_PUSH),
-            Self::Commit { push_after: false } => tr!(REVIEW_COMMIT),
+            Self::Commit {
+                push_after: true, ..
+            } => tr!(REVIEW_COMMIT_OPEN_PUSH),
+            Self::Commit {
+                push_after: false, ..
+            } => tr!(REVIEW_COMMIT),
             Self::Pull {
                 branch_ref: Some(_),
                 ..
@@ -1028,7 +1037,10 @@ impl DesktopView {
             ReviewKind::Commit { .. } => true,
         };
         match kind {
-            ReviewDialog::Commit { push_after } => {
+            ReviewDialog::Commit {
+                push_after,
+                options,
+            } => {
                 if push_after {
                     self.pending_push_commit = Some(target);
                 } else {
@@ -1037,7 +1049,7 @@ impl DesktopView {
                 self.dispatch_daily(
                     DailyAction::ConfirmCommit {
                         id: review_id,
-                        options: self.commit_options(),
+                        options,
                     },
                     cx,
                 );
@@ -1105,7 +1117,15 @@ impl DesktopView {
                     message,
                     scope,
                 } => {
-                    let push_after = matches!(kind, ReviewDialog::Commit { push_after: true });
+                    let push_after = matches!(
+                        kind,
+                        ReviewDialog::Commit {
+                            push_after: true,
+                            ..
+                        }
+                    );
+                    let bypass =
+                        matches!(kind, ReviewDialog::Commit { options, .. } if options.no_verify);
                     let files = preview
                         .files
                         .iter()
@@ -1125,7 +1145,7 @@ impl DesktopView {
                         ))
                         .child(review_detail(tr!(REVIEW_COMMIT_SCOPE), scope.clone()))
                         .child(review_detail(tr!(COMMON_COMMIT_MESSAGE), message.clone()))
-                        .when(self.commit_no_verify, |pane| {
+                        .when(bypass, |pane| {
                             pane.child(super::daily::skipped_checks_notice())
                         })
                         .child(review_detail(tr!(COMMON_CHANGED_FILES), files))
@@ -1151,7 +1171,7 @@ impl DesktopView {
                                 .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(Overlay::Dialog(Dialog::GitReview {
-                                        kind: ReviewDialog::Commit { push_after },
+                                        kind: ReviewDialog::Commit { push_after, .. },
                                         ..
                                     })) = &mut view.overlay
                                     {

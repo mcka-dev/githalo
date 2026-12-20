@@ -3099,6 +3099,7 @@ impl DesktopView {
         let target = dialog.target.clone();
         let action = RepoOpAction::AmendCommit {
             target: target.clone(),
+            allow_published: self.allow_published_amend,
             snapshot: dialog.snapshot.clone(),
             head_oid: dialog.head_oid.clone(),
             scope: dialog.scope.clone(),
