@@ -1765,6 +1765,7 @@ log-select-commit-view-details-changed-files = Select a commit to view details a
 log-selected-commits = Selected Commits
 log-selected-loaded = { $selected-count } selected · { $total } loaded
 log-show = Show
+log-show-local-changes = Show Local Changes
 log-showing-absolute-time-switch-relative-time = Showing absolute time. Switch to relative time.
 log-showing-relative-time-switch-absolute-time = Showing relative time. Switch to absolute time.
 log-start-file = · Start of file

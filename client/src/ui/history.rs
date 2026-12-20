@@ -735,10 +735,12 @@ impl DesktopView {
         )
     }
 
+    fn log_shows_checkout(&self, cx: &App) -> bool {
+        self.search.read(cx).text().trim().is_empty() && self.log_scope_includes_worktree()
+    }
+
     pub(super) fn log_has_worktree(&self, cx: &App) -> bool {
-        self.repo_view_panel() == super::Panel::Repositories
-            && self.search.read(cx).text().trim().is_empty()
-            && self.log_scope_includes_worktree()
+        self.repo_view_panel() == super::Panel::Repositories && self.log_shows_checkout(cx)
     }
 
     pub(super) fn select_log_worktree(&mut self, cx: &mut Context<Self>) {
@@ -1198,6 +1200,7 @@ impl DesktopView {
             .min_h_0()
             .flex_1()
             .children(self.ongoing_operation_banner(cx))
+            .children(self.file_history_changes_banner(cx))
             .children(header_row)
             .when(has_worktree && count == 0, |col| {
                 col.child(
@@ -1207,6 +1210,59 @@ impl DesktopView {
                 )
             })
             .child(content)
+    }
+
+    // Files keeps local changes outside the commit list so navigation stays commit-based.
+    fn file_history_changes_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.repo_view_panel() != super::Panel::ProjectFiles || !self.log_shows_checkout(cx) {
+            return None;
+        }
+        let changes = self
+            .workspace
+            .tab_indicators()
+            .changes
+            .filter(|c| c.files > 0)?;
+        let t = theme();
+        let (bg, border, label) = if changes.has_conflicts {
+            (
+                t.danger_bg,
+                t.danger_border,
+                tr_format!(SidebarLocalChangeConflicts, files = changes.files),
+            )
+        } else {
+            (
+                t.warn_bg,
+                t.warn_border,
+                tr_format!(LogWorkingTreeChanged, count = changes.files),
+            )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .min_w_0()
+                .px(px(12.))
+                .py(px(4.))
+                .gap(px(8.))
+                .bg(rgb(bg))
+                .border_b_1()
+                .border_color(rgb(border))
+                .text_size(rems(0.75))
+                .text_color(rgb(t.text))
+                .child(elide(label).flex_1())
+                .child(
+                    text_button(
+                        "files-show-local-changes",
+                        tr!(LOG_SHOW_LOCAL_CHANGES),
+                        false,
+                    )
+                    .h(rems(1.5))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.show_repo_view(super::Panel::Commit, cx);
+                    })),
+                ),
+        )
     }
 
     fn log_worktree_row(&self, graph: Option<&graph::Graph>, width: f32) -> Stateful<Div> {
