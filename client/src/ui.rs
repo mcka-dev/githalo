@@ -116,10 +116,9 @@ use githalo::workspace::{
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Point, Role,
-    ScrollStrategy, UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*,
-    px, rems, rgb,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Point, Role, ScrollStrategy,
+    UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*, px, rems, rgb,
 };
 
 use components::*;
@@ -3657,7 +3656,7 @@ impl DesktopView {
 
     fn main_content_width(&self, viewport: Pixels) -> Pixels {
         if self.sidebar_visible && viewport >= px(1080. * self.ui_scale as f32 / 100.) {
-            viewport - self.sidebar_width_for(viewport) - px(4.)
+            viewport - self.sidebar_width_for(viewport) - SPLITTER_THICKNESS
         } else {
             viewport
         }
@@ -3699,23 +3698,14 @@ impl DesktopView {
         self.finish_commit_details_split(cx);
     }
 
-    fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        div()
-            .w(px(4.))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(rgb(theme().border))
-            .bg(rgb(theme().panel))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(theme().brand)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                    view.sidebar_drag = Some((event.position.x, width));
-                    cx.stop_propagation();
-                }),
-            )
+    fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        vertical_splitter("repository-sidebar-splitter", tr!(COMMON_REPOSITORIES)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                view.sidebar_drag = Some((event.position.x, width));
+                cx.stop_propagation();
+            }),
+        )
     }
 
     fn remote_progress_banner(&self) -> Option<gpui::AnyElement> {
@@ -4322,19 +4312,12 @@ impl Render for DesktopView {
                         view.move_commit_details_split(event, window, cx);
                     } else if view.history_details.preview.move_sash(event) {
                         cx.notify();
-                    } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
+                    } else if let Some((origin, start_w, limits)) =
+                        &view.file_viewer_ui.markdown_split_drag
                     {
-                        let viewport = window.viewport_size().width;
-                        let sidebar_w = if view.sidebar_visible {
-                            view.sidebar_width_for(viewport) + px(4.)
-                        } else {
-                            px(0.)
-                        };
-                        let scale = view.ui_scale as f32 / 100.;
-                        let max_w =
-                            (viewport - px(38. * scale) - sidebar_w - px(240.)).max(px(220.));
+                        let requested = *start_w + event.position.x - *origin;
                         view.file_viewer_ui.markdown_editor_width =
-                            Some((start_w + event.position.x - origin).clamp(px(220.), max_w));
+                            Some(requested.clamp(*limits.start(), *limits.end()));
                         cx.notify();
                     }
                 }),

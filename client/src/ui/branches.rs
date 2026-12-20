@@ -14,9 +14,9 @@ use githalo::i18n::BranchClickMode;
 use githalo::workspace::{Action, DailyAction, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    FontWeight, MouseButton, Pixels, Role, ScrollStrategy, SharedString, Toggled,
-    UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb, uniform_list,
+    AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, Pixels, Role, ScrollStrategy, SharedString, Toggled, UniformListScrollHandle,
+    Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -1366,19 +1366,20 @@ impl DesktopView {
             .border_t_1()
             .border_color(rgb(theme().border_strong))
             .child(
-                horizontal_splitter("branches-drawer-splitter").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                        if event.click_count >= 2 {
-                            view.branches_drawer_height = px(302.);
-                            view.save_preferences();
-                            cx.notify();
-                        } else {
-                            view.branches_drawer_drag = Some((event.position.y, current_h));
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
+                horizontal_splitter("branches-drawer-splitter", tr!(BRANCH_MENU_BRANCHES))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                view.branches_drawer_height = px(302.);
+                                view.save_preferences();
+                                cx.notify();
+                            } else {
+                                view.branches_drawer_drag = Some((event.position.y, current_h));
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
             .child(header)
             .child(body)
@@ -1425,22 +1426,14 @@ impl DesktopView {
             .child(self.branches_sash(panel_width, cx))
     }
 
-    fn branches_sash(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        div()
-            .w(px(4.))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(rgb(theme().border))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(theme().brand)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                    view.branches_ui.drag = Some((event.position.x, width));
-                    cx.stop_propagation();
-                }),
-            )
+    fn branches_sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        vertical_splitter("branches-column-splitter", tr!(BRANCH_MENU_BRANCHES)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                view.branches_ui.drag = Some((event.position.x, width));
+                cx.stop_propagation();
+            }),
+        )
     }
 
     fn branches_header_bar(

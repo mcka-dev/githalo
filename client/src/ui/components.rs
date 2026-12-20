@@ -138,7 +138,6 @@ pub(super) struct ThemePalette {
     pub check_checked_border: u32,
     pub check_checked_fg: u32,
     pub check_unchecked_border: u32,
-    pub drag_handle: u32,
     pub badge_repos_active_bg: u32,
     pub badge_conflict_active_bg: u32,
     pub badge_commit_active_bg: u32,
@@ -287,7 +286,6 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     check_checked_border: 0x8fb4ff,
     check_checked_fg: 0xffffff,
     check_unchecked_border: 0x555a66,
-    drag_handle: 0x4a4e57,
     badge_repos_active_bg: 0x1e3c38,
     badge_conflict_active_bg: 0x4c232b,
     badge_commit_active_bg: 0x243652,
@@ -435,7 +433,6 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     check_checked_border: 0x0c7464,
     check_checked_fg: 0xffffff,
     check_unchecked_border: 0xa0aab8,
-    drag_handle: 0xc4ccd8,
     badge_repos_active_bg: 0xcbefea,
     badge_conflict_active_bg: 0xfad3d8,
     badge_commit_active_bg: 0xd4e4fd,
@@ -1486,25 +1483,41 @@ pub(super) fn danger_button(
         .child(text)
 }
 
-pub(super) const HORIZONTAL_SPLITTER_HEIGHT: Pixels = px(6.);
+pub(super) const SPLITTER_THICKNESS: Pixels = px(6.);
+const GRIP_LENGTH: Pixels = px(26.);
+const GRIP_THICKNESS: Pixels = px(2.);
 
-pub(super) fn horizontal_splitter(id: &'static str) -> Stateful<Div> {
-    div()
+fn splitter(id: &'static str, label: &'static str, axis: gpui::Axis) -> Stateful<Div> {
+    let bar = div()
         .id(id)
-        .h(HORIZONTAL_SPLITTER_HEIGHT)
+        .role(Role::Splitter)
+        .aria_label(label)
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .cursor(CursorStyle::ResizeUpDown)
         .hover(|s| s.bg(rgb(theme().hover)))
-        .child(
-            div()
-                .w(px(26.))
-                .h(px(2.))
-                .rounded(px(2.))
-                .bg(rgb(theme().border_strong)),
-        )
+        .active(|s| s.bg(rgb(theme().hover)));
+    let grip = div().rounded(GRIP_THICKNESS).bg(rgb(theme().border_strong));
+    match axis {
+        gpui::Axis::Horizontal => bar
+            .h(SPLITTER_THICKNESS)
+            .cursor(CursorStyle::ResizeUpDown)
+            .child(grip.w(GRIP_LENGTH).h(GRIP_THICKNESS)),
+        gpui::Axis::Vertical => bar
+            .w(SPLITTER_THICKNESS)
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .child(grip.w(GRIP_THICKNESS).h(GRIP_LENGTH)),
+    }
+}
+
+pub(super) fn horizontal_splitter(id: &'static str, label: &'static str) -> Stateful<Div> {
+    splitter(id, label, gpui::Axis::Horizontal)
+}
+
+pub(super) fn vertical_splitter(id: &'static str, label: &'static str) -> Stateful<Div> {
+    splitter(id, label, gpui::Axis::Vertical)
 }
 
 pub(super) const PILL_HORIZONTAL_PADDING: Pixels = px(6.);

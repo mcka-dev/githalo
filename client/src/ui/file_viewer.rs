@@ -16,8 +16,8 @@ use githalo::workspace::{
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
-    MouseButton, Pixels, Role, SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, MouseButton,
+    Pixels, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 
 use super::code_editor::{CodeEditor, EditorEvent};
@@ -34,7 +34,7 @@ use super::{Confirm, DesktopView, TextField, text_field};
 struct MarkdownLayout {
     mode: MarkdownViewMode,
     editor_width: Pixels,
-    split_fits: bool,
+    editor_limits: std::ops::RangeInclusive<Pixels>,
     toc_fits: bool,
 }
 
@@ -45,8 +45,9 @@ fn markdown_layout(
     scale: f32,
 ) -> MarkdownLayout {
     let pane_min = px(245. * scale);
-    let width = (available - px(5.)).max(px(0.));
-    let split_fits = width >= pane_min * 2.;
+    let width = (available - SPLITTER_THICKNESS).max(px(0.));
+    let editor_limits = pane_min..=width - pane_min;
+    let split_fits = !editor_limits.is_empty();
     let mode = if !split_fits && requested == MarkdownViewMode::Split {
         MarkdownViewMode::Source
     } else {
@@ -67,7 +68,7 @@ fn markdown_layout(
     MarkdownLayout {
         mode,
         editor_width,
-        split_fits,
+        editor_limits,
         toc_fits: mode != MarkdownViewMode::Source && preview_width >= px(580. * scale),
     }
 }
@@ -86,7 +87,7 @@ pub(super) struct FileViewerUi {
     pub(super) pending_inline_blame: BTreeSet<PathBuf>,
     pub(super) force_reload_paths: HashSet<PathBuf>,
     pub(super) markdown_editor_width: Option<Pixels>,
-    pub(super) markdown_split_drag: Option<(Pixels, Pixels)>,
+    pub(super) markdown_split_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
     pending_markdown_anchors: BTreeMap<PathBuf, String>,
@@ -656,9 +657,10 @@ impl DesktopView {
         };
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
+        let project = self.main_content_width(window.viewport_size().width);
         let layout = markdown_layout(
             self.markdown_view_mode,
-            self.main_content_width(window.viewport_size().width),
+            project - self.task_width(project),
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
         );
@@ -1260,7 +1262,8 @@ impl DesktopView {
                             modes
                                 .into_iter()
                                 .filter(|(mode, _)| {
-                                    *mode != MarkdownViewMode::Split || layout.split_fits
+                                    *mode != MarkdownViewMode::Split
+                                        || !layout.editor_limits.is_empty()
                                 })
                                 .enumerate()
                                 .map(|(idx, (mode, label))| {
@@ -1704,47 +1707,28 @@ impl DesktopView {
                     .flex_col()
                     .child(editor);
 
-                let splitter = div()
-                    .id("markdown-split-divider")
-                    .w(px(5.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(rgb(theme().border))
-                    .bg(rgb(theme().panel))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(rgb(theme().brand)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            if event.click_count >= 2 {
-                                view.file_viewer_ui.markdown_split_drag = None;
-                                if view.file_viewer_ui.markdown_editor_width.take().is_some() {
-                                    view.save_preferences();
+                let splitter =
+                    vertical_splitter("markdown-split-divider", tr!(ACTION_MARKDOWN_SPLIT_PREVIEW))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                if event.click_count >= 2 {
+                                    view.file_viewer_ui.markdown_split_drag = None;
+                                    if view.file_viewer_ui.markdown_editor_width.take().is_some() {
+                                        view.save_preferences();
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
                                 }
-                                cx.notify();
+                                view.file_viewer_ui.markdown_split_drag = Some((
+                                    event.position.x,
+                                    layout.editor_width,
+                                    layout.editor_limits.clone(),
+                                ));
                                 cx.stop_propagation();
-                                return;
-                            }
-                            let viewport = window.viewport_size().width;
-                            let sidebar_w = if view.sidebar_visible {
-                                view.sidebar_width_for(viewport) + px(4.)
-                            } else {
-                                px(0.)
-                            };
-                            let scale = view.ui_scale as f32 / 100.;
-                            let avail = (viewport - px(38. * scale) - sidebar_w).max(px(480.));
-                            let start_w = view
-                                .file_viewer_ui
-                                .markdown_editor_width
-                                .unwrap_or((avail - px(5.)) * 0.5)
-                                .clamp(px(220.), (avail - px(240.)).max(px(220.)));
-                            view.file_viewer_ui.markdown_split_drag =
-                                Some((event.position.x, start_w));
-                            cx.stop_propagation();
-                        }),
-                    );
+                            }),
+                        );
 
                 let right_pane: AnyElement = if let Some(preview_entity) = preview {
                     div()

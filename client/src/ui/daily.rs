@@ -15,9 +15,9 @@ use githalo::staging::{
 use githalo::workspace::{Action, DailyAction, Panel, ReviewKind, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
-    ListHorizontalSizingBehavior, MouseButton, Pixels, Role, ScrollStrategy, Stateful, Toggled,
-    UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb, uniform_list,
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, ListHorizontalSizingBehavior,
+    MouseButton, Pixels, Role, ScrollStrategy, Stateful, Toggled, UniformListScrollHandle, Window,
+    div, prelude::*, px, rems, rgb, uniform_list,
 };
 
 use super::FullscreenDiffSource;
@@ -2247,25 +2247,7 @@ impl DesktopView {
         } else {
             tr_format!(CommitCheckedTargetCount, target_count)
         };
-        // Resizable horizontal splitter between change tree and commit message box
-        let splitter = div()
-            .id("commit-draft-splitter")
-            .h(px(7.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorStyle::ResizeUpDown)
-            .border_t_1()
-            .border_color(rgb(theme().border))
-            .hover(|s| s.bg(rgb(theme().hover)))
-            .child(
-                div()
-                    .w(px(28.))
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(rgb(theme().drag_handle)),
-            )
+        let splitter = horizontal_splitter("commit-draft-splitter", tr!(COMMON_COMMIT_MESSAGE))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
@@ -2279,6 +2261,7 @@ impl DesktopView {
                         view.daily_ui.draft_drag =
                             Some((event.position.y, view.daily_ui.draft_height));
                     }
+                    cx.stop_propagation();
                 }),
             );
 

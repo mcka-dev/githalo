@@ -63,9 +63,7 @@ impl DesktopView {
         let measured = available_height.clone();
         let fraction = self.history_details.preview.fraction();
         let hint = tr!(DIFF_PREVIEW_DRAG_RESIZE_PREVIEW_DOUBLE_CLICK_RESET);
-        let splitter = horizontal_splitter("commit-diff-height")
-            .role(Role::Splitter)
-            .aria_label(hint)
+        let splitter = horizontal_splitter("commit-diff-height", hint)
             .tooltip(tooltip(hint.to_owned()))
             .on_mouse_down(
                 MouseButton::Left,

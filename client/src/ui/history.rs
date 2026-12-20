@@ -125,10 +125,9 @@ pub(super) struct CommitDetailsSplitDrag {
 
 impl CommitDetailsSplitDrag {
     fn split_at(&self, mouse_y: Pixels, rem_size: Pixels) -> Option<u16> {
-        let max = (self.geometry.panel_height
-            - HORIZONTAL_SPLITTER_HEIGHT
-            - rem_size * CHANGED_FILES_MIN_REMS)
-            .max(px(0.));
+        let max =
+            (self.geometry.panel_height - SPLITTER_THICKNESS - rem_size * CHANGED_FILES_MIN_REMS)
+                .max(px(0.));
         let min = (rem_size * COMMIT_SUMMARY_MIN_REMS).min(max);
         let height = (self.geometry.summary_height + mouse_y - self.origin_y).clamp(min, max);
         if (height - self.geometry.summary_height).abs() < px(1.) {
@@ -187,7 +186,7 @@ impl DesktopView {
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
         let branches_occupied = if show_branch_column {
-            branches_panel_width + px(4.)
+            branches_panel_width + SPLITTER_THICKNESS
         } else {
             px(0.)
         };
@@ -636,30 +635,26 @@ impl DesktopView {
                         .commit_details_bottom_height
                         .min(max_bottom_h)
                         .max(px(134.));
-                    let resize_handle = div()
-                        .id("commit-details-bottom-resize")
-                        .h(px(4.))
-                        .flex_shrink_0()
-                        .cursor(CursorStyle::ResizeUpDown)
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
-                        .hover(|s| s.bg(rgb(theme().brand_border)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                                if event.click_count >= 2 {
-                                    view.commit_details_bottom_height =
-                                        px(f32::from(DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT));
-                                    view.commit_details_bottom_drag = None;
-                                    view.save_preferences();
-                                    cx.notify();
-                                } else {
-                                    view.commit_details_bottom_drag =
-                                        Some((event.position.y, view.commit_details_bottom_height));
-                                }
-                                cx.stop_propagation();
-                            }),
-                        );
+                    let resize_handle = horizontal_splitter(
+                        "commit-details-bottom-resize",
+                        tr!(LOG_RESIZE_COMMIT_DETAILS),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                view.commit_details_bottom_height =
+                                    px(f32::from(DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT));
+                                view.commit_details_bottom_drag = None;
+                                view.save_preferences();
+                                cx.notify();
+                            } else {
+                                view.commit_details_bottom_drag =
+                                    Some((event.position.y, view.commit_details_bottom_height));
+                            }
+                            cx.stop_propagation();
+                        }),
+                    );
                     div()
                         .flex()
                         .flex_col()
@@ -1462,34 +1457,32 @@ impl DesktopView {
         geometry: Rc<Cell<Option<CommitDetailsSplitGeometry>>>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        horizontal_splitter("commit-details-right-splitter")
-            .role(Role::Splitter)
-            .aria_label(tr!(LOG_RESIZE_COMMIT_DETAILS))
-            .tooltip(tooltip(tr!(LOG_DRAG_RESIZE_DOUBLE_CLICK_RESET).to_owned()))
-            .when(self.commit_details_right_drag.is_some(), |grip| {
-                grip.bg(rgb(theme().accent_bg))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 {
-                        view.commit_details_right_drag = None;
-                        if view.commit_details_right_split.take().is_some() {
-                            view.save_preferences();
-                        }
-                    } else if let Some(geometry) = geometry.get()
-                        && geometry.panel_height > px(0.)
-                    {
-                        view.commit_details_right_drag = Some(CommitDetailsSplitDrag {
-                            origin_y: event.position.y,
-                            geometry,
-                            split: None,
-                        });
+        horizontal_splitter(
+            "commit-details-right-splitter",
+            tr!(LOG_RESIZE_COMMIT_DETAILS),
+        )
+        .tooltip(tooltip(tr!(LOG_DRAG_RESIZE_DOUBLE_CLICK_RESET).to_owned()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                if event.click_count >= 2 {
+                    view.commit_details_right_drag = None;
+                    if view.commit_details_right_split.take().is_some() {
+                        view.save_preferences();
                     }
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
+                } else if let Some(geometry) = geometry.get()
+                    && geometry.panel_height > px(0.)
+                {
+                    view.commit_details_right_drag = Some(CommitDetailsSplitDrag {
+                        origin_y: event.position.y,
+                        geometry,
+                        split: None,
+                    });
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }),
+        )
     }
 
     pub(super) fn move_commit_details_split(
@@ -1823,30 +1816,26 @@ impl DesktopView {
                 .child(header);
         }
 
-        let resize_handle = div()
-            .id("multi-commit-details-resize")
-            .h(px(4.))
-            .flex_shrink_0()
-            .cursor(CursorStyle::ResizeUpDown)
-            .border_t_1()
-            .border_color(rgb(theme().border))
-            .hover(|s| s.bg(rgb(theme().brand_border)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 {
-                        view.multi_commit_details_height =
-                            px(f32::from(DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT));
-                        view.multi_commit_details_drag = None;
-                        view.save_preferences();
-                        cx.notify();
-                    } else {
-                        view.multi_commit_details_drag =
-                            Some((event.position.y, view.multi_commit_details_height));
-                    }
-                    cx.stop_propagation();
-                }),
-            );
+        let resize_handle = horizontal_splitter(
+            "multi-commit-details-resize",
+            tr!(LOG_RESIZE_COMMIT_DETAILS),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                if event.click_count >= 2 {
+                    view.multi_commit_details_height =
+                        px(f32::from(DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT));
+                    view.multi_commit_details_drag = None;
+                    view.save_preferences();
+                    cx.notify();
+                } else {
+                    view.multi_commit_details_drag =
+                        Some((event.position.y, view.multi_commit_details_height));
+                }
+                cx.stop_propagation();
+            }),
+        );
 
         div()
             .flex_shrink_0()
