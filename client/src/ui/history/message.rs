@@ -160,12 +160,14 @@ impl DesktopView {
                             .size(px(19.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .when(!details.holding, |button| {
-                                button.on_click(cx.listener(|view, _, _, cx| {
-                                    let details = &mut view.history_details;
-                                    details.message_selection = Selection::default();
-                                    details.body_expanded = !details.body_expanded;
-                                    cx.notify();
-                                }))
+                                button
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        let details = &mut view.history_details;
+                                        details.message_selection = Selection::default();
+                                        details.body_expanded = !details.body_expanded;
+                                        cx.notify();
+                                    }))
                             }),
                         )
                     }),
