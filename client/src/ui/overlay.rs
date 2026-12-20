@@ -2082,34 +2082,34 @@ impl DesktopView {
                         true,
                     ),
                 ];
-                for (i, name) in [
+                let folder = root.clone();
+                items.push(menu_item(
+                    "repo-open-folder",
                     tr!(WORKFLOW_OPEN_FOLDER),
-                    tr!(WORKTREE_OPEN_TERMINAL),
+                    None,
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        if let Err(error) = super::file_viewer::open_with_default_app(&folder, cx) {
+                            v.notice = Some(error);
+                            cx.notify();
+                        }
+                    },
+                ));
+                items.extend(super::worktrees::terminal_menu_items(&root, cx));
+                items.push(menu_item(
+                    "repo-reveal-folder",
                     tr!(WORKFLOW_EXPLORER),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let root = root.clone();
-                    items.push(menu_item(
-                        ("repo-open", i),
-                        name,
-                        None,
-                        cx,
-                        move |v, _, w, cx| {
-                            v.close_overlay(w, cx);
-                            let result = match i {
-                                0 => super::file_viewer::open_with_default_app(&root, cx),
-                                1 => super::worktrees::open_in_terminal(&root),
-                                _ => super::file_viewer::reveal_in_file_manager(&root, cx),
-                            };
-                            if let Err(e) = result {
-                                v.notice = Some(e);
-                                cx.notify();
-                            }
-                        },
-                    ));
-                }
+                    None,
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        if let Err(error) = super::file_viewer::reveal_in_file_manager(&root, cx) {
+                            v.notice = Some(error);
+                            cx.notify();
+                        }
+                    },
+                ));
                 if self.repo_tabs.contains(id) {
                     items.push(menu_item(
                         "workflow-close",

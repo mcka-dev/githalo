@@ -589,20 +589,7 @@ impl DesktopView {
         }
 
         if !is_prunable {
-            let term_path = wt.path.clone();
-            items.push(menu_item(
-                "wt-menu-terminal",
-                tr!(WORKTREE_OPEN_TERMINAL),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    if let Err(err) = open_in_terminal(&term_path) {
-                        view.notice = Some(err);
-                        cx.notify();
-                    }
-                },
-            ));
+            items.extend(terminal_menu_items(&wt.path, cx));
 
             let reveal_path = wt.path.clone();
             items.push(menu_item(
@@ -2361,7 +2348,43 @@ fn suggest_worktree_path(owner_root: &Path, branch_or_ref: &str) -> String {
         .into_owned()
 }
 
-pub(super) fn open_in_terminal(dir: &Path) -> Result<(), String> {
+pub(super) fn terminal_menu_items(
+    path: &Path,
+    cx: &mut Context<DesktopView>,
+) -> impl IntoIterator<Item = AnyElement> {
+    type Launch = fn(&Path) -> Result<(), String>;
+    [
+        (
+            "open-terminal",
+            tr!(WORKTREE_OPEN_TERMINAL),
+            open_in_terminal as Launch,
+        ),
+        #[cfg(windows)]
+        (
+            "open-command-prompt",
+            tr!(WORKTREE_OPEN_COMMAND_PROMPT),
+            githalo::platform::open_command_prompt,
+        ),
+        #[cfg(windows)]
+        (
+            "open-wsl",
+            tr!(WORKTREE_OPEN_WSL),
+            githalo::platform::open_wsl,
+        ),
+    ]
+    .map(|(id, label, launch)| {
+        let path = path.to_path_buf();
+        menu_item(id, label, None, cx, move |view, _, window, cx| {
+            view.close_overlay(window, cx);
+            if let Err(error) = launch(&path) {
+                view.notice = Some(error);
+                cx.notify();
+            }
+        })
+    })
+}
+
+fn open_in_terminal(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")

@@ -653,18 +653,6 @@ pub fn locate_wsl_git(distro: &str, program: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 为 Windows 上的 WSL2 仓库构造交互式终端启动命令（直接打开对应发行版 Shell 并定位到目录）。
-#[cfg(windows)]
-pub fn wsl_terminal_command(wsl: &WslPath) -> Command {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
-
-    let mut cmd = Command::new("wsl.exe");
-    cmd.creation_flags(CREATE_NEW_CONSOLE)
-        .args(["-d", &wsl.distro, "--cd", &wsl.linux_path]);
-    cmd
-}
-
 fn normalize_linux_path(raw: &str) -> String {
     let mut out = String::new();
     for seg in raw.split('/').filter(|s| !s.is_empty()) {

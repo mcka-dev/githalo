@@ -5,6 +5,11 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(windows)]
+mod windows_terminal;
+#[cfg(windows)]
+pub use windows_terminal::{open_command_prompt, open_terminal, open_wsl};
+
 pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
     let command = Command::new(program);
     #[cfg(windows)]
@@ -210,33 +215,6 @@ pub fn shell_path(path: &Path) -> std::path::PathBuf {
     OsString::from_wide(&external_path(path, b'\\')).into()
 }
 
-#[cfg(windows)]
-fn terminal_command(path: &Path) -> Command {
-    if let Some(wsl) = crate::wsl::parse_wsl_path(path) {
-        return crate::wsl::wsl_terminal_command(&wsl);
-    }
-
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
-
-    let mut command = Command::new("cmd.exe");
-    // Pass the worktree as process metadata, never as shell source. In particular,
-    // %, !, & and ^ in a directory name must not be expanded or interpreted.
-    command
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .current_dir(shell_path(path))
-        .args(["/d", "/v:off"]);
-    command
-}
-
-#[cfg(windows)]
-pub fn open_terminal(path: &Path) -> Result<(), String> {
-    terminal_command(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| tr_format!(PlatformFailedLaunchTerminal, err))
-}
-
 pub fn display_path(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     if matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim())
@@ -280,28 +258,6 @@ pub fn show_startup_error(message: &str) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terminal_starts_in_worktree_without_interpreting_directory_name() {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        let temp = tempfile::tempdir().unwrap();
-        for name in ["研发 & O'Brien [工作树]", "repo&echo", "repo%PATH%!^()"] {
-            let root = temp.path().join(name);
-            std::fs::create_dir(&root).unwrap();
-            std::fs::write(root.join("terminal-marker.txt"), b"test").unwrap();
-            let output = terminal_command(&root.canonicalize().unwrap())
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "/c",
-                    "if exist terminal-marker.txt (exit /b 0) else (exit /b 1)",
-                ])
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "terminal did not open in {name}");
-        }
-    }
 
     #[test]
     fn git_receives_dos_and_unc_paths_without_losing_characters() {

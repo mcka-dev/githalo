@@ -1818,6 +1818,8 @@ operation-worktree-sync-preview-expired-reopen-sync-dialog = The worktree sync p
 
 ## Platform
 platform-failed-launch-terminal = Failed to launch terminal ({ $err })
+platform-system-directory-unavailable = Could not locate the Windows system directory.
+platform-wsl-terminal-unavailable = Install WSL and set a default Linux distribution before opening this folder in WSL.
 platform-git-version-cannot-use-such-long-repository = { $reason }. This Git version cannot use such a long repository path. Choose a directory closer to the drive root.
 
 ## Preference
@@ -3673,6 +3675,8 @@ worktree-no-worktrees-found = No worktrees found
 worktree-note-branch-tracks-upstream-remote-rebase-rewrites = Note: This branch tracks an upstream remote. Rebase rewrites commits, so future pushes require --force-with-lease.
 worktree-only-main-worktree-exists-linked-worktrees-created = Only the main worktree exists. Linked worktrees created by external tools or via New… appear here for instant review and commit.
 worktree-open-terminal = Open in Terminal
+worktree-open-command-prompt = Open in Command Prompt
+worktree-open-wsl = Open in WSL
 worktree-optional-new-branch-b = Optional: new branch (-b)
 worktree-pin-repository-board = Pin to Repository Board
 worktree-pin-repository-board-automatically = Pin to repository board automatically
