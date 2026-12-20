@@ -83,6 +83,12 @@ Use **Ctrl+click** to combine files and folders. Ctrl+click a partially selected
 
 Right-click a selected file or folder or press **Shift+F10** for group actions. **Stage** and **Unstage** apply to eligible files in the selection. **Ctrl+C** copies relative paths, one per line. **Commit → Selected Files** uses the index version for staged rows and the full working copy for unstaged rows. In the combined list, a file with both kinds of changes uses the working copy. Selecting rows leaves commit checkboxes unchanged.
 
+### Measuring Stage and Commit
+
+Open **Edit → Preferences → Diagnostics**. Click **Clear**, perform an operation and return to the panel. **Refresh** updates the table. The recorder starts with each session. Turn off **Record timings** to pause it. GitHalo keeps counts and durations in memory without recording file names, command arguments or commit messages.
+
+**Stage / Unstage to list** and **Commit to list** measure the time from queuing a write until the refreshed file list reaches the workspace. **Build main view** measures construction of the main view before GPU presentation. **Peak** is the longest recorded duration. Some work runs in parallel, and parent operations include the commands they start, so adding the rows together overstates elapsed time.
+
 ### Working with a local branch
 
 In **Branches and tags**, click a branch once to select it and show **Log Graph** without switching the working branch. Depending on your branch view settings, GitHalo filters the graph by branch or jumps to the branch tip. Double-click a local branch to check it out. Double-click a remote branch to open the tracking branch dialog.

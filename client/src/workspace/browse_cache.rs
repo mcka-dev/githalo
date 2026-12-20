@@ -112,6 +112,10 @@ impl<K, V, const N: usize> Default for Recent<K, V, N> {
 }
 
 impl<K: PartialEq, V, const N: usize> Recent<K, V, N> {
+    pub(super) fn retain_values(&mut self, keep: impl Fn(&V) -> bool) {
+        self.0.retain(|(_, value)| keep(value));
+    }
+
     pub(super) fn take(&mut self, key: &K) -> Option<(K, V)> {
         let pos = self.0.iter().position(|(k, _)| k == key)?;
         self.0.remove(pos)

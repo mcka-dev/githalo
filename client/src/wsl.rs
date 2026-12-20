@@ -53,12 +53,13 @@ pub(crate) fn prepare_command_env(cmd: &mut Command) {
 /// All Git process starts must finalize WSL forwarding at the last moment.
 pub(crate) trait GitCommandExt {
     fn git_output(&mut self) -> std::io::Result<Output>;
-    fn git_spawn(&mut self) -> std::io::Result<Child>;
+    fn git_spawn(&mut self) -> std::io::Result<GitChild>;
 }
 
 impl GitCommandExt for Command {
     fn git_output(&mut self) -> std::io::Result<Output> {
         prepare_command_env(self);
+        let _timer = crate::git::performance::Timer::git(self);
         let output = self.output()?;
         if output.status.success() {
             crate::git::diagnostics::report(self, &output.stderr);
@@ -66,9 +67,51 @@ impl GitCommandExt for Command {
         Ok(output)
     }
 
-    fn git_spawn(&mut self) -> std::io::Result<Child> {
+    fn git_spawn(&mut self) -> std::io::Result<GitChild> {
         prepare_command_env(self);
-        self.spawn()
+        let timer = crate::git::performance::Timer::git(self);
+        Ok(GitChild {
+            child: self.spawn()?,
+            timer,
+        })
+    }
+}
+
+pub(crate) struct GitChild {
+    child: Child,
+    timer: Option<crate::git::performance::Timer>,
+}
+
+impl std::ops::Deref for GitChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for GitChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl GitChild {
+    pub(crate) fn wait_with_output(self) -> std::io::Result<Output> {
+        self.child.wait_with_output()
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let result = self.child.wait();
+        self.timer.take();
+        result
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let result = self.child.try_wait();
+        if !matches!(result, Ok(None)) {
+            self.timer.take();
+        }
+        result
     }
 }
 

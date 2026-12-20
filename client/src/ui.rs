@@ -4057,6 +4057,8 @@ pub(super) fn abbreviate_home_path(raw: &str) -> String {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _timer =
+            githalo::git::performance::Timer::start(githalo::git::performance::Metric::Render);
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
         self.images.begin_frame(window, cx);

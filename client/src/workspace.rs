@@ -1614,7 +1614,7 @@ impl Workspace {
                 result: Ok(_),
             } => target,
             Event::Daily(event) => match event.as_ref() {
-                daily::DailyEvent::Changes(tag, Ok((snapshot, _)))
+                daily::DailyEvent::Changes(tag, Ok((snapshot, _)), _)
                     if *tag == self.daily.changes_request =>
                 {
                     &snapshot.worktree

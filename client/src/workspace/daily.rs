@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::{Event, Panel, Workspace, browse_cache::Recent, runtime::LatestRead};
+use crate::git::performance::{Metric, Sample, Timer};
 use crate::git::{FetchOutcome, LocalChangesCount};
 use crate::{
     branch_ops::{
@@ -157,6 +158,9 @@ pub struct DailyState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub(super) changes_request: u64,
+    index_refresh: Option<u64>,
+    pending_commit_refresh: Option<WorktreeTarget>,
+    list_timer: Option<(u64, Sample)>,
     diff_request: u64,
     branch_request: u64,
     branch_stamp: Option<super::refresh::RefStamp>,
@@ -215,6 +219,7 @@ pub struct ActiveWrite {
 }
 
 pub(super) struct WriteRecord {
+    list_timer: Option<Sample>,
     pub(super) target: WorktreeTarget,
     serial: u64,
     active: ActiveWrite,
@@ -250,6 +255,7 @@ pub(super) enum DailyEvent {
     Changes(
         u64,
         Result<(Arc<ChangesSnapshot>, LocalChangesCount), String>,
+        bool,
     ),
     Diff(u64, Result<Arc<ChangeDiff>, String>),
     Branches(
@@ -380,7 +386,6 @@ impl Workspace {
         let Some(target) = self.current_target().filter(|t| !self.writing(t.id)) else {
             return;
         };
-        self.daily.previews = Default::default();
         let serial = self.next_id();
         self.daily.changes_request = serial;
         self.latest_working_changes_request
@@ -388,12 +393,14 @@ impl Workspace {
         self.daily.changes_loading = true;
         let latest = self.latest_working_changes_request.clone();
         let previous = self.daily.display_changes().cloned();
-        let pool = if self.panel == Panel::Commit {
+        let after_commit = self.daily.pending_commit_refresh.as_ref() == Some(&target);
+        let pool = if self.panel == Panel::Commit || after_commit {
             &self.runtime.detail
         } else {
             &self.runtime.prefetch
         };
         pool.read_latest(latest, serial, move || {
+            let _timer = Timer::start(Metric::Changes);
             let result = staging::changes(&target).map(|snapshot| {
                 let summary = summarize_changes_snapshot(&snapshot);
                 let shared = previous
@@ -401,7 +408,8 @@ impl Workspace {
                     .unwrap_or_else(|| Arc::new(snapshot));
                 (shared, summary)
             });
-            event(DailyEvent::Changes(serial, result))
+            let idle = after_commit && result.as_ref().is_ok_and(|(s, _)| s.no_operation_markers());
+            event(DailyEvent::Changes(serial, result, idle))
         });
     }
 
@@ -466,6 +474,7 @@ impl Workspace {
                     return Event::Noop;
                 }
             }
+            let _timer = Timer::start(Metric::Diff);
             let result = staging::preview_if_current(&snapshot, side, &file, options, &current)
                 .map(|diff| {
                     cached
@@ -644,6 +653,11 @@ impl Workspace {
         self.writes.insert(
             target.id,
             WriteRecord {
+                list_timer: match kind {
+                    WriteKind::Index => Sample::begin(Metric::IndexReady),
+                    WriteKind::Commit => Sample::begin(Metric::CommitReady),
+                    _ => None,
+                },
                 target: target.clone(),
                 serial,
                 active: ActiveWrite {
@@ -664,7 +678,9 @@ impl Workspace {
             .as_ref()
             .is_some_and(|w| w.owner_id == worktree_id && w.target == target);
         let owner_target = self.owner_target();
+        let queue = Timer::start(Metric::Queue);
         self.runtime.write.run(move || {
+            drop(queue);
             let result = store
                 .query(move |db| db.worktree(worktree_id).map_err(|e| e.to_string()))
                 .and_then(|current| {
@@ -1227,26 +1243,61 @@ impl Workspace {
 
     pub(super) fn apply_daily(&mut self, e: DailyEvent) {
         match e {
-            DailyEvent::Changes(tag, result) if tag == self.daily.changes_request => {
+            DailyEvent::Changes(tag, result, idle) if tag == self.daily.changes_request => {
+                let _timer = Timer::start(Metric::ApplyChanges);
                 self.daily.changes_loading = false;
                 self.browse.indicators.current.changes = result
                     .as_ref()
                     .ok()
                     .map(|(s, c)| (*c, s.staged.len(), s.unstaged.len()));
                 self.daily.display = None;
-                self.daily.previews = Default::default();
-                self.daily.suspend_diff();
+                let index_refresh = self.daily.index_refresh.take() == Some(tag);
                 match result {
                     Ok((s, summary)) => {
+                        let keep = |diff: &Arc<ChangeDiff>| {
+                            self.daily
+                                .changes
+                                .as_ref()
+                                .is_some_and(|prior| s.same_preview_base(prior, diff))
+                        };
+                        self.daily.previews.retain_values(keep);
+                        // Only the staged side has immutable object IDs on both ends.
+                        let reuse = index_refresh
+                            && self.panel == Panel::Commit
+                            && !self.daily.diff_loading
+                            && self.daily.diff.as_ref().is_some_and(|diff| {
+                                diff.side == DiffSide::Staged
+                                    && keep(diff)
+                                    && self.daily.selection.as_ref().is_some_and(|(side, path)| {
+                                        *side == diff.side && *path == diff.file.path
+                                    })
+                                    && self.daily.diff_full_context == diff.full_context
+                                    && self.daily.diff_ignore_whitespace == diff.ignore_whitespace
+                            });
+                        if !reuse {
+                            let stale = self.daily.changes.is_some()
+                                && self.daily.display_diff().is_some_and(|diff| !keep(diff));
+                            if stale {
+                                self.daily.clear_diff();
+                            } else {
+                                self.daily.suspend_diff();
+                            }
+                        }
                         let target = s.worktree.clone();
                         self.daily.changes = Some(s.clone());
                         self.daily.changes_summary = summary;
                         self.sync_row_local_changes(&target, summary);
-                        if let Some((side, path)) = self.daily.selection.clone() {
+                        if let Some((request, timer)) = self.daily.list_timer.take()
+                            && request == tag
+                        {
+                            timer.finish();
+                        }
+                        if !reuse && let Some((side, path)) = self.daily.selection.clone() {
                             self.open_change(s, side, path);
                         }
                     }
                     Err(error) => {
+                        self.daily.previews = Default::default();
                         self.daily.changes = None;
                         self.daily.changes_summary = LocalChangesCount::default();
                         self.close_change();
@@ -1254,6 +1305,13 @@ impl Workspace {
                             self.daily_error(error);
                         }
                     }
+                }
+                if let Some(target) = self.daily.pending_commit_refresh.as_ref()
+                    && !self.writing(target.id)
+                    && let Some(target) = self.daily.pending_commit_refresh.take()
+                    && self.current_target().as_ref() == Some(&target)
+                {
+                    self.refresh_write_metadata(&target, idle);
                 }
             }
             DailyEvent::Diff(tag, result) if tag == self.daily.diff_request => {
@@ -1324,6 +1382,54 @@ impl Workspace {
         }
     }
 
+    fn refresh_write_metadata(&mut self, target: &WorktreeTarget, idle: bool) {
+        if !idle
+            || self.cherry_pick.status.is_some()
+            || self.cherry_pick.loading
+            || self.cherry_pick.error.is_some()
+        {
+            self.load_cherry_pick_state();
+        }
+        if !idle
+            || self.repo_ops.loading
+            || self.repo_ops.error.is_some()
+            || self.repo_ops.merge_status.is_some()
+            || self.repo_ops.rebase_status.is_some()
+            || self.repo_ops.revert_status.is_some()
+        {
+            self.load_repo_op_states();
+        }
+        if self
+            .repo_ops
+            .remotes
+            .as_ref()
+            .is_some_and(|(t, _)| t == target)
+        {
+            self.dispatch_repo_op(super::RepoOpAction::LoadRemotes {
+                target: target.clone(),
+            });
+        }
+        if self.repo_ops.worktrees_owner == Some(target.id) {
+            self.load_worktrees(self.panel == Panel::Worktrees);
+        }
+        if self.active_linked.is_some() {
+            self.load_active_linked_status();
+        }
+        if self
+            .repo_ops
+            .tags
+            .as_ref()
+            .is_some_and(|(t, _)| t == target)
+        {
+            self.dispatch_repo_op(super::RepoOpAction::LoadTags {
+                target: target.clone(),
+            });
+        }
+        self.reload_open_project_files_silently();
+        self.load_stashes();
+        self.load_shelves();
+    }
+
     fn finish_write(
         &mut self,
         serial: u64,
@@ -1338,6 +1444,7 @@ impl Workspace {
             return;
         };
         let index_only = matches!(result, Ok(Effect::IndexChanged(_)));
+        let committed = matches!(result, Ok(Effect::Committed { .. }));
         let mut conflicted = false;
         let mut pulled = None;
         let feedback = result.and_then(|effect| match effect {
@@ -1390,6 +1497,7 @@ impl Workspace {
                 Ok(text)
             }
         });
+        let list_timer = record.list_timer.take().filter(|_| feedback.is_ok());
         record.result = Some(feedback.clone());
         self.bump_board_version();
         let current = self.current_target().as_ref() == Some(&target)
@@ -1413,46 +1521,24 @@ impl Workspace {
                 self.repo_ops.conflict_attention_target = Some(target.clone());
             }
             if !index_only {
-                self.load_cherry_pick_state();
-                self.load_repo_op_states();
-                if self
-                    .repo_ops
-                    .remotes
-                    .as_ref()
-                    .is_some_and(|(t, _)| t == &target)
-                {
-                    self.dispatch_repo_op(super::RepoOpAction::LoadRemotes {
-                        target: target.clone(),
-                    });
-                }
-                if self.repo_ops.worktrees_owner == Some(target.id) {
-                    self.load_worktrees(self.panel == Panel::Worktrees);
-                }
-                if self.active_linked.is_some() {
-                    self.load_active_linked_status();
-                }
-                if self
-                    .repo_ops
-                    .tags
-                    .as_ref()
-                    .is_some_and(|(t, _)| t == &target)
-                {
-                    self.dispatch_repo_op(super::RepoOpAction::LoadTags {
-                        target: target.clone(),
-                    });
-                }
+                // Prioritize the changed files, graph and branch labels. Recheck secondary
+                // data after the list arrives, since a commit hook can change other refs.
+                let defer = committed
+                    && self.current_target().as_ref() == Some(&target)
+                    && matches!(self.panel, Panel::Commit | Panel::Repositories);
+                self.daily.pending_commit_refresh = defer.then(|| target.clone());
                 self.daily.branches = None;
+                self.load_working_changes();
                 self.load_history();
+                self.load_branches();
                 if self.panel == Panel::ProjectFiles {
                     self.refresh_tree_silently();
                 } else if self.active_project_file.is_some() {
                     self.load_project_git_status();
                 }
-                self.reload_open_project_files_silently();
-                self.load_branches();
-                self.load_working_changes();
-                self.load_stashes();
-                self.load_shelves();
+                if !defer {
+                    self.refresh_write_metadata(&target, false);
+                }
             } else {
                 // Index-only operations (stage / unstage / mark resolved) never change stashes,
                 // shelves, remotes, tags, or branches; only refresh conflict states if active.
@@ -1469,6 +1555,10 @@ impl Workspace {
                     self.load_project_git_status();
                 }
                 self.load_working_changes();
+                self.daily.index_refresh = Some(self.daily.changes_request);
+            }
+            if self.current_target().as_ref() == Some(&target) {
+                self.daily.list_timer = list_timer.map(|timer| (self.daily.changes_request, timer));
             }
             match feedback {
                 Ok(text) => {

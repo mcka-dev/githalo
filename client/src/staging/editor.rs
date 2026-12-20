@@ -100,7 +100,8 @@ impl ChangeDiff {
         {
             return Err(unsupported());
         }
-        let repo = Repo::open(&self.worktree)?;
+        let mut repo = Repo::open(&self.worktree)?;
+        repo.track_paths(self.file.operation_paths());
         let snapshot = repo.changes(None)?;
         let path = &self.file.path;
         check_flags(&repo, path)?;
@@ -151,7 +152,8 @@ impl IndexDocument {
         {
             return Err(unsupported());
         }
-        let repo = Repo::open(&snapshot.worktree)?;
+        let mut repo = Repo::open(&snapshot.worktree)?;
+        repo.track_paths([path]);
         repo.verify_identity(&snapshot.identity)?;
         repo.check_head(&snapshot.head)?;
         check_flags(&repo, path)?;
@@ -196,7 +198,8 @@ impl IndexRevision {
 
     pub fn save(&self, content: String) -> Result<Self, String> {
         let content = text(content.into_bytes())?;
-        let repo = Repo::open(&self.target)?;
+        let mut repo = Repo::open(&self.target)?;
+        repo.track_paths([self.path.as_path()]);
         repo.verify_identity(&self.identity)?;
         let lock = repo.lock_index()?;
         repo.check_head(&self.head)?;

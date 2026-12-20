@@ -445,6 +445,66 @@ fn hunk_application_uses_original_coordinates_and_rejects_stale_previews() {
 }
 
 #[test]
+fn selected_hunks_share_a_reader_and_preserve_unselected_changes() {
+    let fixture = Fixture::empty("sha1");
+    let base = text_file(&[]);
+    fixture.seed(&[("a", &base), ("b", &base), ("kept", "old\n"), ("empty", "")]);
+    fixture.write("kept", "staged separately\n");
+    fixture.git(&["add", "kept"]);
+    for path in ["a", "b"] {
+        fixture.write(path, text_file(&[(4, path), (43, "keep local")]));
+    }
+    let snapshot = fixture.changes();
+    let selected = ["a", "b"]
+        .into_iter()
+        .map(|path| {
+            let diff = lookup(&snapshot, DiffSide::Unstaged, path);
+            assert_eq!(diff.hunks.len(), 2);
+            CommitSelection::Hunks {
+                hunk_ids: vec![diff.hunks[0].id],
+                diff,
+            }
+        })
+        .collect();
+    staging::quick_commit_scope(
+        &fixture.target,
+        &snapshot,
+        CommitScope::Selected(selected),
+        "two files",
+        Default::default(),
+    )
+    .unwrap();
+    for path in ["a", "b"] {
+        assert_eq!(
+            fixture.git(&["show", &format!("HEAD:{path}")]),
+            text_file(&[(4, path)])
+        );
+        assert_eq!(
+            fixture.git(&["show", &format!(":{path}")]),
+            text_file(&[(4, path)])
+        );
+        assert_eq!(
+            fixture.read(path),
+            text_file(&[(4, path), (43, "keep local")]).as_bytes()
+        );
+    }
+    assert_eq!(fixture.git(&["show", "HEAD:kept"]), "old\n");
+    assert_eq!(fixture.git(&["show", ":kept"]), "staged separately\n");
+}
+
+#[test]
+fn stage_rejects_another_branch_at_the_same_commit() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("a", "old\n")]);
+    fixture.write("a", "new\n");
+    let snapshot = fixture.changes();
+    fixture.git(&["switch", "-c", "another"]);
+    assert!(staging::batch_stage_paths(&fixture.target, &snapshot, &["a".into()]).is_err());
+    assert_eq!(fixture.git(&["show", ":a"]), "old\n");
+    assert!(!fixture.target.root.join(".git/index.lock").exists());
+}
+
+#[test]
 fn selected_staged_hunk_keeps_other_staged_and_unstaged_edits_in_same_file() {
     let fixture = Fixture::empty("sha1");
     let base = text_file(&[]);

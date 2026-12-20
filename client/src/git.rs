@@ -1,6 +1,7 @@
 //! Git commands scoped to a registered worktree.
 
 pub mod diagnostics;
+pub mod performance;
 pub(crate) mod read_process;
 
 use crate::tr;
@@ -447,7 +448,14 @@ struct ResolvedRepoDirs {
     common_dir: PathBuf,
 }
 
-fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
+const REV_PARSE_DIRS: [&str; 4] = [
+    "rev-parse",
+    "--show-toplevel",
+    "--git-common-dir",
+    "--absolute-git-dir",
+];
+
+fn check_checkout_paths(root: &Path) -> Result<(), String> {
     // Check native paths without spawning Git. For WSL, run hidden Linux Git
     // first: probing an unavailable UNC share can invoke the system installer.
     if !(cfg!(windows) && crate::wsl::is_wsl_path(root)) {
@@ -459,33 +467,77 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
         }
     }
 
+    Ok(())
+}
+
+fn parse_dirs(root: &Path, [top, common, git]: [&[u8]; 3]) -> Result<ResolvedRepoDirs, String> {
+    let actual_root = canonical_git_path(root, top)?;
+    if actual_root != root {
+        return Err(tr_format!(
+            GitWorktreeRootChanged,
+            actual_root = actual_root.display()
+        ));
+    }
+    Ok(ResolvedRepoDirs {
+        git_dir: canonical_git_path(root, git)?,
+        common_dir: canonical_git_path(root, common)?,
+    })
+}
+
+// Keep mutation checks authoritative. Ambiguous refs and unusual layouts
+// fall back to separate identity, symbolic-ref and commit checks.
+pub(crate) fn check_worktree_tip(
+    root: &Path,
+    expected: &WorktreeIdentity,
+    branch: &OsStr,
+    oid: &str,
+) -> Result<Option<bool>, String> {
+    if root
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|b| matches!(b, b'\n' | b'\r'))
+        || !branch.as_encoded_bytes().starts_with(b"refs/heads/")
+    {
+        return Ok(None);
+    }
+    check_checkout_paths(root)?;
+    let output = run(git_command(root).args(REV_PARSE_DIRS).args([
+        "HEAD^{commit}",
+        "--symbolic-full-name",
+        "HEAD",
+        "--",
+    ]))?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Ok(None);
+    }
+    let strip_cr = cfg!(windows) && !crate::wsl::is_wsl_path(root);
+    let Some([top, common, git, tip, reference, b"--"]) =
+        split_exact_lines::<6>(&output.stdout, strip_cr)
+    else {
+        return Ok(None);
+    };
+    if !is_oid(tip) || !reference.starts_with(b"refs/heads/") {
+        return Ok(None);
+    }
+    let (identity, _) = identify_dirs(parse_dirs(root, [top, common, git])?)?;
+    Ok(Some(
+        &identity == expected && tip == oid.as_bytes() && reference == branch.as_encoded_bytes(),
+    ))
+}
+
+fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
+    check_checkout_paths(root)?;
     let root_bytes = root.as_os_str().as_encoded_bytes();
     if !root_bytes.contains(&b'\n') && !root_bytes.contains(&b'\r') {
         // Older Git prints an unknown --path-format flag as output without failing.
         let output = checked(
-            git_command(root).args([
-                "rev-parse",
-                "--show-toplevel",
-                "--git-common-dir",
-                "--absolute-git-dir",
-            ]),
+            git_command(root).args(REV_PARSE_DIRS),
             tr!(GIT_CANNOT_ACCESS_GIT_WORKTREE),
         )?;
         let strip_cr = cfg!(windows) && !crate::wsl::is_wsl_path(root);
         if let Some(lines) = split_exact_lines::<3>(&output, strip_cr) {
-            let actual_root = canonical_git_path(root, lines[0])?;
-            if actual_root != root {
-                return Err(tr_format!(
-                    GitWorktreeRootChanged,
-                    actual_root = actual_root.display()
-                ));
-            }
-            let common_dir = canonical_git_path(root, lines[1])?;
-            let git_dir = canonical_git_path(root, lines[2])?;
-            return Ok(ResolvedRepoDirs {
-                git_dir,
-                common_dir,
-            });
+            return parse_dirs(root, lines);
         }
     }
 
@@ -973,7 +1025,10 @@ pub(crate) fn worktree_identity(root: &Path) -> Result<WorktreeIdentity, String>
 
 /// 在单次 `rev-parse` 中同时验证工作树根目录并返回 `(WorktreeIdentity, common_dir)`。
 pub(crate) fn worktree_and_common(root: &Path) -> Result<(WorktreeIdentity, PathBuf), String> {
-    let resolved = verify_and_resolve_dirs(root)?;
+    identify_dirs(verify_and_resolve_dirs(root)?)
+}
+
+fn identify_dirs(resolved: ResolvedRepoDirs) -> Result<(WorktreeIdentity, PathBuf), String> {
     #[cfg(unix)]
     let filesystem_id = {
         use std::os::unix::fs::MetadataExt;

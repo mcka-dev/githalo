@@ -3,7 +3,7 @@ use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hasher},
-    io::Read,
+    io::{BufRead, Read},
     ops::Range,
     process::{Command, Stdio},
     sync::Arc,
@@ -201,7 +201,7 @@ impl Preview {
         &self,
         shown: &[ChangeHunk],
         selected: &[usize],
-        source: &[u8],
+        source: &mut impl BufRead,
         reverse: bool,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let ids: BTreeSet<_> = selected.iter().copied().collect();
@@ -216,7 +216,7 @@ impl Preview {
             return Err(tr!(STAGING_PATCH_DIFF_ONLY_SUPPORTS_WHOLE_FILE_OPERATIONS).into());
         }
         let mut patch = self.bytes[..hunks[0].header.start].to_vec();
-        let source: Vec<_> = source.split_inclusive(|&byte| byte == b'\n').collect();
+        let mut line = Vec::new();
         let mut expected = Vec::new();
         let mut source_cursor = 0;
         let mut delta = 0isize;
@@ -233,11 +233,15 @@ impl Preview {
             let old_end = before_start
                 .checked_add(before.count)
                 .ok_or(tr!(STAGING_PATCH_HUNK_LINE_NUMBER_OVERFLOW))?;
-            if source_cursor > before_start || old_end > source.len() {
+            if source_cursor > before_start {
                 return Err(tr!(STAGING_PATCH_HUNK_LINE_NUMBERS_DO_NOT_MATCH_ORIGINAL_FILE).into());
             }
-            for line in &source[source_cursor..before_start] {
-                expected.extend_from_slice(line);
+            for _ in source_cursor..before_start {
+                if source.read_until(b'\n', &mut expected).map_err(io_error)? == 0 {
+                    return Err(
+                        tr!(STAGING_PATCH_HUNK_LINE_NUMBERS_DO_NOT_MATCH_ORIGINAL_FILE).into(),
+                    );
+                }
             }
             let raw_body = &self.bytes[hunk.body.clone()];
             let (old_lines, new_lines) =
@@ -247,8 +251,14 @@ impl Preview {
             } else {
                 (old_lines, new_lines)
             };
-            if preimage != source[before_start..old_end] || postimage.len() != after.count {
+            if preimage.len() != before.count || postimage.len() != after.count {
                 return Err(tr!(STAGING_PATCH_HUNK_DOES_NOT_MATCH_ORIGINAL_FILE).into());
+            }
+            for original in preimage {
+                line.clear();
+                if source.read_until(b'\n', &mut line).map_err(io_error)? == 0 || line != original {
+                    return Err(tr!(STAGING_PATCH_HUNK_DOES_NOT_MATCH_ORIGINAL_FILE).into());
+                }
             }
             for line in postimage {
                 expected.extend_from_slice(line);
@@ -279,9 +289,7 @@ impl Preview {
             patch.extend_from_slice(raw_body);
             delta += after.count as isize - before.count as isize;
         }
-        for line in &source[source_cursor..] {
-            expected.extend_from_slice(line);
-        }
+        source.read_to_end(&mut expected).map_err(io_error)?;
         Ok((patch, expected))
     }
 }

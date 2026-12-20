@@ -1,5 +1,6 @@
 //! Working tree and index changes, bound to the checkout that produced the preview.
 
+mod blobs;
 mod commit;
 mod editor;
 pub use editor::{CompareDocument, DraftBlock, IndexDocument, IndexRevision, compare_drafts};
@@ -10,6 +11,7 @@ pub use commit::{
     commit_with_options, prepare_commit, quick_commit_scope, quick_commit_staged,
 };
 
+use crate::git::performance::{Metric, Timer};
 use crate::i18n::LocalizedText;
 use crate::i18n::msg;
 use crate::tr;
@@ -17,12 +19,13 @@ use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::Arc,
 };
 
 use tempfile::TempDir;
@@ -101,6 +104,52 @@ pub struct ChangesSnapshot {
 }
 
 impl ChangesSnapshot {
+    pub(crate) fn same_preview_base(&self, prior: &Self, diff: &ChangeDiff) -> bool {
+        if self.identity != prior.identity
+            || self.identity != diff.identity
+            || self.head != prior.head
+            || self.head != diff.head
+            || self.worktree != diff.worktree
+        {
+            return false;
+        }
+        // The loader shares the previous snapshot when status is unchanged.
+        if std::ptr::eq(self, prior) {
+            return true;
+        }
+        let current = self.staged_record(&diff.file.path);
+        current == prior.staged_record(&diff.file.path)
+            && match diff.side {
+                DiffSide::Staged => current.is_some_and(|record| record.file == diff.file),
+                DiffSide::Unstaged => self.unstaged.contains(&diff.file),
+            }
+    }
+
+    fn staged_record(&self, path: &Path) -> Option<&StagedRecord> {
+        self.staged_records.iter().find(|r| r.file.path == path)
+    }
+
+    // A background hint for the UI only. Mutations always check Git again.
+    pub(crate) fn no_operation_markers(&self) -> bool {
+        let dir = &self.identity.git_dir;
+        !(cfg!(windows) && crate::wsl::is_wsl_path(&self.worktree.root))
+            && dir == &self.worktree.root.join(".git")
+            && dir.is_dir()
+            && [
+                "reftable",
+                "commondir",
+                "MERGE_HEAD",
+                "SQUASH_MSG",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "sequencer",
+                "rebase-merge",
+                "rebase-apply",
+            ]
+            .iter()
+            .all(|name| matches!(dir.join(name).try_exists(), Ok(false)))
+    }
+
     fn files(&self, side: DiffSide) -> &[FileChange] {
         match side {
             DiffSide::Staged => &self.staged,
@@ -243,13 +292,18 @@ pub fn update_index(
     preview: &ChangeDiff,
     hunk_ids: &[usize],
 ) -> Result<(), String> {
+    let _timer = Timer::start(match preview.side {
+        DiffSide::Staged => Metric::Unstage,
+        DiffSide::Unstaged => Metric::Stage,
+    });
     if worktree != &preview.worktree {
         return Err(STALE_CHECKOUT.get().into());
     }
     if preview.ignore_whitespace && !hunk_ids.is_empty() {
         return Err(tr!(STAGING_TURN_OFF_IGNORE_WHITESPACE_BEFORE_WORKING_INDIVIDUAL_HUNKS).into());
     }
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
+    repo.track_paths(preview.file.operation_paths());
     repo.verify_identity(&preview.identity)?;
     let lock = repo.lock_index()?;
     let scratch = repo.scratch()?;
@@ -270,13 +324,16 @@ pub fn update_index(
             }
         }
     } else {
-        repo.apply_hunks(
-            &index,
-            &before,
-            &confirmed,
-            hunk_ids,
-            confirmed.side == DiffSide::Staged,
-        )?
+        repo.with_blobs(&index, |blobs| {
+            repo.apply_hunks(
+                &index,
+                &before,
+                &confirmed,
+                hunk_ids,
+                confirmed.side == DiffSide::Staged,
+                blobs,
+            )
+        })?
     };
     if before == after {
         return Err(tr!(STAGING_SELECTED_CHANGES_DID_NOT_CHANGE_INDEX).into());
@@ -309,7 +366,8 @@ pub fn apply_diff_block_to_index(
     ) {
         return Err(tr!(STAGING_FILE_TYPE_DOES_NOT_SUPPORT_STAGING_INDIVIDUAL_HUNKS).into());
     }
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
+    repo.track_paths(preview.file.operation_paths());
     repo.verify_identity(&preview.identity)?;
     let lock = repo.lock_index()?;
     let scratch = repo.scratch()?;
@@ -395,6 +453,7 @@ pub fn batch_stage_paths(
     snapshot: &ChangesSnapshot,
     paths: &[PathBuf],
 ) -> Result<usize, String> {
+    let _timer = Timer::start(Metric::Stage);
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
     }
@@ -413,7 +472,8 @@ pub fn batch_stage_paths(
         return Ok(0);
     }
 
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
+    repo.track_paths(to_stage.iter().flat_map(|file| file.operation_paths()));
     repo.verify_identity(&snapshot.identity)?;
     let lock = repo.lock_index()?;
     let scratch = repo.scratch()?;
@@ -431,6 +491,7 @@ pub fn batch_unstage_paths(
     snapshot: &ChangesSnapshot,
     paths: &[PathBuf],
 ) -> Result<usize, String> {
+    let _timer = Timer::start(Metric::Unstage);
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
     }
@@ -449,7 +510,8 @@ pub fn batch_unstage_paths(
         return Ok(0);
     }
 
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
+    repo.track_paths(to_unstage.iter().flat_map(|file| file.operation_paths()));
     repo.verify_identity(&snapshot.identity)?;
     let lock = repo.lock_index()?;
     let scratch = repo.scratch()?;
@@ -551,6 +613,7 @@ struct Repo<'a> {
     worktree: &'a WorktreeTarget,
     identity: RepoIdentity,
     index: PathBuf,
+    index_paths: HashSet<Vec<u8>>,
 }
 
 type Index<'a> = Option<&'a Path>;
@@ -563,7 +626,16 @@ impl<'a> Repo<'a> {
             worktree,
             identity,
             index,
+            index_paths: HashSet::new(),
         })
+    }
+
+    fn track_paths<'p>(&mut self, paths: impl IntoIterator<Item = &'p Path>) {
+        self.index_paths.extend(
+            paths
+                .into_iter()
+                .map(|path| crate::platform::git_path(path).as_encoded_bytes().to_vec()),
+        );
     }
 
     fn verify_identity(&self, identity: &RepoIdentity) -> Result<(), String> {
@@ -620,6 +692,16 @@ impl<'a> Repo<'a> {
     }
 
     fn verify_current(&self, head: &ChangesHead) -> Result<(), String> {
+        if let (Some(branch), Some(oid)) = (&head.branch_ref, &head.oid)
+            && let Some(matches) =
+                git::check_worktree_tip(&self.worktree.root, &self.identity, branch, oid)?
+        {
+            return if matches {
+                Ok(())
+            } else {
+                Err(STALE_CHECKOUT.get().into())
+            };
+        }
         self.verify_identity(&worktree_identity(&self.worktree.root)?)?;
         self.check_head(head)
     }
@@ -826,41 +908,53 @@ impl<'a> Repo<'a> {
     }
 
     fn entries(&self, index: Index<'_>) -> Result<Entries, String> {
+        let _read = Timer::start(Metric::IndexRead);
         let data = checked(
             self.command(index).args(["ls-files", "--stage", "-z"]),
             tr!(STAGING_FAILED_READ_INDEX_ENTRIES),
         )?;
-        let mut entries = parse_entries(&data, false)?;
+        let mut entries = parse_entries(data, EntrySource::Index(&self.index_paths))?;
         // Intent-to-add entries carry the empty-blob ID in ls-files, even
         // when the file is nonempty or gone. Git omits them from the commit tree.
         // Compare the candidate index against Git's built-in empty tree only
         // when a zero-byte blob could be a placeholder.
-        if let Some(empty_tree) = entries.values().flatten().find_map(Entry::empty_tree) {
+        if let Some(empty_tree) = entries.files.values().flatten().find_map(Entry::empty_tree) {
             let mut command = self.command(index);
             command.env("GIT_NO_REPLACE_OBJECTS", "1");
+            command.args([
+                "diff",
+                "--cached",
+                "--ita-invisible-in-index",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                empty_tree,
+                "--",
+            ]);
+            // Bound argv even on Windows. The unrestricted fallback still checks every candidate.
+            let candidates = entries.files.iter().filter_map(|(path, values)| {
+                matches!(values.as_slice(), [entry] if entry.empty_tree().is_some()).then_some(path)
+            });
+            if candidates
+                .clone()
+                .map(|path| path.as_os_str().len() + 3)
+                .sum::<usize>()
+                < 8192
+            {
+                command.args(candidates);
+            }
             let visible = checked(
-                command.args([
-                    "diff",
-                    "--cached",
-                    "--ita-invisible-in-index",
-                    "--ignore-submodules=none",
-                    "--no-ext-diff",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    empty_tree,
-                    "--",
-                ]),
+                &mut command,
                 tr!(STAGING_FAILED_READ_INTENT_ADD_FILES_INDEX),
             )?;
-            let visible = nul_records(&visible)?
-                .map(path_bytes)
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            for (path, entries) in &mut entries {
+            let visible: HashSet<_> = nul_records(&visible)?.collect();
+            for (path, entries) in &mut entries.files {
                 if let [entry] = entries.as_mut_slice()
                     && entry.empty_tree().is_some()
                 {
-                    entry.intent_to_add = !visible.contains(path);
+                    entry.intent_to_add = !visible.contains(path.as_os_str().as_encoded_bytes());
                 }
             }
         }
@@ -871,13 +965,20 @@ impl<'a> Repo<'a> {
         let Some(tree) = tree else {
             return Ok(Entries::new());
         };
-        let data = checked(
-            self.command(None)
-                .args(["ls-tree", "-r", "-z", tree, "--"])
-                .args(paths),
-            tr!(STAGING_FAILED_READ_FILES_COMMIT),
-        )?;
-        parse_entries(&data, true)
+        // ls-tree cannot take NUL-separated paths on stdin. For a large
+        // selection, scan HEAD once instead of exceeding the command line limit.
+        let mut command = self.command(None);
+        command.args(["ls-tree", "-r", "-z", tree, "--"]);
+        let large = paths
+            .iter()
+            .map(|path| path.as_os_str().len() + 3)
+            .sum::<usize>()
+            >= 8192;
+        if !large {
+            command.args(paths);
+        }
+        let data = checked(&mut command, tr!(STAGING_FAILED_READ_FILES_COMMIT))?;
+        parse_entries(data, EntrySource::Tree(large.then_some(&self.index_paths)))
     }
 
     fn set_paths_from(
@@ -895,7 +996,7 @@ impl<'a> Repo<'a> {
             {
                 let zero = "0".repeat(entries[0].oid.len());
                 write_entry(&mut data, "0", &zero, 0, path);
-                expected.remove(*path);
+                expected.files.remove(*path);
             }
         }
         for path in paths {
@@ -906,7 +1007,7 @@ impl<'a> Repo<'a> {
                 for entry in entries {
                     write_entry(&mut data, &entry.mode, &entry.oid, entry.stage, path);
                 }
-                expected.insert(path.to_path_buf(), entries.clone());
+                expected.files.insert(path.to_path_buf(), entries.clone());
             }
         }
         if data.is_empty() {
@@ -1006,15 +1107,15 @@ impl<'a> Repo<'a> {
         diff: &ChangeDiff,
         ids: &[usize],
         reverse: bool,
+        blobs: &mut blobs::Blobs,
     ) -> Result<Entries, String> {
         let entry = single_entry(source, &diff.file.path)
             .ok_or(tr!(STAGING_INDEX_FILE_SELECTED_HUNK_MISSING))?;
-        let contents = checked(
-            self.command(Some(index))
-                .args(["cat-file", "blob", &entry.oid]),
+        let (patch, expected) = blobs.read(
+            &entry.oid,
             tr!(STAGING_FAILED_READ_BASE_FILE_HUNK),
+            |contents| diff.patch.select(&diff.hunks, ids, contents, reverse),
         )?;
-        let (patch, expected) = diff.patch.select(&diff.hunks, ids, &contents, reverse)?;
         let mut command = self.command(Some(index));
         command.args([
             "-c",
@@ -1034,14 +1135,25 @@ impl<'a> Repo<'a> {
         let result = self.entries(Some(index))?;
         let result_entry = single_entry(&result, &diff.file.path)
             .ok_or(tr!(STAGING_MISSING_INDEX_FILE_AFTER_APPLYING_HUNK))?;
-        let actual = checked(
-            self.command(Some(index))
-                .args(["cat-file", "blob", &result_entry.oid]),
+        blobs.read(
+            &result_entry.oid,
             tr!(STAGING_FAILED_READ_FILE_AFTER_APPLYING_HUNK),
+            |actual| {
+                let mismatch = tr!(STAGING_CANNOT_SAFELY_APPLY_HUNK_ORIGINAL_PREVIEW_LOCATION);
+                if result_entry.mode != entry.mode || actual.limit() != expected.len() as u64 {
+                    return Err(mismatch.into());
+                }
+                let mut buffer = [0u8; 16384];
+                for chunk in expected.chunks(buffer.len()) {
+                    let block = &mut buffer[..chunk.len()];
+                    actual.read_exact(block).map_err(io_error)?;
+                    if block != chunk {
+                        return Err(mismatch.into());
+                    }
+                }
+                Ok(())
+            },
         )?;
-        if actual != expected || result_entry.mode != entry.mode {
-            return Err(tr!(STAGING_CANNOT_SAFELY_APPLY_HUNK_ORIGINAL_PREVIEW_LOCATION).into());
-        }
         check_changed_paths(source, &result, [&*diff.file.path])?;
         Ok(result)
     }
@@ -1210,12 +1322,16 @@ impl Entry {
         if self.stage != 0 {
             return None;
         }
+        Self::empty_blob_tree(self.oid.as_bytes())
+    }
+
+    fn empty_blob_tree(oid: &[u8]) -> Option<&'static str> {
         // Empty blob and empty tree object IDs for Git's two storage formats.
-        match self.oid.as_str() {
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" => {
+        match oid {
+            b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" => {
                 Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
             }
-            "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813" => {
+            b"473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813" => {
                 Some("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
             }
             _ => None,
@@ -1223,7 +1339,22 @@ impl Entry {
     }
 }
 
-type Entries = BTreeMap<PathBuf, Vec<Entry>>;
+// Keep unselected records verbatim in Git order. A clone shares those bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Entries {
+    files: BTreeMap<PathBuf, Vec<Entry>>,
+    other: Arc<Vec<u8>>,
+}
+
+impl Entries {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, path: &Path) -> Option<&Vec<Entry>> {
+        self.files.get(path)
+    }
+}
 
 fn single_entry<'a>(entries: &'a Entries, path: &Path) -> Option<&'a Entry> {
     match entries.get(path)?.as_slice() {
@@ -1232,32 +1363,90 @@ fn single_entry<'a>(entries: &'a Entries, path: &Path) -> Option<&'a Entry> {
     }
 }
 
-fn parse_entries(bytes: &[u8], tree: bool) -> Result<Entries, String> {
-    let mut entries = Entries::new();
-    for record in nul_records(bytes)? {
+enum EntrySource<'a> {
+    Index(&'a HashSet<Vec<u8>>),
+    Tree(Option<&'a HashSet<Vec<u8>>>),
+}
+
+fn parse_entries(mut bytes: Vec<u8>, source: EntrySource<'_>) -> Result<Entries, String> {
+    let _timer = Timer::start(Metric::IndexParse);
+    let mut files = BTreeMap::<PathBuf, Vec<Entry>>::new();
+    let mut cursor = 0;
+    let mut retained = 0;
+    while cursor < bytes.len() {
+        let length = bytes[cursor..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(tr!(STAGING_GIT_RETURNED_INCOMPLETE_STATUS_RECORD))?;
+        let start = cursor;
+        cursor += length + 1;
+        let record = &bytes[start..cursor - 1];
         let (info, path) =
             split_byte(record, b'\t').ok_or(tr!(STAGING_MISSING_PATH_GIT_INDEX_ENTRY))?;
-        let fields: Vec<_> = info.split(|&byte| byte == b' ').collect();
-        let [mode, second, third] = fields.as_slice() else {
+        let mut fields = info.split(|&byte| byte == b' ');
+        let (Some(mode), Some(second), Some(third), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             return Err(tr!(STAGING_INVALID_GIT_INDEX_ENTRY).into());
         };
-        let (oid, stage) = if tree {
-            (*third, 0)
-        } else {
-            let stage = match *third {
+        let (oid, stage) = if let EntrySource::Index(paths) = source {
+            let stage = match third {
                 [value @ b'0'..=b'3'] => value - b'0',
                 _ => return Err(tr!(STAGING_INVALID_GIT_INDEX_STAGE).into()),
             };
-            (*second, stage)
+            // Keep every stage of a conflict and all potential intent-to-add entries.
+            if stage == 0 && Entry::empty_blob_tree(second).is_none() && !paths.contains(path) {
+                if !git::is_oid(second) {
+                    return Err(tr!(STAGING_INVALID_GIT_INDEX_ENTRY).into());
+                }
+                validate_index_path(path)?;
+                if start != retained {
+                    bytes.copy_within(start..cursor, retained);
+                }
+                retained += length + 1;
+                continue;
+            }
+            (second, stage)
+        } else {
+            if let EntrySource::Tree(Some(paths)) = source
+                && !paths.contains(path)
+            {
+                continue;
+            }
+            (third, 0)
         };
-        entries.entry(path_bytes(path)?).or_default().push(Entry {
+        files.entry(path_bytes(path)?).or_default().push(Entry {
             mode: String::from_utf8_lossy(mode).into_owned(),
             oid: object_id(oid)?,
             stage,
             intent_to_add: false,
         });
     }
-    Ok(entries)
+    bytes.truncate(retained);
+    if retained == 0 {
+        bytes = Vec::new();
+    }
+    Ok(Entries {
+        files,
+        other: Arc::new(bytes),
+    })
+}
+
+fn validate_index_path(bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(OsStr::from_bytes(bytes))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(
+        std::str::from_utf8(bytes)
+            .map_err(|_| tr!(GIT_OUTPUT_CONTAINS_UNREADABLE_PATH_OR_REFERENCE_NAME))?,
+    );
+    if !is_worktree_path(path) {
+        return Err(tr!(STAGING_GIT_RETURNED_PATH_OUTSIDE_WORKTREE).into());
+    }
+    Ok(())
 }
 
 fn write_entry(bytes: &mut Vec<u8>, mode: &str, oid: &str, stage: u8, path: &Path) {
@@ -1280,12 +1469,35 @@ fn check_changed_paths<'a>(
     after: &Entries,
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
+    if before.other != after.other {
+        // Recover the first differing path only on error. Git sorts index paths by byte.
+        let mut old = nul_records(&before.other)?;
+        let mut new = nul_records(&after.other)?;
+        loop {
+            let pair = [old.next(), new.next()];
+            if pair[0].is_some() && pair[0] == pair[1] {
+                continue;
+            }
+            let path = pair
+                .into_iter()
+                .flatten()
+                .filter_map(|record| split_byte(record, b'\t').map(|(_, path)| path))
+                .min()
+                .ok_or(tr!(STAGING_MISSING_PATH_GIT_INDEX_ENTRY))?;
+            return Err(tr_format!(
+                StagingOperationWouldAlsoModifyUnselectedPathAdjustSelection,
+                path = path_bytes(path)?.display()
+            ));
+        }
+    }
     let paths: BTreeSet<_> = paths.into_iter().collect();
     // Both maps are ordered. Walk unselected entries once, without per-file tree lookups.
     let mut left = before
+        .files
         .iter()
         .filter(|(path, _)| !paths.contains(path.as_path()));
     let mut right = after
+        .files
         .iter()
         .filter(|(path, _)| !paths.contains(path.as_path()));
     loop {
@@ -1490,6 +1702,22 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn compact_index_keeps_unselected_records_and_detects_external_edits() {
+        let selected = HashSet::from([b"chosen".to_vec()]);
+        let index = |first: &str, second: &str| {
+            let raw = format!("100644 {first} 0\tchosen\x00100644 {second} 0\tother\0");
+            parse_entries(raw.into_bytes(), EntrySource::Index(&selected)).unwrap()
+        };
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let before = index(&a, &a);
+        assert_eq!(before.files.len(), 1);
+        assert!(Arc::ptr_eq(&before.other, &before.clone().other));
+        assert!(check_changed_paths(&before, &index(&b, &a), [Path::new("chosen")]).is_ok());
+        assert!(check_changed_paths(&before, &index(&a, &b), [Path::new("chosen")]).is_err());
     }
 
     #[test]

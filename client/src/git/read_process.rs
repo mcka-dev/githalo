@@ -1,10 +1,10 @@
 //! Cancellation for read-only Git jobs, including commands started via wrappers.
 //! A grandchild holding a pipe must not keep an expired job alive.
 use crate::wsl::GitCommandExt as _;
-use std::process::{Child, Command};
+use std::process::Command;
 
 pub(crate) struct ReadProcess {
-    pub(crate) child: Child,
+    pub(crate) child: crate::wsl::GitChild,
     #[cfg(windows)]
     _job: Option<Job>,
 }
@@ -47,7 +47,7 @@ struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 impl Job {
-    fn attach(child: &Child) -> Option<Self> {
+    fn attach(child: &std::process::Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::System::JobObjects::*;
 

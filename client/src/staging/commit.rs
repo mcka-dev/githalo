@@ -6,6 +6,7 @@ use super::{
     command_error, copy_index_file, io_error, line, nul_records, object_id, os_bytes, patch,
     path_bytes, run, single_entry,
 };
+use crate::git::performance::{Metric, Timer};
 use crate::tr;
 use crate::tr_format;
 use crate::worktree::WorktreeTarget;
@@ -71,11 +72,12 @@ pub fn prepare_commit(
     snapshot: &ChangesSnapshot,
     scope: CommitScope,
 ) -> Result<CommitPreview, String> {
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
     }
     repo.verify_identity(&snapshot.identity)?;
+    repo.track_commit_paths(snapshot, &scope);
     repo.ensure_ordinary_commit()?;
     let scratch = repo.scratch()?;
     let plan = repo.commit_plan(scratch.path(), snapshot, &scope, false)?;
@@ -190,14 +192,16 @@ fn execute_commit(
     message: &str,
     options: CommitOptions,
 ) -> Result<String, String> {
+    let _timer = Timer::start(Metric::Commit);
     if message.trim().is_empty() || message.contains('\0') {
         return Err(tr!(COMMON_ENTER_VALID_COMMIT_MESSAGE).into());
     }
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
     }
-    let repo = Repo::open(worktree)?;
+    let mut repo = Repo::open(worktree)?;
     repo.verify_identity(&snapshot.identity)?;
+    repo.track_commit_paths(snapshot, scope);
     let mut lock = repo.lock_index()?;
     repo.ensure_ordinary_commit()?;
     let scratch = repo.scratch()?;
@@ -388,6 +392,35 @@ impl Repo<'_> {
             commit_index: baseline.clone(),
             remaining: baseline,
         })
+    }
+
+    fn track_commit_paths(&mut self, snapshot: &ChangesSnapshot, scope: &CommitScope) {
+        match scope {
+            CommitScope::AllStaged => {}
+            CommitScope::Selected(selections) => self.track_paths(
+                selections
+                    .iter()
+                    .flat_map(|selection| selection.diff().file.operation_paths()),
+            ),
+            CommitScope::CheckedPaths {
+                include_full,
+                include_staged_only,
+            } => {
+                let selected: BTreeSet<_> =
+                    include_full.iter().chain(include_staged_only).collect();
+                self.track_paths(selected.iter().map(|path| path.as_path()));
+                self.track_paths(
+                    snapshot
+                        .staged
+                        .iter()
+                        .chain(&snapshot.unstaged)
+                        .filter(|file| {
+                            file.kind == ChangeKind::Renamed && selected.contains(&file.path)
+                        })
+                        .filter_map(|file| file.previous_path.as_deref()),
+                );
+            }
+        }
     }
 
     fn commit_plan(
@@ -581,10 +614,16 @@ impl Repo<'_> {
         let mut remaining_entries = original.clone();
         let mut staged_files = BTreeSet::new();
         let mut staged_hunks = Vec::new();
-        let mut unstaged = Vec::new();
+        let mut unstaged_files = Vec::new();
+        let mut unstaged_hunks = Vec::new();
         for selection in selections {
             if selection.diff().side == DiffSide::Unstaged {
-                unstaged.push(selection);
+                match selection {
+                    CommitSelection::File(diff) => unstaged_files.push(&diff.file),
+                    CommitSelection::Hunks { diff, hunk_ids } => {
+                        unstaged_hunks.push((diff, hunk_ids))
+                    }
+                }
                 continue;
             }
             match selection {
@@ -598,38 +637,72 @@ impl Repo<'_> {
             &staged_files,
             self.entries(Some(&commit_index))?,
         )?;
-        for (diff, hunk_ids) in staged_hunks {
-            selected = self.apply_hunks(&commit_index, &selected, diff, hunk_ids, false)?;
-        }
-        // Moving a file out of the way can make room for a selected directory entry.
-        unstaged
-            .sort_by_key(|selection| !matches!(selection.diff().file.kind, ChangeKind::Deleted));
-        for selection in unstaged {
-            let shown = selection.diff();
-            let after = match selection {
-                CommitSelection::File(diff) => self.stage_files(
-                    &remaining,
-                    Some(Cow::Borrowed(&remaining_entries)),
-                    &[&diff.file],
-                )?,
-                CommitSelection::Hunks { diff, hunk_ids } => {
-                    self.apply_hunks(&remaining, &remaining_entries, diff, hunk_ids, false)?
+        if !staged_hunks.is_empty() {
+            self.with_blobs(&commit_index, |blobs| {
+                for (diff, hunk_ids) in staged_hunks {
+                    selected =
+                        self.apply_hunks(&commit_index, &selected, diff, hunk_ids, false, blobs)?;
                 }
-            };
-            if after == remaining_entries {
+                Ok(())
+            })?;
+        }
+        if !unstaged_files.is_empty() {
+            remaining_entries = self.stage_files(
+                &remaining,
+                Some(Cow::Owned(remaining_entries)),
+                &unstaged_files,
+            )?;
+        }
+        if !unstaged_hunks.is_empty() {
+            self.with_blobs(&remaining, |blobs| {
+                for (diff, hunk_ids) in unstaged_hunks {
+                    remaining_entries = self.apply_hunks(
+                        &remaining,
+                        &remaining_entries,
+                        diff,
+                        hunk_ids,
+                        false,
+                        blobs,
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        // Every selection on a side has disjoint operation paths. Copy matching
+        // baselines together, merging only files with excluded staged changes.
+        let mut direct = BTreeSet::new();
+        for file in selections
+            .iter()
+            .map(CommitSelection::diff)
+            .filter(|diff| diff.side == DiffSide::Unstaged)
+            .map(|diff| &diff.file)
+        {
+            if file
+                .operation_paths()
+                .all(|p| original.get(p) == remaining_entries.get(p))
+            {
                 return Err(
                     tr!(COMMIT_CHECK_SELECTED_WORKING_TREE_CHANGES_DID_NOT_CHANGE_INDEX).into(),
                 );
             }
-            selected = self.apply_unstaged_selection(
-                &commit_index,
-                selected,
-                &shown.file,
-                &remaining_entries,
-                &after,
-            )?;
-            remaining_entries = after;
+            if file.operation_paths().all(|path| {
+                let prior = original
+                    .get(path)
+                    .filter(|entries| !entries.iter().any(|entry| entry.intent_to_add));
+                selected.get(path) == prior
+            }) {
+                direct.extend(file.operation_paths());
+            } else {
+                selected = self.merge_unstaged_selection(
+                    &commit_index,
+                    selected,
+                    file,
+                    &original,
+                    &remaining_entries,
+                )?;
+            }
         }
+        self.set_paths_from(&commit_index, &remaining_entries, &direct, selected)?;
         // Selected worktree files can be saved by an editor while the plan is being built.
         for selection in selections
             .iter()
@@ -648,7 +721,7 @@ impl Repo<'_> {
         })
     }
 
-    fn apply_unstaged_selection(
+    fn merge_unstaged_selection(
         &self,
         commit_index: &Path,
         selected: Entries,
@@ -657,15 +730,6 @@ impl Repo<'_> {
         after: &Entries,
     ) -> Result<Entries, String> {
         let paths: BTreeSet<_> = file.operation_paths().collect();
-        if paths.iter().all(|path| {
-            let prior = previous
-                .get(*path)
-                .filter(|entries| !entries.iter().any(|entry| entry.intent_to_add));
-            selected.get(*path) == prior
-        }) {
-            return self.set_paths_from(commit_index, after, &paths, selected);
-        }
-
         let overlap = || {
             tr_format!(
                 CommitCheckCannotSafelySeparateSelectedWorkingTreeChanges,
@@ -697,7 +761,8 @@ impl Repo<'_> {
         if combined_oid == ours.oid || self.hash_blob(&restored)? != theirs.oid {
             return Err(overlap());
         }
-        let result = Entries::from([(
+        let mut result = Entries::new();
+        result.files.insert(
             file.path.clone(),
             vec![Entry {
                 mode: base.mode.clone(),
@@ -705,7 +770,7 @@ impl Repo<'_> {
                 stage: 0,
                 intent_to_add: false,
             }],
-        )]);
+        );
         self.set_paths_from(commit_index, &result, &paths, selected)
     }
 

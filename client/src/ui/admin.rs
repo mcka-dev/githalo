@@ -59,6 +59,7 @@ pub(super) enum SettingsSection {
     Updates,
     Workspace,
     Shortcuts,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -4831,6 +4832,11 @@ impl DesktopView {
                 Icon::Target,
                 tr!(SETTINGS_SHORTCUTS),
             ),
+            (
+                SettingsSection::Diagnostics,
+                Icon::HistoryClock,
+                tr!(SETTINGS_DIAGNOSTICS),
+            ),
         ];
 
         let (page_title, page_subtitle) = match active_section {
@@ -4862,6 +4868,7 @@ impl DesktopView {
                 tr!(SETTINGS_KEYBOARD_SHORTCUTS),
                 tr!(SETTINGS_QUICK_REFERENCE_NAVIGATION_GIT_ACTIONS_EDITOR_SHORTCUTS),
             ),
+            SettingsSection::Diagnostics => (tr!(SETTINGS_DIAGNOSTICS), tr!(PERFORMANCE_SUBTITLE)),
         };
 
         let left_rail = div()
@@ -4916,7 +4923,10 @@ impl DesktopView {
             )
             .child(
                 div()
+                    .id("settings-sections")
                     .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(8.))
                     .py(px(4.))
                     .flex()
@@ -4927,6 +4937,7 @@ impl DesktopView {
                             let selected = active_section == section;
                             div()
                                 .id(("settings-nav", idx))
+                                .flex_shrink_0()
                                 .role(Role::Tab)
                                 .aria_label(label)
                                 .aria_selected(selected)
@@ -5021,6 +5032,7 @@ impl DesktopView {
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
             SettingsSection::Shortcuts => self.settings_shortcuts_pane().into_any_element(),
+            SettingsSection::Diagnostics => self.settings_diagnostics_pane(cx).into_any_element(),
         };
 
         let right_pane = div()
@@ -7189,6 +7201,117 @@ impl DesktopView {
                         ),
                 ),
         )
+    }
+
+    fn settings_diagnostics_pane(&self, cx: &mut Context<Self>) -> Div {
+        use githalo::git::performance::{self, Metric};
+        let rows = performance::snapshot();
+        let row = |name: SharedString, values: [String; 4]| {
+            div()
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(elide(name).flex_1().min_w_0())
+                .children(
+                    values
+                        .into_iter()
+                        .map(|value| div().w(px(64.)).text_right().child(value)),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(settings_card().child(settings_toggle_row(
+                "performance-record",
+                tr!(PERFORMANCE_RECORD),
+                tr!(PERFORMANCE_HINT),
+                None,
+                performance::enabled(),
+                false,
+                cx.listener(|_, _, _, cx| {
+                    performance::toggle();
+                    cx.notify();
+                }),
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr!(PERFORMANCE_SUMMARY)).flex_1())
+                    .child(
+                        text_button("performance-refresh", tr!(CHANGE_REFRESH), false)
+                            .on_click(cx.listener(|_, _, _, cx| cx.notify())),
+                    )
+                    .child(
+                        text_button("performance-clear", tr!(SETTINGS_CLEAR), false).on_click(
+                            cx.listener(|_, _, _, cx| {
+                                performance::clear();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                settings_card()
+                    .child(
+                        row(
+                            tr!(PERFORMANCE_LABEL).into(),
+                            [
+                                tr!(PERFORMANCE_COUNT).into(),
+                                tr!(PERFORMANCE_LAST).into(),
+                                tr!(PERFORMANCE_MEAN).into(),
+                                tr!(PERFORMANCE_PEAK).into(),
+                            ],
+                        )
+                        .bg(rgb(theme().sidebar_bg))
+                        .text_color(rgb(theme().muted)),
+                    )
+                    .when(rows.is_empty(), |card| {
+                        card.child(div().p(px(12.)).child(tr!(PERFORMANCE_EMPTY)))
+                    })
+                    .children(rows.into_iter().map(|(metric, stats)| {
+                        let label = match metric {
+                            Metric::Queue => tr!(PERFORMANCE_QUEUE),
+                            Metric::Stage => tr!(WORKFLOW_STAGE),
+                            Metric::Unstage => tr!(WORKFLOW_UNSTAGE),
+                            Metric::IndexReady => tr!(PERFORMANCE_INDEX_READY),
+                            Metric::CommitReady => tr!(PERFORMANCE_COMMIT_READY),
+                            Metric::Commit => tr!(COMMIT_FORM_TITLE),
+                            Metric::Changes => tr!(PERFORMANCE_CHANGES),
+                            Metric::Diff => tr!(PERFORMANCE_DIFF),
+                            Metric::History => tr!(PERFORMANCE_HISTORY),
+                            Metric::IndexRead => tr!(PERFORMANCE_INDEX_READ),
+                            Metric::IndexParse => tr!(PERFORMANCE_INDEX_PARSE),
+                            Metric::ApplyChanges => tr!(PERFORMANCE_APPLY),
+                            Metric::Render => tr!(PERFORMANCE_RENDER),
+                            Metric::Git(name) => name,
+                        };
+                        let label: SharedString = if matches!(metric, Metric::Git(_)) {
+                            format!("git {label}").into()
+                        } else {
+                            label.into()
+                        };
+                        row(
+                            label,
+                            [
+                                stats.count.to_string(),
+                                format!("{:.2}", stats.last.as_secs_f64() * 1000.),
+                                format!(
+                                    "{:.2}",
+                                    stats.total.as_secs_f64() * 1000. / stats.count as f64
+                                ),
+                                format!("{:.2}", stats.peak.as_secs_f64() * 1000.),
+                            ],
+                        )
+                        .border_t_1()
+                        .border_color(rgb(theme().border))
+                    })),
+            )
     }
 
     fn settings_shortcuts_pane(&self) -> Div {

@@ -358,6 +358,8 @@ impl Workspace {
         let latest = self.latest_history_request.clone();
         let previous = self.commits.clone();
         self.runtime.detail.read_latest(latest, tag, move || {
+            let _timer =
+                crate::git::performance::Timer::start(crate::git::performance::Metric::History);
             Event::History(
                 tag,
                 history::recent_for_branch(&target.root, limit, filter.as_deref()).map(|commits| {
