@@ -1646,7 +1646,7 @@ impl DesktopView {
             .child(
                 hdr_btn(
                     "branches-settings",
-                    Icon::Settings,
+                    Icon::More,
                     tr!(BRANCH_MENU_BRANCH_VIEW_OPTIONS_ACTIONS_ACTION),
                     ButtonAvailability::Enabled,
                     false,
@@ -1658,32 +1658,6 @@ impl DesktopView {
                     },
                 )),
             )
-            .child(if standalone {
-                hdr_btn(
-                    "branches-dock-drawer",
-                    Icon::ChevronLeft,
-                    tr!(BRANCH_MENU_DOCK_BACK_SIDEBAR_DRAWER_B),
-                    ButtonAvailability::Enabled,
-                    false,
-                    None,
-                )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.dock_branch_tree(cx);
-                }))
-            } else {
-                hdr_btn(
-                    "branches-popout-col",
-                    Icon::PanelLeft,
-                    tr!(BRANCH_MENU_EXPAND_STANDALONE_COLUMN_B),
-                    ButtonAvailability::Enabled,
-                    false,
-                    None,
-                )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.toggle_branches_panel(cx);
-                    view.refresh_app_menus(cx);
-                }))
-            })
             .child(
                 hdr_btn(
                     "branches-close-drawer",
@@ -3518,6 +3492,12 @@ struct BranchRowCtx<'a> {
     snapshot: Option<&'a Arc<BranchSnapshot>>,
 }
 
+fn favorite_branch_star() -> Div {
+    div()
+        .flex_shrink_0()
+        .child(icon(Icon::StarFilled, theme().warning))
+}
+
 fn render_branch_row(
     index: usize,
     row: BranchTreeRow,
@@ -3852,12 +3832,10 @@ fn render_branch_row(
         } => {
             let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
-            let (kind, icon_color) = if is_current {
-                (Icon::Branch, theme().brand)
-            } else if is_favorite {
-                (Icon::StarFilled, theme().warning)
+            let icon_color = if is_current {
+                theme().brand
             } else {
-                (Icon::Branch, theme().muted)
+                theme().muted
             };
             let occupied = occupied_path.is_some();
             let has_counts = !occupied && (behind > 0 || ahead > 0);
@@ -3931,7 +3909,7 @@ fn render_branch_row(
             });
 
             base.pl(indent)
-                .child(icon(kind, icon_color))
+                .child(icon(Icon::Branch, icon_color))
                 .child(
                     elide(label)
                         .flex_shrink(0.5)
@@ -3943,6 +3921,7 @@ fn render_branch_row(
                             theme().text
                         })),
                 )
+                .when(is_favorite, |row| row.child(favorite_branch_star()))
                 .children(sync_badges)
                 .when_some(upstream, |r, up| {
                     let text = if upstream_gone {
@@ -4018,16 +3997,11 @@ fn render_branch_row(
         } => {
             let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
-            let (kind, icon_color) = if is_favorite {
-                (Icon::StarFilled, theme().warning)
-            } else {
-                (Icon::Branch, theme().remote_text)
-            };
             base.pl(indent)
-                .child(icon(kind, icon_color))
+                .child(icon(Icon::Branch, theme().remote_text))
                 .child(
                     elide(label)
-                        .flex_1()
+                        .flex_shrink(0.5)
                         .text_size(rems(0.8125))
                         .text_color(rgb(if is_filtered {
                             theme().brand_text
@@ -4035,6 +4009,7 @@ fn render_branch_row(
                             theme().text
                         })),
                 )
+                .when(is_favorite, |row| row.child(favorite_branch_star()))
                 .when(is_filtered, |r| {
                     r.child(div().size(px(6.)).rounded(px(999.)).bg(rgb(theme().brand)))
                 })

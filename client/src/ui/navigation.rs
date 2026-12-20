@@ -105,9 +105,6 @@ impl DesktopView {
         self.refresh_app_menus(cx);
         cx.notify();
     }
-    pub(super) fn dock_branch_tree(&mut self, cx: &mut Context<Self>) {
-        self.set_placement(Placement::Below, cx)
-    }
     pub(super) fn swap_branch_position(&mut self, cx: &mut Context<Self>) {
         let placement = match self.placement() {
             Placement::Below => Placement::Beside,
