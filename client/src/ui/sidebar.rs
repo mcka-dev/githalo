@@ -4191,52 +4191,21 @@ impl DesktopView {
                     ),
             )
             .child(
-                div().px(px(8.)).py(px(6.)).flex_shrink_0().child(
-                    div()
-                        .h(px(26.))
-                        .px(px(7.))
-                        .gap(px(5.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(rgb(theme().card))
-                        .border_1()
-                        .border_color(rgb(theme().border))
-                        .child(icon(Icon::Search, theme().subtle))
-                        .child(
-                            div()
-                                .key_context("ProjectSearch")
-                                .on_action(cx.listener(|view, _: &PaletteUp, _, cx| {
-                                    view.step_file_search(false, cx)
-                                }))
-                                .on_action(cx.listener(|view, _: &PaletteDown, _, cx| {
-                                    view.step_file_search(true, cx)
-                                }))
-                                .on_action(cx.listener(|view, _: &Confirm, window, cx| {
-                                    view.open_search_hit(window, cx)
-                                }))
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.file_viewer_ui.tree_filter.clone()),
-                        )
-                        .when(filtering, |bar| {
-                            bar.child(
-                                icon_button(
-                                    "clear-project-filter",
-                                    Icon::Close,
-                                    tr!(SIDEBAR_CLEAR_FILE_FILTER),
-                                )
-                                .size(px(17.))
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.file_viewer_ui
-                                            .tree_filter
-                                            .update(cx, |f, cx| f.clear(window, cx));
-                                    },
-                                )),
-                            )
-                        }),
-                ),
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .flex_shrink_0()
+                    .key_context("ProjectSearch")
+                    .on_action(cx.listener(|view, _: &PaletteUp, _, cx| {
+                        view.step_file_search(false, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &PaletteDown, _, cx| {
+                        view.step_file_search(true, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                        view.open_search_hit(window, cx)
+                    }))
+                    .child(self.file_viewer_ui.tree_filter.clone()),
             )
             .child(if filtering {
                 self.file_search_panel(tree, cx).into_any_element()

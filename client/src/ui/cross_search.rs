@@ -67,7 +67,8 @@ pub(super) struct CrossSearch {
     draft_scope: BTreeSet<WorktreeId>,
     rows: Vec<Entry>,
     flyout: Flyout,
-    before_dates: Option<(String, String, bool)>,
+    before_dates: Option<(String, String)>,
+    debounce: Option<gpui::Task<()>>,
     run: Option<Read>,
     applied: Option<Query>,
     dirty: bool,
@@ -89,13 +90,10 @@ impl CrossSearch {
         let start = cx.new(|cx| TextField::search(msg::CROSS_START, cx));
         let end = cx.new(|cx| TextField::search(msg::CROSS_END, cx));
         let filter = cx.new(|cx| TextField::search(msg::WINDOW_FILTER_REPOSITORIES_ACTION, cx));
-        for input in [&term, &start, &end] {
-            cx.subscribe(input, |view, _, _: &text_field::Changed, cx| {
-                view.cross.mark_dirty();
-                cx.notify();
-            })
-            .detach();
-        }
+        cx.subscribe(&term, |view, _, _: &text_field::Changed, cx| {
+            view.queue_cross_search(cx);
+        })
+        .detach();
         cx.subscribe(&filter, |view, _, _: &text_field::Changed, cx| {
             view.cross_scope_rows(cx);
             cx.notify();
@@ -112,6 +110,7 @@ impl CrossSearch {
             rows: Vec::new(),
             flyout: Flyout::None,
             before_dates: None,
+            debounce: None,
             run: None,
             applied: None,
             dirty: true,
@@ -138,6 +137,7 @@ impl CrossSearch {
         }
     }
     fn mark_dirty(&mut self) {
+        self.debounce = None;
         self.run = None;
         self.dirty = true;
         self.warning = None;
@@ -158,6 +158,7 @@ impl CrossSearch {
         self.results.hits.get(self.selected)
     }
     pub fn dismiss(&mut self) {
+        self.debounce = None;
         self.run = None;
         self.preview.read = None;
         self.preview.requested_file = None;
@@ -210,7 +211,9 @@ impl DesktopView {
         let source = self.workspace.selected.map(|id| (id, local.clone()));
         let first = self.cross.applied.is_none();
         let carry = first || !local.is_empty() && self.cross.origin != source;
-        let run = first || carry || group.is_some();
+        if carry || group.is_some() {
+            self.cross.mark_dirty();
+        }
         if first {
             self.cross.dates(&Query::recent(7, String::new()), cx);
             self.cross.scope = self.repo_tabs.ids().iter().copied().collect();
@@ -225,15 +228,14 @@ impl DesktopView {
         }
         self.cross.origin = source;
         self.reopen_cross(window, cx);
-        if run {
-            self.start_cross(false, false, cx)
-        }
     }
     pub(super) fn reopen_cross(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cross.flyout = Flyout::None;
         self.open_confirmation(Dialog::CrossHistory, window, cx);
         self.cross.term.focus_handle(cx).focus(window, cx);
-        if self.cross.usable()
+        if self.cross.dirty {
+            self.start_cross(false, false, cx);
+        } else if self.cross.usable()
             && self.cross.hit().is_some()
             && (self.cross.preview.lines.is_empty() || self.cross.holds_previous())
         {
@@ -251,7 +253,7 @@ impl DesktopView {
             return false;
         }
         if self.cross.flyout == Flyout::Dates
-            && let Some((start, end, was_dirty)) = self.cross.before_dates.take()
+            && let Some((start, end)) = self.cross.before_dates.take()
         {
             self.cross
                 .start
@@ -259,10 +261,12 @@ impl DesktopView {
             self.cross
                 .end
                 .update(cx, |field, cx| field.restore_text(end, cx));
-            self.cross.dirty = was_dirty;
         }
         self.cross.flyout = Flyout::None;
         self.cross.term.focus_handle(cx).focus(window, cx);
+        if self.cross.debounce.is_some() {
+            self.start_cross(false, false, cx);
+        }
         cx.notify();
         true
     }
@@ -319,8 +323,36 @@ impl DesktopView {
         self.cross.filter.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    fn queue_cross_search(&mut self, cx: &mut Context<Self>) {
+        self.cross.mark_dirty();
+        cx.notify();
+        let term = self.cross.term.read(cx);
+        if term.is_composing()
+            || !matches!(self.overlay, Some(Overlay::Dialog(Dialog::CrossHistory)))
+        {
+            return;
+        }
+        if term.text().is_empty() && self.cross.flyout == Flyout::None {
+            self.start_cross(false, false, cx);
+            return;
+        }
+        let delay = cx.background_executor().timer(Duration::from_millis(200));
+        self.cross.debounce = Some(cx.spawn(async move |weak, cx| {
+            delay.await;
+            let _ = weak.update(cx, |view, cx| {
+                // Leave draft dates and repository selections alone until the flyout closes.
+                if view.cross.flyout == Flyout::None
+                    && matches!(view.overlay, Some(Overlay::Dialog(Dialog::CrossHistory)))
+                {
+                    view.start_cross(false, false, cx);
+                }
+            });
+        }));
+    }
+
     fn start_cross(&mut self, more: bool, retry: bool, cx: &mut Context<Self>) {
         let state = &mut self.cross;
+        state.debounce = None;
         state.run = None;
         let query = match Query::parse(
             state.start.read(cx).text(),
@@ -413,6 +445,9 @@ impl DesktopView {
                     // The same immutable commit survived a scope change.
                     s.preview.requested_file = None;
                 } else {
+                    if s.holds_previous() {
+                        s.preview = Preview::default();
+                    }
                     v.select_hit(index, cx);
                 }
                 cx.notify();
@@ -616,7 +651,6 @@ impl DesktopView {
                 v.cross.before_dates = Some((
                     v.cross.start.read(cx).text().into(),
                     v.cross.end.read(cx).text().into(),
-                    v.cross.dirty,
                 ));
                 v.cross.flyout = Flyout::Dates;
                 v.cross.start.focus_handle(cx).focus(w, cx);
@@ -680,7 +714,8 @@ impl DesktopView {
             .border_color(rgb(t.border))
             .text_color(rgb(t.muted));
         let repos = s.repos_hit;
-        let status = if running {
+        let updating = running || s.debounce.is_some();
+        let status = if updating {
             tr!(CROSS_RUNNING).to_owned()
         } else if let Some(msg) = &s.warning {
             msg.clone()
@@ -706,7 +741,7 @@ impl DesktopView {
                 cx,
             ));
         }
-        if s.dirty && !running && s.applied.is_some() {
+        if s.dirty && !updating && s.applied.is_some() {
             footer = footer.child(
                 text_button("cross-restore", tr!(CROSS_REVERT), false).on_click(cx.listener(
                     |v, _, _, cx| {
@@ -758,9 +793,13 @@ impl DesktopView {
             .min_h_0()
             .border_t_1()
             .border_color(rgb(t.border))
-            .bg(rgb(t.panel))
-            .child(self.cross_list(small, cx))
-            .child(self.cross_details(width, height, cx));
+            .bg(rgb(t.panel));
+        let body = if s.dirty && updating {
+            body.child(empty(tr!(CROSS_RUNNING)))
+        } else {
+            body.child(self.cross_list(small, cx))
+                .child(self.cross_details(width, height, cx))
+        };
         div()
             .relative()
             .size_full()
@@ -793,23 +832,31 @@ impl DesktopView {
         }
         match self.cross.flyout {
             Flyout::Scope => self.apply_scope(w, cx),
-            Flyout::Dates | Flyout::None => {
-                self.cross.before_dates = None;
-                self.dismiss_cross_flyout(w, cx);
-                self.start_cross(false, false, cx)
-            }
+            Flyout::Dates => self.apply_cross_dates(w, cx),
+            Flyout::None => self.start_cross(false, false, cx),
             Flyout::Failures => self.start_cross(false, true, cx),
         }
     }
+    fn apply_cross_dates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cross.before_dates = None;
+        self.cross.mark_dirty();
+        self.dismiss_cross_flyout(w, cx);
+        self.start_cross(false, false, cx);
+    }
+
     fn apply_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.cross.draft_scope.is_empty() {
             return;
         }
-        if self.cross.draft_scope != self.cross.scope {
+        let changed = self.cross.draft_scope != self.cross.scope;
+        if changed {
             self.cross.scope = self.cross.draft_scope.clone();
             self.cross.mark_dirty();
         }
         self.dismiss_cross_flyout(w, cx);
+        if changed {
+            self.start_cross(false, false, cx);
+        }
     }
     fn cross_list(&self, small: bool, cx: &mut Context<Self>) -> Div {
         let t = theme();
@@ -1339,10 +1386,8 @@ impl DesktopView {
                         text_button(("cross-preset", days as usize), label, false)
                             .px(px(6.))
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                v.cross.before_dates = None;
                                 v.cross.dates(&Query::recent(days, String::new()), cx);
-                                v.cross.mark_dirty();
-                                v.dismiss_cross_flyout(w, cx);
+                                v.apply_cross_dates(w, cx);
                             })),
                     );
                 }
@@ -1354,11 +1399,7 @@ impl DesktopView {
                     .child(s.end.clone())
                     .child(div().flex().gap(px(6.)).justify_end().child(cancel).child(
                         text_button("cross-apply-date", tr!(CROSS_SEARCH), true).on_click(
-                            cx.listener(|v, _, w, cx| {
-                                v.cross.before_dates = None;
-                                v.dismiss_cross_flyout(w, cx);
-                                v.start_cross(false, false, cx)
-                            }),
+                            cx.listener(|v, _, w, cx| v.apply_cross_dates(w, cx)),
                         ),
                     ));
             }

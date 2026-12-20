@@ -1555,12 +1555,7 @@ impl DesktopView {
             return;
         };
         let filter_input = cx.new(|cx| {
-            TextField::new(
-                msg::SETTINGS_FILTER_AUTHOR_HASH_CODE_OR_LINE_JUMP_ACTION,
-                String::new(),
-                false,
-                cx,
-            )
+            TextField::search(msg::SETTINGS_FILTER_AUTHOR_HASH_CODE_OR_LINE_JUMP_ACTION, cx)
         });
         cx.subscribe(&filter_input, |v, _, _: &text_field::Changed, cx| {
             if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {

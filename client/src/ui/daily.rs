@@ -1911,7 +1911,7 @@ impl DesktopView {
                     },
                 )),
             )
-            .when(self.daily_ui.filter.active(), |bar| {
+            .when(self.daily_ui.filter.kind.is_some(), |bar| {
                 bar.child(
                     icon_button(
                         "clear-working-filter",

@@ -453,14 +453,7 @@ impl DesktopView {
             return;
         };
         let root = form.target.root.clone();
-        let filter = cx.new(|cx| {
-            TextField::new(
-                msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION,
-                String::new(),
-                false,
-                cx,
-            )
-        });
+        let filter = cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&filter, |_, _, _: &text_field::Changed, cx| cx.notify())
             .detach();
         filter.focus_handle(cx).focus(w, cx);

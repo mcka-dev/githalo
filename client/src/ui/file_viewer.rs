@@ -97,7 +97,7 @@ pub(super) struct FileViewerUi {
 impl FileViewerUi {
     pub(super) fn new(window: &mut Window, cx: &mut Context<DesktopView>) -> Self {
         let tree_filter = cx.new(|cx| {
-            TextField::new(msg::EDITOR_FILTER_FILES_ACTION, String::new(), false, cx)
+            TextField::search(msg::EDITOR_FILTER_FILES_ACTION, cx)
                 .with_char_limit(githalo::project_files::search::QUERY_LIMIT)
         });
         cx.subscribe(&tree_filter, |view, _, _: &text_field::LimitReached, cx| {
@@ -114,8 +114,7 @@ impl FileViewerUi {
         })
         .detach();
 
-        let find_input =
-            cx.new(|cx| TextField::new(msg::EDITOR_FIND_FILE_ACTION, String::new(), false, cx));
+        let find_input = cx.new(|cx| TextField::search(msg::EDITOR_FIND_FILE_ACTION, cx));
         cx.subscribe_in(
             &find_input,
             window,
@@ -1476,22 +1475,8 @@ impl DesktopView {
                             .child(
                                 div()
                                     .w(px(230.))
-                                    .h(px(24.))
-                                    .px(px(6.))
-                                    .gap(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme().panel))
-                                    .border_1()
-                                    .border_color(rgb(theme().border))
-                                    .child(icon(Icon::Search, theme().subtle))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(self.file_viewer_ui.find_input.clone()),
-                                    ),
+                                    .min_w_0()
+                                    .child(self.file_viewer_ui.find_input.clone()),
                             )
                             .child(
                                 super::search_nav::case_button(case_on).on_click(cx.listener(
