@@ -7,6 +7,7 @@ mod native_test;
 use gpui::{
     Bounds, ScrollEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1161,6 +1162,8 @@ impl DesktopView {
                 cx.notify()
             }))
         };
+        let add_bounds = Rc::new(Cell::new(None));
+        let add_anchor = Rc::clone(&add_bounds);
         div()
             .flex()
             .items_center()
@@ -1181,13 +1184,25 @@ impl DesktopView {
             .child(track)
             .when(layout.overflow, |b| b.child(arrow(true, cx)))
             .child(
-                icon_button("repo-new-tab", Icon::Add, tr!(NAV_OPEN))
+                div()
                     .ml(px(6.))
-                    .bg(rgb(t.card))
-                    .rounded_full()
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.open_toolbar_picker(PickerKind::Repositories, w, cx)
-                    })),
+                    .flex_shrink_0()
+                    .on_children_prepainted(move |children, _, _| {
+                        add_bounds.set(children.first().copied());
+                    })
+                    .child(
+                        icon_button("repo-new-tab", Icon::Add, tr!(NAV_OPEN))
+                            .bg(rgb(t.card))
+                            .rounded_full()
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_toolbar_picker_at(
+                                    PickerKind::Repositories,
+                                    add_anchor.get(),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    ),
             )
             .when(layout.overflow, |bar| {
                 bar.child(

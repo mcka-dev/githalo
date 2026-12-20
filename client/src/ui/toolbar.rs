@@ -11,8 +11,9 @@ use githalo::i18n::msg;
 use githalo::tr;
 use githalo::workspace::{Workspace, WorktreeId};
 use gpui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb,
+    Anchor, AnyElement, Bounds, Context, Div, Entity, Focusable, FontWeight, Pixels, Role,
+    ScrollStrategy, UniformListScrollHandle, Window, anchored, div, point, prelude::*, px, rems,
+    rgb,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -29,6 +30,7 @@ pub(super) enum PickerKind {
 
 pub(super) struct ToolbarPicker {
     kind: PickerKind,
+    anchor: Option<Bounds<Pixels>>,
     input: Entity<TextField>,
     selected: usize,
     scroll: UniformListScrollHandle,
@@ -106,12 +108,26 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_toolbar_picker_at(kind, None, window, cx);
+    }
+
+    pub(super) fn open_toolbar_picker_at(
+        &mut self,
+        kind: PickerKind,
+        anchor: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.overlay, Some(Overlay::Dialog(_))) {
             return;
         }
-        if let Some(Overlay::Toolbar(picker)) = &self.overlay
+        if let Some(Overlay::Toolbar(picker)) = &mut self.overlay
             && picker.kind == kind
         {
+            if picker.anchor != anchor {
+                picker.anchor = anchor;
+                cx.notify();
+            }
             picker.input.focus_handle(cx).focus(window, cx);
             return;
         }
@@ -136,6 +152,7 @@ impl DesktopView {
         input.focus_handle(cx).focus(window, cx);
         self.overlay = Some(Overlay::Toolbar(ToolbarPicker {
             kind,
+            anchor,
             input,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
@@ -224,7 +241,7 @@ impl DesktopView {
         picker: &ToolbarPicker,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
+    ) -> AnyElement {
         let repositories = picker.kind != PickerKind::Actions;
         let query = picker.input.read(cx).text().trim();
         let rows = if repositories {
@@ -244,12 +261,17 @@ impl DesktopView {
         let rem = window.rem_size();
         let row_height = rem * if repositories { 2.875 } else { 1.875 };
         let viewport = window.viewport_size();
-        let width = if repositories {
+        let width = if picker.anchor.is_some() {
+            (rem * 24.).min((viewport.width - px(16.)).max(px(1.)))
+        } else if repositories {
             (rem * 24.).min(viewport.width - px(TITLEBAR_LEFT + 8.))
         } else {
             (rem * 19.).min(viewport.width - px(TITLEBAR_RIGHT + 8.))
         };
-        let max_list_height = (viewport.height - rem * (TITLEBAR_HEIGHT + 8.)).max(row_height);
+        let top = picker
+            .anchor
+            .map_or(rem * TITLEBAR_HEIGHT, |button| button.bottom() + px(4.));
+        let max_list_height = (viewport.height - top - rem * 8.).max(row_height);
         let list_height = (row_height * count.min(8) as f32).min(max_list_height);
         let repo_name = self
             .active_worktree()
@@ -271,10 +293,13 @@ impl DesktopView {
             .track_focus(&self.overlay_focus)
             .tab_group()
             .occlude()
-            .absolute()
-            .top(rems(TITLEBAR_HEIGHT))
-            .when(repositories, |d| d.left(px(TITLEBAR_LEFT)))
-            .when(!repositories, |d| d.right(px(TITLEBAR_RIGHT)))
+            .when(picker.anchor.is_none(), |panel| {
+                panel
+                    .absolute()
+                    .top(rems(TITLEBAR_HEIGHT))
+                    .when(repositories, |d| d.left(px(TITLEBAR_LEFT)))
+                    .when(!repositories, |d| d.right(px(TITLEBAR_RIGHT)))
+            })
             .w(width)
             .flex()
             .flex_col()
@@ -438,7 +463,16 @@ impl DesktopView {
                     ),
             );
         }
-        panel
+        if let Some(button) = picker.anchor {
+            anchored()
+                .attach(button, Anchor::BottomLeft)
+                .offset(point(px(0.), px(4.)))
+                .snap_to_window_with_margin(px(4.))
+                .child(panel)
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        }
     }
 
     fn step_toolbar_selection(&mut self, down: bool, count: usize, cx: &mut Context<Self>) {

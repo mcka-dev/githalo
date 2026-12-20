@@ -382,16 +382,6 @@ impl DesktopView {
                 )
             })
             .child(
-                icon_button(
-                    "workflow-repos",
-                    Icon::Repositories,
-                    tr!(ACTION_SWITCH_REPOSITORY),
-                )
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.toggle_toolbar_picker(PickerKind::Repositories, w, cx)
-                })),
-            )
-            .child(
                 icon_button("workflow-more", Icon::More, tr!(WORKFLOW_MORE)).on_click(
                     cx.listener(|v, _, w, cx| v.toggle_toolbar_picker(PickerKind::Actions, w, cx)),
                 ),
