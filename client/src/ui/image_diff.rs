@@ -4,8 +4,8 @@ use githalo::{
     tr, tr_format,
 };
 use gpui::{
-    AnyElement, Bounds, ContentMask, Context, CursorStyle, Div, HitboxBehavior, MouseButton,
-    Pixels, Point, RenderImage, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, ContentMask, Context, CursorStyle, Div, HitboxBehavior, MouseButton,
+    Pixels, Point, RenderImage, Size, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -18,37 +18,93 @@ use super::file_viewer::format_bytes;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_PAIRS: usize = 6;
+const MAX_ZOOM: f32 = 32.;
+
+mod svg;
+
+enum ImageSource {
+    Bitmap(Decoded),
+    Svg(svg::Document),
+}
+
+enum PictureTexture {
+    Bitmap(Arc<RenderImage>),
+    Svg(Rc<svg::Preview>),
+}
 
 struct Picture {
-    texture: Arc<RenderImage>,
-    width: u32,
-    height: u32,
+    texture: PictureTexture,
+    width: f32,
+    height: f32,
     bits: u16,
     format: &'static str,
     bytes: usize,
 }
 
 impl Picture {
-    fn new(data: Decoded) -> Self {
-        let texture = Arc::new(RenderImage::new(vec![image::Frame::new(data.pixels)]));
-        Self {
-            texture,
-            width: data.width,
-            height: data.height,
-            bits: data.bits,
-            format: data.format,
-            bytes: data.bytes,
+    fn new(data: ImageSource, gate: &DecodeGate) -> Self {
+        match data {
+            ImageSource::Bitmap(data) => Self {
+                texture: PictureTexture::Bitmap(Arc::new(RenderImage::new(vec![
+                    image::Frame::new(data.pixels),
+                ]))),
+                width: data.width as f32,
+                height: data.height as f32,
+                bits: data.bits,
+                format: data.format,
+                bytes: data.bytes,
+            },
+            ImageSource::Svg(document) => {
+                let dimensions = document.dimensions();
+                Self {
+                    width: dimensions.width,
+                    height: dimensions.height,
+                    bits: 0,
+                    format: "SVG",
+                    bytes: document.bytes,
+                    texture: PictureTexture::Svg(Rc::new(svg::Preview::new(
+                        document,
+                        gate.clone(),
+                    ))),
+                }
+            }
         }
     }
+
+    fn for_each_texture(&self, mut visit: impl FnMut(&Arc<RenderImage>)) {
+        match &self.texture {
+            PictureTexture::Bitmap(image) => visit(image),
+            PictureTexture::Svg(preview) => preview.for_each_texture(visit),
+        }
+    }
+
     fn description(&self) -> String {
+        let size = format_bytes(self.bytes as u64);
+        if let PictureTexture::Svg(preview) = &self.texture {
+            if let Some((width, height, scale)) = preview.display_metrics() {
+                let precision = if scale < 0.001 { 4 } else { 1 };
+                return tr_format!(
+                    ImageSvgDisplay,
+                    width,
+                    height,
+                    zoom = format_args!("{:.*}", precision, scale * 100.),
+                    size
+                );
+            }
+            return self.svg_document_size();
+        }
         tr_format!(
             ImageDiffInfo,
             width = self.width,
             height = self.height,
             format = self.format,
             bits = self.bits,
-            size = format_bytes(self.bytes as u64)
+            size
         )
+    }
+
+    fn svg_document_size(&self) -> String {
+        tr_format!(ImageSvgInfo, width = self.width, height = self.height)
     }
 }
 
@@ -67,9 +123,8 @@ impl Pair {
             .filter_map(|v| v.as_ref().ok())
     }
     fn bounds(&self) -> (f32, f32) {
-        self.pictures().fold((1., 1.), |(w, h), p| {
-            (w.max(p.width as f32), h.max(p.height as f32))
-        })
+        self.pictures()
+            .fold((1., 1.), |(w, h), p| (w.max(p.width), h.max(p.height)))
     }
 }
 
@@ -92,6 +147,7 @@ struct Entry {
 // The permit follows the actual synchronous decoder, even if a newer
 // selection drops the foreground task while the decoder is still running.
 struct DecodePermit(async_channel::Receiver<()>);
+type DecodeGate = (async_channel::Sender<()>, async_channel::Receiver<()>);
 
 impl Drop for DecodePermit {
     fn drop(&mut self) {
@@ -100,7 +156,7 @@ impl Drop for DecodePermit {
 }
 
 pub(super) struct Images {
-    gate: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    gate: DecodeGate,
     previous: RefCell<Weak<Entry>>,
     previous_file: RefCell<Weak<Entry>>,
     entries: RefCell<VecDeque<Rc<Entry>>>,
@@ -139,7 +195,20 @@ impl Images {
             };
             let weight = pair
                 .pictures()
-                .map(|img| img.texture.as_bytes(0).map_or(0, <[u8]>::len))
+                .map(|img| {
+                    let mut raster = 0;
+                    img.for_each_texture(|texture| {
+                        raster += texture.as_bytes(0).map_or(0, <[u8]>::len);
+                    });
+                    if let PictureTexture::Svg(preview) = &img.texture {
+                        if !visible {
+                            preview.cancel_pending();
+                        }
+                        raster + img.bytes
+                    } else {
+                        raster
+                    }
+                })
                 .sum::<usize>();
             if !visible
                 && ((entry.view == View::Diff && entry.key.generation != 0)
@@ -148,8 +217,8 @@ impl Images {
                     || pair.before.as_ref().is_some_and(Result::is_err)
                     || pair.after.as_ref().is_some_and(Result::is_err))
             {
-                for image in pair.pictures() {
-                    cx.drop_image(image.texture.clone(), Some(window));
+                for picture in pair.pictures() {
+                    picture.for_each_texture(|image| cx.drop_image(image.clone(), Some(window)));
                 }
                 return false;
             }
@@ -205,6 +274,8 @@ impl Images {
         .detach();
         let weak = Rc::downgrade(&entry);
         let source = request.clone();
+        let fonts = cx.try_global::<super::SvgFonts>().cloned();
+        let gate = self.gate.clone();
         let (acquire, release) = self.gate.clone();
         let executor = cx.background_executor().clone();
         // Coalesce keyboard navigation before starting a potentially large decode.
@@ -214,18 +285,32 @@ impl Images {
                 return;
             }
             let permit = DecodePermit(release);
-            let result = executor
+            let (before, after) = executor
                 .spawn(async move {
                     let _permit = permit;
-                    let read = |side: &Side| side.load(&source.target.root).map(Picture::new);
-                    Pair {
-                        before: source.before.as_ref().map(read),
-                        after: source.after.as_ref().map(read),
-                    }
+                    let read = |side: &Side| {
+                        if githalo::project_files::is_svg(&side.path) {
+                            let bytes = side.read_bytes(&source.target.root)?;
+                            svg::Document::parse_with_fonts(&bytes, fonts.as_ref())
+                                .map(ImageSource::Svg)
+                        } else {
+                            side.load(&source.target.root).map(ImageSource::Bitmap)
+                        }
+                    };
+                    (
+                        source.before.as_ref().map(read),
+                        source.after.as_ref().map(read),
+                    )
                 })
                 .await;
             if let Some(entry) = weak.upgrade() {
-                *entry.pair.borrow_mut() = Some(Rc::new(result));
+                let finish = |data: Result<ImageSource, Problem>| {
+                    data.map(|source| Picture::new(source, &gate))
+                };
+                *entry.pair.borrow_mut() = Some(Rc::new(Pair {
+                    before: before.map(finish),
+                    after: after.map(finish),
+                }));
                 let _ = view.update(cx, |_, cx| cx.notify());
             }
         });
@@ -246,7 +331,7 @@ struct Controls {
     grid: Cell<bool>,
     ratio: Cell<f32>,
     zoom: Cell<Option<f32>>,
-    current: Cell<f32>,
+    fit: Cell<f32>,
     pan: Cell<(f32, f32)>,
     drag: Cell<Option<Drag>>,
 }
@@ -258,7 +343,7 @@ impl Default for Controls {
             grid: Cell::new(false),
             ratio: Cell::new(0.5),
             zoom: Cell::new(None),
-            current: Cell::new(1.),
+            fit: Cell::new(1.),
             pan: Cell::new((0., 0.)),
             drag: Cell::new(None),
         }
@@ -280,8 +365,12 @@ impl Controls {
         if by == 1. || !by.is_finite() {
             return;
         }
-        let old = self.zoom.get().unwrap_or(self.current.get()).max(0.001);
-        let new = (old * by).clamp(0.01, 32.);
+        let fit = self.fit.get();
+        let old = self.zoom.get().unwrap_or(fit);
+        let new = (old * by).clamp(fit.min(0.01), MAX_ZOOM);
+        if new == old {
+            return;
+        }
         let (x, y) = self.pan.get();
         let (ax, ay) = (f32::from(anchor.x), f32::from(anchor.y));
         self.pan
@@ -425,20 +514,29 @@ impl DesktopView {
         entry.used.set(true);
         let pair = entry.pair.borrow().clone().unwrap_or_default();
         let mut label = String::new();
+        let mut document_size = None;
         let body = match &pair.after {
             Some(Ok(pic)) => {
                 if let Some(old) = previous.as_ref().and_then(|e| e.key.after.as_ref()) {
                     let name = old.path.file_name().unwrap_or_default().to_string_lossy();
                     label = tr_format!(ImageDiffPrevious, name);
+                } else if let PictureTexture::Svg(preview) = &pic.texture
+                    && let Some(problem) = preview.problem()
+                {
+                    label = message(problem).into();
                 } else {
                     *self.images.previous_file.borrow_mut() = Rc::downgrade(&current);
                     label = pic.description();
+                    if matches!(pic.texture, PictureTexture::Svg(_)) {
+                        document_size = Some(pic.svg_document_size());
+                    }
                 }
                 picture_area(pair.clone(), entry.controls.clone(), false, false)
             }
             Some(Err(error)) => empty(message(*error)),
             None => div().flex_1(),
         };
+        let hint = document_size.unwrap_or_else(|| label.clone());
         let tools = div()
             .flex()
             .flex_1()
@@ -448,12 +546,14 @@ impl DesktopView {
             .text_size(px(11.5))
             .text_color(rgb(theme().muted))
             .child(
-                elide(label.clone())
+                elide(label)
                     .flex_1()
                     .id("image-file-metadata")
-                    .tooltip(tooltip(label)),
+                    .tooltip(tooltip(hint)),
             )
-            .when(pending && current.slow.get(), |d| {
+            .when((pending && current.slow.get()) || pair.pictures().any(|pic| {
+                matches!(&pic.texture, PictureTexture::Svg(preview) if preview.loading())
+            }), |d| {
                 d.child(elide(tr!(IMAGE_DIFF_LOADING)))
             })
             .child(self.image_zoom_controls(&current.controls, cx));
@@ -721,9 +821,9 @@ fn picture_area(pair: Rc<Pair>, controls: Rc<Controls>, old: bool, wipe: bool) -
                     });
                     (image, divider)
                 },
-                move |bounds, (image, divider), window, _| {
+                move |bounds, (image, divider), window, cx| {
                     bounds_cell.set(bounds);
-                    let movable = paint_pair(window, bounds, &pair, &paint, old, wipe);
+                    let movable = paint_pair(window, cx, bounds, &pair, &paint, old, wipe);
                     can_pan.set(movable);
                     let drag = paint.drag.get();
                     window.set_cursor_style(picture_cursor(movable, drag), &image);
@@ -815,8 +915,16 @@ fn picture_area(pair: Rc<Pair>, controls: Rc<Controls>, old: bool, wipe: bool) -
         })
 }
 
+// Zoom is measured in physical pixels per document unit, including at 1:1.
+fn fit_zoom(area: Size<Pixels>, width: f32, height: f32, dpi: f32, vector: bool) -> f32 {
+    let w = (f32::from(area.width) - 20.).max(1.);
+    let h = (f32::from(area.height) - 20.).max(1.);
+    ((w / width).min(h / height) * dpi).min(if vector { MAX_ZOOM } else { dpi })
+}
+
 fn paint_pair(
     window: &mut Window,
+    cx: &mut App,
     area: Bounds<Pixels>,
     pair: &Pair,
     controls: &Controls,
@@ -829,9 +937,13 @@ fn paint_pair(
     }
     let (max_w, max_h) = pair.bounds();
     let dpi = window.scale_factor();
-    let fit = ((w - 20.) / max_w).min((h - 20.) / max_h).clamp(0.001, 1.);
-    let scale = controls.zoom.get().map_or(fit, |z| z / dpi);
-    controls.current.set(scale * dpi);
+    let vector = pair
+        .pictures()
+        .any(|pic| matches!(pic.texture, PictureTexture::Svg(_)));
+    let fit = fit_zoom(area.size, max_w, max_h, dpi, vector);
+    controls.fit.set(fit);
+    let zoom = controls.zoom.get().unwrap_or(fit);
+    let scale = zoom / dpi;
     let (x, y) = controls.pan.get();
     let dx = ((max_w * scale - w) / 2. + 10.).max(0.);
     let dy = ((max_h * scale - h) / 2. + 10.).max(0.);
@@ -839,12 +951,16 @@ fn paint_pair(
     controls.pan.set((x, y));
     let mid = area.center() + point(px(x), px(y));
     let at = area.left() + px(w * controls.ratio.get());
-    let paint = |window: &mut Window, which: bool, clip: Bounds<Pixels>| {
+    let mut paint = |window: &mut Window, which: bool, clip: Bounds<Pixels>| {
         let Some(Ok(pic)) = (if which { &pair.before } else { &pair.after }) else {
             return;
         };
-        let dims = size(px(pic.width as f32 * scale), px(pic.height as f32 * scale));
+        let dims = size(px(pic.width * scale), px(pic.height * scale));
         let bounds = Bounds::new(mid - point(dims.width / 2., dims.height / 2.), dims);
+        let bounds = match &pic.texture {
+            PictureTexture::Svg(preview) => preview.prepare(bounds, clip, zoom, window, cx),
+            PictureTexture::Bitmap(_) => bounds,
+        };
         let clip = clip.intersect(&bounds);
         if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
             return;
@@ -867,14 +983,19 @@ fn paint_pair(
                     }
                 }
             }
-            let _ = window.paint_image(
-                bounds,
-                bounds,
-                Default::default(),
-                pic.texture.clone(),
-                0,
-                false,
-            );
+            match &pic.texture {
+                PictureTexture::Bitmap(image) => {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Default::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    );
+                }
+                PictureTexture::Svg(preview) => preview.paint(bounds, window),
+            }
         });
     };
     if wipe {
@@ -934,9 +1055,24 @@ mod tests {
     }
 
     #[test]
+    fn fit_uses_device_pixels_and_large_svg_zoom_does_not_jump_to_one_percent() {
+        let area = size(px(820.), px(620.));
+        assert_eq!(fit_zoom(area, 400., 300., 1.5, true), 3.);
+        assert_eq!(fit_zoom(area, 400., 300., 1.5, false), 1.5);
+        let fit = fit_zoom(area, 1_000_000., 500_000., 1., true);
+        assert_eq!((fit * 1_000_000.).round(), 800.);
+        let controls = Controls::default();
+        controls.fit.set(fit);
+        controls.scale(1.25);
+        assert_eq!(controls.zoom.get(), Some(fit * 1.25));
+        controls.scale(0.8);
+        assert_eq!(controls.zoom.get(), Some(fit));
+    }
+
+    #[test]
     fn image_diff_zoom_preserves_pointer_and_reset_clears_drag() {
         let c = Controls::default();
-        c.current.set(0.5);
+        c.fit.set(0.5);
         c.pan.set((10., -20.));
         c.scale_at(2., point(px(100.), px(-60.)));
         assert_eq!(c.zoom.get(), Some(1.));

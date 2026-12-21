@@ -80,6 +80,7 @@ mod sidebar;
 mod spelling;
 mod stash;
 mod submodule;
+mod svg_fonts;
 mod text_field;
 mod toolbar;
 mod updater_ui;
@@ -89,6 +90,8 @@ pub(crate) mod window_placement;
 mod windows_keys;
 mod workflow;
 mod worktrees;
+
+pub(crate) use svg_fonts::SvgFonts;
 
 use githalo::i18n::msg;
 use githalo::tr;

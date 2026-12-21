@@ -12,7 +12,7 @@ use crate::worktree::WorktreeTarget;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EDGE: u32 = 8192;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_TEXTURE: u32 = 4096;
+pub const MAX_TEXTURE: u32 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version {
@@ -136,6 +136,10 @@ impl Request {
 
 impl Side {
     pub fn load(&self, root: &Path) -> Result<Decoded, Problem> {
+        decode_validated(&self.read_bytes(root)?)
+    }
+
+    pub fn read_bytes(&self, root: &Path) -> Result<Vec<u8>, Problem> {
         let data = match &self.version {
             Version::Worktree => {
                 let resolved = crate::project_files::resolve_existing(root, &self.path)
@@ -174,17 +178,27 @@ impl Side {
                     .map_err(|_| Problem::Missing)?
             }
         };
-        decode(&data)
+        validate_bytes(&data)?;
+        Ok(data)
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Decoded, Problem> {
+fn validate_bytes(bytes: &[u8]) -> Result<(), Problem> {
     if bytes.len() > MAX_BYTES {
         return Err(Problem::TooLarge);
     }
     if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
         return Err(Problem::Lfs);
     }
+    Ok(())
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Decoded, Problem> {
+    validate_bytes(bytes)?;
+    decode_validated(bytes)
+}
+
+fn decode_validated(bytes: &[u8]) -> Result<Decoded, Problem> {
     let kind = image::guess_format(bytes).map_err(|_| Problem::Invalid)?;
     let format = match kind {
         ImageFormat::Png => "PNG",

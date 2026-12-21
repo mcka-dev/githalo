@@ -154,6 +154,7 @@ pub(super) struct FileViewerUi {
     pub(super) force_reload_paths: HashSet<PathBuf>,
     pub(super) markdown_editor_width: Option<Pixels>,
     pub(super) markdown_split_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
+    svg_sources: HashSet<PathBuf>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
     pending_markdown_anchors: BTreeMap<PathBuf, String>,
@@ -226,6 +227,7 @@ impl FileViewerUi {
             force_reload_paths: HashSet::new(),
             markdown_editor_width: None,
             markdown_split_drag: None,
+            svg_sources: HashSet::new(),
             editors: BTreeMap::new(),
             markdown_previews: BTreeMap::new(),
             pending_markdown_anchors: BTreeMap::new(),
@@ -287,6 +289,10 @@ impl FileViewerUi {
         self.editors
             .get(path)
             .is_some_and(|editor| editor.read(cx).is_dirty())
+    }
+
+    fn previews_svg(&self, path: &Path) -> bool {
+        githalo::project_files::is_svg(path) && !self.svg_sources.contains(path)
     }
 
     pub(super) fn has_dirty_editors(&self, cx: &App) -> bool {
@@ -450,6 +456,7 @@ impl DesktopView {
             self.file_viewer_ui.pending_focus_path = None;
             self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
+            self.file_viewer_ui.svg_sources.clear();
             self.file_viewer_ui.markdown_split_drag = None;
             self.file_viewer_ui.filter_draft = None;
             self.file_viewer_ui.find_flags = Flags::default();
@@ -476,6 +483,9 @@ impl DesktopView {
         }
 
         if let Some((from, to)) = self.workspace.project_file_redirect.take() {
+            if self.file_viewer_ui.svg_sources.remove(&from) {
+                self.file_viewer_ui.svg_sources.insert(to.clone());
+            }
             self.file_viewer_ui.redirect_open(&from, &to);
         }
         self.sync_file_search(cx);
@@ -492,6 +502,9 @@ impl DesktopView {
         self.file_viewer_ui
             .markdown_previews
             .retain(|p, _| open_paths.contains(p));
+        self.file_viewer_ui
+            .svg_sources
+            .retain(|p| open_paths.contains(p));
 
         for open in &self.workspace.open_project_files {
             if let Some(editor) = self.file_viewer_ui.editors.get(&open.path).cloned() {
@@ -541,8 +554,7 @@ impl DesktopView {
         }
     }
 
-    /// Ensure every loaded text project file has an interactive `CodeEditor` entity subscribed with
-    /// full `Window` access (called at the start of `DesktopView::render`).
+    /// Delay creating the SVG editor until Source is requested. Keep it across mode switches.
     pub(super) fn ensure_project_file_editors(
         &mut self,
         window: &mut Window,
@@ -564,7 +576,9 @@ impl DesktopView {
             .open_project_files
             .iter()
             .filter_map(|open| {
-                if self.file_viewer_ui.editors.contains_key(&open.path) {
+                if self.file_viewer_ui.editors.contains_key(&open.path)
+                    || self.file_viewer_ui.previews_svg(&open.path)
+                {
                     return None;
                 }
                 let Some(ProjectFileContent::Text {
@@ -924,14 +938,19 @@ impl DesktopView {
             self.show_shelf_patch(false, cx);
         }
         self.file_viewer_ui.selected_tree_path = Some(path.clone());
-        if githalo::image_diff::supported(&path) {
+        let show_image =
+            githalo::image_diff::supported(&path) || self.file_viewer_ui.previews_svg(&path);
+        if show_image {
             self.file_viewer_ui.pending_focus_path = None;
             self.focus.focus(window, cx);
         } else if focus_editor {
             self.file_viewer_ui.pending_focus_path = Some(path.clone());
         }
         self.dispatch(Action::OpenProjectFile(path.clone()), cx);
-        if focus_editor && let Some(editor) = self.file_viewer_ui.editors.get(&path).cloned() {
+        if focus_editor
+            && !show_image
+            && let Some(editor) = self.file_viewer_ui.editors.get(&path).cloned()
+        {
             self.file_viewer_ui.pending_focus_path = None;
             editor.focus_handle(cx).focus(window, cx);
         }
@@ -1338,6 +1357,7 @@ impl DesktopView {
     ) -> Div {
         let path = open.path.clone();
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
+        let svg_preview = self.file_viewer_ui.previews_svg(&path);
         let is_markdown = markdown::is_markdown_path(&path);
         let preview = is_markdown
             .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
@@ -1368,7 +1388,7 @@ impl DesktopView {
                 self.markdown_scroll_sync && md_mode == MarkdownViewMode::Preview,
             );
         }
-        let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
+        let show_editor = !svg_preview && (!is_markdown || md_mode != MarkdownViewMode::Preview);
         let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
@@ -1466,22 +1486,24 @@ impl DesktopView {
                         })),
                 )
             });
-        let (image_tools, image_body) = if matches!(open.content, Some(ProjectFileContent::Image))
-            && let Some(target) = &target
-        {
-            let (tools, body) = self.file_image_preview(
-                target,
-                Side {
-                    version: Version::Worktree,
-                    path: path.clone(),
-                },
-                open.revision,
-                cx,
-            );
-            (Some(tools), Some(body))
-        } else {
-            (None, None)
-        };
+        let (image_tools, image_body) =
+            if ((svg_preview && open.content.is_some() && open.error.is_none())
+                || matches!(open.content, Some(ProjectFileContent::Image)))
+                && let Some(target) = &target
+            {
+                let (tools, body) = self.file_image_preview(
+                    target,
+                    Side {
+                        version: Version::Worktree,
+                        path: path.clone(),
+                    },
+                    open.revision,
+                    cx,
+                );
+                (Some(tools), Some(body))
+            } else {
+                (None, None)
+            };
         let header = div()
             .flex()
             .items_center()
@@ -1491,6 +1513,32 @@ impl DesktopView {
             .px(gpui::rems(1.))
             .border_b_1()
             .border_color(rgb(theme().border))
+            .when(githalo::project_files::is_svg(&path), |bar| {
+                let source_path = path.clone();
+                let preview_path = path.clone();
+                bar.child(
+                    text_button("svg-source", tr!(EDITOR_SOURCE), !svg_preview).on_click(
+                        cx.listener(move |view, _, _, cx| {
+                            view.file_viewer_ui.svg_sources.insert(source_path.clone());
+                            view.file_viewer_ui.pending_focus_path = Some(source_path.clone());
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    text_button("svg-preview", tr!(EDITOR_PREVIEW), svg_preview).on_click(
+                        cx.listener(move |view, _, window, cx| {
+                            view.file_viewer_ui.svg_sources.remove(&preview_path);
+                            view.file_viewer_ui.pending_focus_path = None;
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .when(svg_preview && is_dirty, |bar| {
+                    bar.child(elide(tr!(IMAGE_SVG_SAVED_PREVIEW)).text_color(rgb(theme().muted)))
+                })
+            })
             .when(is_markdown && editor.is_some(), |bar| {
                 let modes = [
                     (MarkdownViewMode::Source, tr!(EDITOR_SOURCE)),
@@ -1614,7 +1662,7 @@ impl DesktopView {
                         }),
                 )
             })
-            .when_some(editor.as_ref(), |bar, ed| {
+            .when_some(editor.as_ref().filter(|_| !svg_preview), |bar, ed| {
                 bar.child(self.filters_button(ed, cx))
             })
             .when(editor.is_some() && show_editor, |bar| {
@@ -1953,14 +2001,14 @@ impl DesktopView {
                     )
             });
 
-        let body: AnyElement = if open.loading && open.content.is_none() {
+        let body: AnyElement = if let Some(image) = image_body {
+            image
+        } else if open.loading && open.content.is_none() {
             empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
         } else if let Some(err) = &open.error
             && !is_dirty
         {
             empty(err.clone()).into_any_element()
-        } else if let Some(image) = image_body {
-            image
         } else if let Some(editor) = editor.clone() {
             if is_markdown && md_mode == MarkdownViewMode::Preview {
                 if let Some(preview_entity) = preview {
@@ -2319,7 +2367,10 @@ impl DesktopView {
             return vec![];
         };
         let mut items = Vec::new();
-        if let Some(ed) = self.active_editor() {
+        if let Some(ed) = self
+            .active_editor()
+            .filter(|_| !self.file_viewer_ui.previews_svg(&path))
+        {
             let p = path.clone();
             let blame_on = ed.read(cx).show_inline_blame();
             let label = if blame_on {
@@ -2777,6 +2828,9 @@ impl DesktopView {
         self.close_overlay(window, cx);
         let open =
             move |view: &mut Self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>| {
+                if blame && githalo::project_files::is_svg(&path) {
+                    view.file_viewer_ui.svg_sources.insert(path.clone());
+                }
                 view.open_project_file_tab(path.clone(), true, window, cx);
                 if blame {
                     view.enable_inline_blame_for_path(&path, cx);

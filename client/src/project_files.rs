@@ -271,6 +271,12 @@ pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, Str
     read_resolved(root, &real, relative, false).map(|(content, _, _)| content)
 }
 
+pub fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
 pub(crate) struct EditorFile {
     pub page: Option<large::Page>,
     pub path: PathBuf,

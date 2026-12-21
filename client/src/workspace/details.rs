@@ -1467,7 +1467,7 @@ impl Workspace {
         mut path: PathBuf,
         result: Result<EditorFile, String>,
     ) {
-        self.project_file_requests.remove(&path);
+        let request = self.project_file_requests.remove(&path);
         let Some(index) = self.open_project_files.iter().position(|f| f.path == path) else {
             return;
         };
@@ -1502,7 +1502,9 @@ impl Workspace {
                 entry.version = loaded.version;
                 entry.from_save = false;
                 entry.error = None;
-                entry.revision = entry.revision.saturating_add(1);
+                // SVG previews are cached by file revision, including across closes and reopens.
+                let revision = request.filter(|_| project_files::is_svg(&path));
+                entry.revision = revision.unwrap_or_else(|| entry.revision.saturating_add(1));
                 if entry.version.is_some() {
                     self.refresh_project_file_gutter(path);
                 }
@@ -1548,6 +1550,7 @@ impl Workspace {
         if !saved.is_empty() {
             for (ProjectFileSave { path, content, .. }, version) in saved {
                 self.project_file_requests.remove(&path);
+                let revision = project_files::is_svg(&path).then(|| self.next_id());
                 if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
                     entry.content = Some(ProjectFileContent::Text {
                         total_bytes: version.len,
@@ -1558,7 +1561,7 @@ impl Workspace {
                     entry.loading = false;
                     entry.version = Some(version);
                     entry.from_save = true;
-                    entry.revision = entry.revision.saturating_add(1);
+                    entry.revision = revision.unwrap_or_else(|| entry.revision.saturating_add(1));
                 }
                 self.message = Some(tr_format!(WorkspaceDetailsSavedFile, path = path.display()));
                 self.refresh_project_file_gutter(path);

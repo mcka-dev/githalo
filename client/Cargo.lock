@@ -1775,6 +1775,7 @@ dependencies = [
  "pulldown-cmark",
  "regex-automata",
  "regex-syntax",
+ "resvg",
  "rusqlite",
  "sha2 0.10.9",
  "syn 2.0.119",

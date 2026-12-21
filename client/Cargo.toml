@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["desktop"]
 windows-package = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform", "dep:image"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:resvg"]
 
 [dependencies]
 async-channel = "2.5"
@@ -20,6 +20,7 @@ encoding_rs = "0.8"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "syntax", "unicode"] }
 regex-syntax = "0.8"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"], optional = true }
+resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
 sha2 = "0.10"
@@ -61,3 +62,13 @@ required-features = ["desktop"]
 # 保留 githalo 自身完整调试信息与回溯，不影响 release 构建。
 [profile.dev.package."*"]
 debug = false
+
+# These pixel loops also run during interactive zoom in debug builds.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.filtra_kernels]
+opt-level = 3
+
+[profile.dev.package.fearless_simd]
+opt-level = 3
