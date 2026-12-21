@@ -81,6 +81,42 @@ fn branched_log_repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn history_index_preserves_topology_and_ref_filters() {
+    let dir = branched_log_repo();
+    let root = dir.path();
+    let merge = git(
+        root,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "main",
+            "-p",
+            "topic",
+            "-m",
+            "merge",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/merged", &merge]);
+    for branch in [
+        None,
+        Some(history::LOCAL_HISTORY),
+        Some("refs/heads/main\nrefs/heads/topic"),
+        Some("refs/remotes/origin/merged"),
+    ] {
+        let expected = history::recent_for_branch(root, 20, branch).unwrap();
+        let (window, first) = history::HistoryWindow::first(root, branch, 2).unwrap();
+        assert!(window.more);
+        assert_eq!(&first, &expected[..2]);
+        let (end, commits) = window
+            .load(root, branch, &first, history::HistoryMove::Last, || false)
+            .unwrap();
+        assert!(!end.more);
+        assert_eq!(commits, expected);
+    }
+}
+
+#[test]
 fn log_ref_unchecking_one_branch_keeps_shared_history_once() {
     let dir = branched_log_repo();
     let root = dir.path();

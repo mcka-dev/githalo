@@ -48,6 +48,7 @@ pub struct Page {
     pub target: usize,
     pub offsets: std::sync::Arc<Vec<u64>>,
     pub crlf: bool,
+    trailing_break: bool,
 }
 
 impl Page {
@@ -57,6 +58,131 @@ impl Page {
 
     pub fn seek(&self, byte: u64, line: Option<usize>) -> io::Result<(Self, String)> {
         self.source.page(byte, line)
+    }
+
+    /// Convert a column in decoded editor text to an offset in the original encoding.
+    pub fn file_offset(&self, line: usize, prefix: &str) -> io::Result<u64> {
+        let codec = self.source.encoding.codec;
+        let bytes = if codec.utf16() {
+            prefix.encode_utf16().count() * 2
+        } else {
+            codec.encode(prefix).map_err(io::Error::other)?.len()
+        };
+        let start = *self.offsets.get(line).ok_or(io::ErrorKind::InvalidInput)?;
+        start
+            .checked_add(bytes as u64)
+            .filter(|&n| n <= self.end)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
+
+    /// Map an absolute anchor back to the UTF-8 byte column of its decoded row.
+    pub fn column(&self, line: usize, text: &str, byte: u64) -> io::Result<usize> {
+        let start = *self.offsets.get(line).ok_or(io::ErrorKind::InvalidInput)?;
+        let len = byte.checked_sub(start).ok_or(io::ErrorKind::InvalidInput)? as usize;
+        let codec = self.source.encoding.codec;
+        if codec == Codec::UTF8 && text.is_char_boundary(len) {
+            return Ok(len);
+        }
+        let bytes = codec.encode(text).map_err(io::Error::other)?;
+        let prefix = bytes.get(..len).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(codec
+            .decode_checked(prefix)
+            .map_err(io::Error::other)?
+            .len())
+    }
+
+    /// The target is the first new row in the direction of travel. The returned
+    /// flag accounts for a normalized line break omitted between the two rows.
+    pub fn selection_neighbor(&self, forward: bool) -> io::Result<(Self, String, bool)> {
+        let (byte, line) = if forward && self.end < self.size() {
+            (self.end, self.base.map(|n| n + self.offsets.len()))
+        } else if !forward && self.start > 0 {
+            (self.start - 1, self.base.and_then(|n| n.checked_sub(1)))
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let (mut page, mut text) = self.seek(byte, line)?;
+        // Oversized records are split into character-aligned fragments. A
+        // centered seek can straddle the join instead of landing on a row.
+        if forward && page.offsets[page.target] != self.end
+            || !forward
+                && page
+                    .offsets
+                    .get(page.target + 1)
+                    .copied()
+                    .unwrap_or(page.end)
+                    != self.start
+        {
+            let mut reader = self.source.reader()?;
+            // Round from the fixed grid before aligning to a character.
+            // Otherwise a split UTF-8 scalar shifts each return trip.
+            let start = if forward {
+                let next = (self.end / 4096 + 1) * 4096;
+                reader.end = reader.char_boundary(next.min(self.size()))?;
+                self.end
+            } else {
+                reader.end = self.start;
+                reader.char_boundary(self.start.saturating_sub(4) / 4096 * 4096)?
+            };
+            reader.seek(start)?;
+            (page, text) = self.source.read_page(&mut reader, byte, None)?;
+        }
+        let newline = if forward {
+            self.trailing_break
+        } else {
+            page.target + 1 < page.offsets.len() || page.trailing_break
+        };
+        Ok((page, text, newline))
+    }
+
+    /// Materialize only the requested range, on explicit copy. Keep the same
+    /// file-version checks and newline convention as the editor preview.
+    pub fn read_selection(&self, range: std::ops::Range<u64>) -> io::Result<String> {
+        use std::io::Read;
+        if range.start > range.end || range.end > self.size() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut reader = self.source.reader()?;
+        reader.seek(range.start)?;
+        let mut input = reader.file.take(range.end - range.start);
+        let mut decoder = reader.encoding.codec.decoder();
+        let mut chunk = String::with_capacity(HALF as usize);
+        let mut text = String::new();
+        let mut cr = false;
+        // Only the clipboard string grows with the selection. Both encoded
+        // characters and CRLF pairs can straddle a decoder buffer boundary.
+        loop {
+            chunk.clear();
+            let last = input.limit() == 0;
+            let buf = input.fill_buf()?;
+            if buf.is_empty() && !last {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let (result, used) =
+                decoder.decode_to_string_without_replacement(buf, &mut chunk, last);
+            input.consume(used);
+            if let encoding_rs::DecoderResult::Malformed(..) = result {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            text.try_reserve(chunk.len()).map_err(io::Error::other)?;
+            for part in chunk.split_inclusive('\r') {
+                let part = if cr {
+                    part.strip_prefix('\n').unwrap_or(part)
+                } else {
+                    part
+                };
+                cr = part.ends_with('\r');
+                if let Some(line) = part.strip_suffix('\r') {
+                    text.push_str(line);
+                    text.push('\n');
+                } else {
+                    text.push_str(part);
+                }
+            }
+            if last && matches!(result, encoding_rs::DecoderResult::InputEmpty) {
+                return Ok(text);
+            }
+        }
     }
 }
 
@@ -94,6 +220,7 @@ impl Source {
             offset: 0,
             end: self.size,
             crlf: false,
+            trailing_break: false,
         })
     }
 
@@ -158,6 +285,12 @@ impl Source {
             }
             text.push_str(&record);
         }
+        // Preserve the terminal line break for selections reaching EOF. An
+        // internal window boundary must not introduce a phantom empty row.
+        if r.offset == self.size && r.trailing_break {
+            offsets.push(self.size);
+            text.push('\n');
+        }
         let base = if start == 0 && r.end == self.size {
             Some(0)
         } else {
@@ -172,6 +305,7 @@ impl Source {
                 target,
                 offsets: offsets.into(),
                 crlf: r.crlf,
+                trailing_break: r.trailing_break,
             },
             text,
         ))
@@ -185,6 +319,7 @@ pub(super) struct Lines {
     pub(super) offset: u64,
     end: u64,
     crlf: bool,
+    trailing_break: bool,
 }
 
 impl Lines {
@@ -273,6 +408,7 @@ impl Lines {
                 }
             }
             if delimiter.is_some() || used == 0 {
+                self.trailing_break = delimiter.is_some();
                 break;
             }
         }

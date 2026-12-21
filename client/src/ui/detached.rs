@@ -2,7 +2,7 @@ use super::change_menu::{CommitChangeFileTarget, FileAction, FileState};
 use super::edit_menu::{EditCommand, EditMenuHost};
 use super::window_menu::{Item, MenuHost};
 use super::*;
-use githalo::history::{self as git_history, ChangedFile, Commit};
+use githalo::history::{self as git_history, ChangedFile, Commit, HistoryMove, HistoryWindow};
 use githalo::staging::DiffSide;
 use githalo::worktree::WorktreeTarget;
 use gpui::{TitlebarOptions, WindowOptions, size, uniform_list};
@@ -10,6 +10,8 @@ use std::sync::Arc;
 mod edit;
 mod find;
 mod graph_view;
+#[cfg(all(test, windows))]
+mod native_paging;
 
 pub(super) fn options(
     title: String,
@@ -248,6 +250,7 @@ impl DesktopView {
             // The main list may still show the previous branch while a read is pending.
             if !self.workspace.history_loading {
                 log.commits = self.workspace.commits.clone();
+                log.window = self.workspace.history_window.clone();
                 log.graph = self.cached_commit_graph(false);
                 log.selection.extend(
                     self.workspace
@@ -333,13 +336,16 @@ enum Source {
 
 enum LoadedHistory {
     File(Vec<git_history::FileLogEntry>),
-    Repository(Vec<Commit>),
+    Repository((HistoryWindow, Vec<Commit>)),
 }
 
 const LOG_REFS_FRACTION: f32 = 0.20;
 const LOG_DETAILS_FRACTION: f32 = 0.34;
 
 struct Log {
+    window: HistoryWindow,
+    paging: Option<(HistoryMove, Arc<()>, gpui::Task<()>)>,
+    page_failed: bool,
     refs: Vec<branches::BranchTreeRow>,
     tag_groups: Arc<std::collections::BTreeMap<String, githalo::repository_settings::TagDisplay>>,
     revision: Option<String>,
@@ -371,6 +377,9 @@ impl Log {
 
     fn new(target: WorktreeTarget, path: Option<PathBuf>) -> Self {
         Self {
+            window: Default::default(),
+            paging: None,
+            page_failed: false,
             refs: Vec::new(),
             tag_groups: Arc::default(),
             revision: None,
@@ -499,12 +508,91 @@ impl Inspector {
         if self.graph_state(cx).git_unavailable {
             return;
         }
-        let Some(log) = self.log.as_mut() else { return };
         if more {
-            log.limit = log.limit.saturating_add(1000);
+            self.page_log(HistoryMove::Older, cx);
+            return;
         }
-        let refresh_refs = log.path.is_none() && (!more || log.refs.is_empty());
+        let Some(log) = self.log.as_mut() else { return };
+        let refresh_refs = log.path.is_none();
         self.load_log(refresh_refs, cx);
+    }
+
+    fn page_log(&mut self, direction: HistoryMove, cx: &mut Context<Self>) {
+        let Some(log) = self.log.as_mut() else { return };
+        if log.path.is_some()
+            || !log.window.can_move(direction)
+            || log.paging.as_ref().is_some_and(|(active, _, _)| {
+                *active == direction || matches!(direction, HistoryMove::Older | HistoryMove::Newer)
+            })
+        {
+            return;
+        }
+        let token = Arc::new(());
+        let cancel = Arc::downgrade(&token);
+        let window = log.window.clone();
+        let commits = log.commits.clone();
+        let root = log.target.root.clone();
+        let branch = log.revision.clone();
+        let task = cx.background_spawn(async move {
+            window.load(&root, branch.as_deref(), &commits, direction, || {
+                cancel.strong_count() == 0
+            })
+        });
+        log.paging = Some((
+            direction,
+            token,
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |v, cx| {
+                    let Some(log) = v.log.as_mut() else { return };
+                    log.paging = None;
+                    cx.notify();
+                    let (window, commits) = match result {
+                        Ok(page) => page,
+                        Err(error) => {
+                            log.page_failed = true;
+                            v.message = error;
+                            return;
+                        }
+                    };
+                    let old_count = log.commits.len();
+                    let old_start = log.window.start;
+                    let mark = log.bookmark();
+                    log.page_failed = false;
+                    log.window = window;
+                    log.limit = commits.len();
+                    log.graph = Some(graph::Graph::from_commits(&commits));
+                    log.commits = Arc::new(commits);
+                    match direction {
+                        HistoryMove::First => v.select_commit(0, cx),
+                        HistoryMove::Last => {
+                            let last = log.commits.len().saturating_sub(1);
+                            v.select_commit(last, cx);
+                        }
+                        HistoryMove::Older | HistoryMove::Newer => {
+                            if log.visible.is_some() {
+                                v.filter_log_at(Some(&mark), cx);
+                                return;
+                            }
+                            let top = v.log_scroll.0.borrow().base_handle.logical_scroll_top().0;
+                            let new_top = (top + old_start).saturating_sub(log.window.start);
+                            history::preserve_top(&v.log_scroll, old_count, new_top);
+                            log.selected = None;
+                            log.selection.clear();
+                            log.anchor = None;
+                            if !log.restore_selection(&mark) {
+                                let next = log.selected.unwrap_or_else(|| {
+                                    new_top.min(log.commits.len().saturating_sub(1))
+                                });
+                                v.select_commit(next, cx);
+                                v.log_scroll.0.borrow_mut().deferred_scroll_to_item = None;
+                            }
+                        }
+                    }
+                });
+            }),
+        ));
+        cx.notify();
     }
 
     fn load_log(&mut self, refresh_refs: bool, cx: &mut Context<Self>) {
@@ -514,6 +602,9 @@ impl Inspector {
         let path = log.path.clone();
         let branch = log.revision.clone();
         let limit = log.limit;
+        log.paging = None;
+        log.page_failed = false;
+        log.window = Default::default();
         log.commits = Arc::default();
         log.graph = None;
         log.file_paths = None;
@@ -527,7 +618,7 @@ impl Inspector {
                     git_history::file_log_at(&root, branch.as_deref().unwrap_or("HEAD"), &path)
                         .map(LoadedHistory::File)
                 }
-                None => git_history::recent_for_branch(&root, limit, branch.as_deref())
+                None => HistoryWindow::first(&root, branch.as_deref(), limit)
                     .map(LoadedHistory::Repository),
             };
             (refs, history)
@@ -550,8 +641,9 @@ impl Inspector {
                         log.file_paths = Some(paths);
                         v.filter_log_at(Some(&preferred), cx);
                     }
-                    Ok(LoadedHistory::Repository(commits)) => {
+                    Ok(LoadedHistory::Repository((window, commits))) => {
                         let log = v.log.as_mut().unwrap();
+                        log.window = window;
                         log.graph = Some(graph::Graph::from_commits(&commits));
                         log.commits = Arc::new(commits);
                         v.filter_log_at(Some(&preferred), cx);
@@ -569,6 +661,7 @@ impl Inspector {
 
     fn filter_log_at(&mut self, preferred: Option<&graph_view::Bookmark>, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_mut() else { return };
+        log.paging = None;
         self.menu = None;
         let query = self.query.read(cx).text().trim().to_lowercase();
         log.visible = (!query.is_empty()).then(|| {
@@ -625,6 +718,12 @@ impl Inspector {
 
     fn select_nodes(&mut self, index: usize, toggle: bool, extend: bool, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_mut() else { return };
+        if matches!(
+            log.paging,
+            Some((HistoryMove::First | HistoryMove::Last, _, _))
+        ) {
+            log.paging = None;
+        }
         if index >= log.commits.len() {
             return;
         }
@@ -1261,6 +1360,22 @@ impl Inspector {
                         "InspectorGraph"
                     })
                     .track_focus(&self.log_graph_focus)
+                    .on_action(cx.listener(|v, edge: &LogEdge, _, cx| {
+                        let Some(log) = v.log.as_mut() else {
+                            return;
+                        };
+                        let direction = if edge.end {
+                            HistoryMove::Last
+                        } else {
+                            HistoryMove::First
+                        };
+                        if !edge.extend && log.visible.is_none() && log.window.can_move(direction) {
+                            v.page_log(direction, cx);
+                        } else if let Some(target) = log.edge_target(edge) {
+                            log.paging = None;
+                            v.select_nodes(target, false, edge.extend, cx);
+                        }
+                    }))
                     .on_action(cx.listener(|v, _: &LogSelectAll, _, cx| {
                         let Some(log) = v.log.as_mut() else { return };
                         let Some(first) =
@@ -1278,17 +1393,23 @@ impl Inspector {
                         v.select_nodes(last, false, true, cx);
                     }))
                     .on_action(
-                        cx.listener(|v, _: &LogExtendNext, _, cx| v.step_commit(true, true, cx)),
+                        cx.listener(|v, _: &LogExtendNext, _, cx| v.step_commit(1, true, cx)),
                     )
                     .on_action(
-                        cx.listener(|v, _: &LogExtendPrev, _, cx| v.step_commit(false, true, cx)),
+                        cx.listener(|v, _: &LogExtendPrev, _, cx| v.step_commit(-1, true, cx)),
                     )
                     .on_action(
-                        cx.listener(|v, _: &LogSelectNext, _, cx| v.step_commit(true, false, cx)),
+                        cx.listener(|v, _: &LogSelectNext, _, cx| v.step_commit(1, false, cx)),
                     )
                     .on_action(
-                        cx.listener(|v, _: &LogSelectPrev, _, cx| v.step_commit(false, false, cx)),
+                        cx.listener(|v, _: &LogSelectPrev, _, cx| v.step_commit(-1, false, cx)),
                     )
+                    .on_action(cx.listener(|v, _: &ListPageUp, w, cx| {
+                        v.step_commit(history::log_page(&v.log_scroll, w, false), false, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &ListPageDown, w, cx| {
+                        v.step_commit(history::log_page(&v.log_scroll, w, true), false, cx)
+                    }))
                     .on_action(cx.listener(|v, _: &workflow::FilePopup, window, cx| {
                         let Some(log) = &v.log else { return };
                         let Some(index) = log.filtered_position().or(log.selected) else {
@@ -1549,10 +1670,10 @@ impl Render for Inspector {
             let view = owner.read(cx);
             menu.refresh_branch_actions(|target, action| target.enabled(action, view));
         }
-        let focus = self.focus.clone();
         let weak = cx.weak_entity();
-        let selection = history::DiffSelectionHost {
-            on_activate: Rc::new(move |_, w, cx| focus.focus(w, cx)),
+        let selection = self.patch.as_ref().map(|patch| history::DiffSelectionHost {
+            focus: patch.focus_handle(cx).clone(),
+            on_activate: Rc::new(move |patch, w, cx| patch.focus_handle(cx).focus(w, cx)),
             on_context_menu: Rc::new(move |patch, side, row, position, _, cx| {
                 let text = patch
                     .selected_text()
@@ -1562,16 +1683,30 @@ impl Render for Inspector {
                     cx.notify();
                 });
             }),
-        };
+        });
         let log = self.log.is_some();
         let search = self.focused_search(window, cx);
         let root = div()
             .key_context(if log {
                 "Inspector InspectorLog"
+            } else if self.focus.is_focused(window)
+                && self.patch.is_some()
+                && self.menu.is_none()
+                && self.popup.is_none()
+            {
+                "Inspector DiffList"
             } else {
                 "Inspector"
             })
             .track_focus(&self.focus)
+            .when(!log && self.focus.is_focused(window), |root| {
+                root.on_action(cx.listener(|v, _: &ListPageUp, w, _| {
+                    history::scroll_diff_page(&v.scroll, false, w)
+                }))
+                .on_action(cx.listener(|v, _: &ListPageDown, w, _| {
+                    history::scroll_diff_page(&v.scroll, true, w)
+                }))
+            })
             .flex()
             .flex_col()
             .size_full()
@@ -1784,16 +1919,26 @@ impl Render for Inspector {
                             }),
                         )
                     })
-                    .when(
-                        log.path.is_none() && log.commits.len() >= log.limit,
-                        |row| {
+                    .when(log.path.is_none() && log.window.more, |row| {
+                        let git_ready = git_ready && log.paging.is_none();
+                        row.child(
+                            command_button("log-more", tr!(LOG_LOAD_EARLIER), false, git_ready)
+                                .when(git_ready, |b| {
+                                    b.on_click(cx.listener(|v, _, _, cx| v.reload_log(true, cx)))
+                                }),
+                        )
+                    })
+                    .when_some(
+                        if log.paging.is_some() {
+                            Some(tr!(COMMON_LOADING_ACTION).to_owned())
+                        } else {
+                            history::history_range(&log.window, log.commits.len())
+                        },
+                        |row, status| {
                             row.child(
-                                command_button("log-more", tr!(LOG_LOAD_EARLIER), false, git_ready)
-                                    .when(git_ready, |b| {
-                                        b.on_click(
-                                            cx.listener(|v, _, _, cx| v.reload_log(true, cx)),
-                                        )
-                                    }),
+                                elide(status)
+                                    .max_w(gpui::relative(0.25))
+                                    .text_color(rgb(theme().muted)),
                             )
                         },
                     )
@@ -1835,7 +1980,7 @@ impl Render for Inspector {
                             &self.labels.1,
                             None,
                             None,
-                            Some(selection),
+                            selection,
                         )
                     } else if let Some(parent) = self
                         .log

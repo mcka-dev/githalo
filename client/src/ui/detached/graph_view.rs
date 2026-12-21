@@ -204,6 +204,22 @@ impl Log {
             .join("\n")
     }
 
+    pub(super) fn edge_target(&mut self, edge: &LogEdge) -> Option<usize> {
+        let visible = self.visible.as_deref();
+        let pos = edge.position(visible.map_or(self.commits.len(), |rows| rows.len()))?;
+        let source = |i| visible.map_or(i, |rows| rows[i]);
+        if edge.extend {
+            let anchor = self
+                .anchor
+                .into_iter()
+                .chain(self.selected)
+                .find(|i| visible.is_none_or(|rows| rows.binary_search(i).is_ok()))
+                .unwrap_or_else(|| source(0));
+            self.anchor = Some(anchor);
+        }
+        Some(source(pos))
+    }
+
     pub(super) fn pick(&mut self, index: usize, toggle: bool, extend: bool) {
         self.range = extend;
         if !toggle {
@@ -230,6 +246,18 @@ impl Log {
 }
 
 impl history::LogHost for Inspector {
+    fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>) {
+        if self.log.as_ref().is_some_and(|log| {
+            log.visible.is_none()
+                && log.paging.is_none()
+                && !log.page_failed
+                && log.window.can_move(direction)
+        }) && !self.graph_state(cx).git_unavailable
+        {
+            self.page_log(direction, cx);
+        }
+    }
+
     fn log_page(&self) -> Option<&Arc<Vec<Commit>>> {
         self.log.as_ref().map(|log| &log.commits)
     }
@@ -383,15 +411,16 @@ impl Inspector {
         true
     }
 
-    pub(super) fn step_commit(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+    pub(super) fn step_commit(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_ref() else { return };
-        let Some(i) = log.filtered_position().or(log.selected) else {
-            return;
+        let current = if log.visible.is_some() {
+            log.filtered_position()
+        } else {
+            log.selected
         };
         let count = log.visible.as_ref().map_or(log.commits.len(), Vec::len);
-        let delta = if forward { 1 } else { -1 };
-        if let Some(next) = history::next_log_commit(Some(i), count, delta, false)
-            && next != i
+        if let Some(next) = history::next_log_commit(current, count, delta, false)
+            && Some(next) != current
         {
             self.select_nodes(
                 log.visible.as_ref().map_or(next, |v| v[next]),
@@ -723,6 +752,28 @@ mod tests {
                 .collect(),
         );
         log
+    }
+
+    #[test]
+    fn graph_edges_preserve_visible_anchor_and_exclude_filtered_commits() {
+        let mut log = fixture(&["a", "b", "c", "d", "e", "f"]);
+        log.visible = Some(vec![1, 3, 5]);
+        log.pick(3, false, false);
+        for (end, expected) in [(true, [3, 5]), (false, [1, 3])] {
+            let edge = LogEdge { end, extend: true };
+            let target = log.edge_target(&edge).unwrap();
+            log.pick(target, false, true);
+            assert_eq!(log.selection, expected.into());
+            assert_eq!(log.anchor, Some(3));
+        }
+        log.visible = Some(vec![]);
+        assert_eq!(
+            log.edge_target(&LogEdge {
+                end: true,
+                extend: true
+            }),
+            None
+        );
     }
 
     #[test]

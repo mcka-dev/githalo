@@ -243,6 +243,8 @@ impl Workspace {
         self.selected_commit_refs = Arc::default();
         self.commit_refs_loading = false;
         self.commits = Arc::default();
+        self.history_window = Default::default();
+        self.history_scroll = None;
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.missing_changes_parent = None;
@@ -335,6 +337,7 @@ impl Workspace {
             return;
         };
         self.commits = page.commits;
+        self.history_window = page.window;
         self.commit_index = page.index;
         self.history_limit = self
             .history_limit
@@ -358,9 +361,39 @@ impl Workspace {
     }
 
     pub(super) fn load_history(&mut self) {
+        self.request_history(None);
+    }
+
+    pub fn cancel_history_page(&mut self) {
+        if self.history_move.is_some() {
+            self.history_request = self.next_id();
+            self.latest_history_request
+                .store(self.history_request, Ordering::Relaxed);
+            self.history_move = None;
+            self.history_loading = false;
+        }
+    }
+
+    pub fn page_history(&mut self, direction: history::HistoryMove) {
+        use history::HistoryMove::*;
+        if !self.history_window.can_move(direction)
+            || (self.history_loading
+                && (self.history_move.is_none()
+                    || self.history_move == Some(direction)
+                    || matches!(direction, Older | Newer)))
+        {
+            return;
+        }
+        self.request_history(Some(direction));
+    }
+
+    fn request_history(&mut self, direction: Option<history::HistoryMove>) {
         let Some(target) = self.current_target() else {
             return;
         };
+        self.history_move = direction;
+        self.history_page_failed = false;
+        let window = self.history_window.clone();
         let tag = self.next_id();
         let limit = self.history_limit;
         let filter = self.branch_filter.clone();
@@ -368,14 +401,26 @@ impl Workspace {
         self.latest_history_request.store(tag, Ordering::Relaxed);
         self.history_loading = true;
         let latest = self.latest_history_request.clone();
+        let generation = latest.clone();
         let previous = self.commits.clone();
         self.runtime.detail.read_latest(latest, tag, move || {
             let _timer =
                 crate::git::performance::Timer::start(crate::git::performance::Metric::History);
+            let result = match direction {
+                Some(direction) => window.load(
+                    &target.root,
+                    filter.as_deref(),
+                    &previous,
+                    direction,
+                    || generation.load(Ordering::Relaxed) != tag,
+                ),
+                None => history::HistoryWindow::first(&target.root, filter.as_deref(), limit),
+            };
             Event::History(
                 tag,
-                history::recent_for_branch(&target.root, limit, filter.as_deref()).map(|commits| {
+                result.map(|(window, commits)| {
                     let mut page = Page::new(commits);
+                    page.window = window;
                     if page.commits == previous {
                         page.commits = previous;
                     }
@@ -387,6 +432,14 @@ impl Workspace {
 
     pub(super) fn apply_history(&mut self, result: Result<Page, String>) {
         self.history_loading = false;
+        let direction = self.history_move.take();
+        if direction.is_some()
+            && let Err(e) = &result
+        {
+            self.history_page_failed = true;
+            self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
+            return;
+        }
         let page = result.unwrap_or_else(|e| {
             self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
             Page::new(Vec::new())
@@ -402,11 +455,48 @@ impl Workspace {
             }
             None => false,
         };
-        self.browse.invalidate_refs(&target);
+        if direction.is_none() {
+            self.browse.invalidate_refs(&target);
+        }
         self.browse
             .store_page(target.clone(), self.branch_filter.clone(), &page);
+        self.history_scroll = direction.map(|d| (d, self.history_window.start, self.commits.len()));
+        self.history_window = page.window;
         self.commits = page.commits;
         self.commit_index = page.index;
+        if let Some(direction) = direction {
+            use history::HistoryMove::*;
+            self.history_limit = self.commits.len().max(history::RECENT_LIMIT);
+            let edge = match direction {
+                First => self.commits.first(),
+                Last => self.commits.last(),
+                Older | Newer => None,
+            };
+            if let Some(oid) = edge.map(|c| c.oid.clone()) {
+                self.select_commit(&oid);
+                return;
+            }
+            if self
+                .selected_commits
+                .iter()
+                .all(|oid| self.commit_index.contains_key(oid))
+            {
+                return;
+            }
+            // A partial range must never become the new target of a batch operation.
+            if let Some(oid) = self
+                .selected_commit
+                .clone()
+                .filter(|oid| self.commit_index.contains_key(oid))
+            {
+                self.select_commit(&oid);
+                return;
+            }
+            if let Some(oid) = self.commits.first().map(|commit| commit.oid.clone()) {
+                self.select_commit(&oid);
+                return;
+            }
+        }
         if let Some(oid) = self.browse.wanted.take()
             && self.commit_index.contains_key(&oid)
         {
@@ -475,6 +565,12 @@ impl Workspace {
         primary: Option<&str>,
         anchor: Option<&str>,
     ) {
+        if matches!(
+            self.history_move,
+            Some(history::HistoryMove::First | history::HistoryMove::Last)
+        ) {
+            self.cancel_history_page();
+        }
         let Some(target) = self.browse_target() else {
             return;
         };

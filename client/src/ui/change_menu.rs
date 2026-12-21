@@ -2528,6 +2528,7 @@ impl DesktopView {
             } else {
                 None
             };
+            let host = Some(self.diff_selection_host(&parsed, cx));
             render_patch_view_with_options(
                 list_id,
                 parsed,
@@ -2537,7 +2538,7 @@ impl DesktopView {
                 right_label,
                 actions,
                 on_expand_omitted,
-                Some(self.diff_selection_host(cx)),
+                host,
             )
         } else if loading {
             empty(tr!(CHANGE_COMPUTING_DIFF_ACTION)).into_any_element()

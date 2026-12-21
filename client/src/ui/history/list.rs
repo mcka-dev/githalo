@@ -1,8 +1,44 @@
 use super::*;
+use githalo::history::HistoryMove;
 use gpui::{ClickEvent, Entity, UniformList, UniformListScrollHandle};
+
+fn page_direction(range: &Range<usize>, count: usize) -> Option<HistoryMove> {
+    // UniformList also renders one row for measurement, regardless of scroll position.
+    if range.len() <= 1 {
+        return None;
+    }
+    if range.end.saturating_add(24) >= count {
+        Some(HistoryMove::Older)
+    } else if range.start < 24 {
+        Some(HistoryMove::Newer)
+    } else {
+        None
+    }
+}
+
+pub(in crate::ui) fn preserve_top(
+    scroll: &UniformListScrollHandle,
+    old_count: usize,
+    new_top: usize,
+) {
+    let state = scroll.0.borrow();
+    let Some(size) = state.last_item_size else {
+        return;
+    };
+    let base = &state.base_handle;
+    let old_top = base.logical_scroll_top().0;
+    let height = size.contents.height / old_count.max(1) as f32;
+    let offset = base.offset();
+    base.set_offset(point(
+        offset.x,
+        offset.y + height * (old_top as f32 - new_top as f32),
+    ));
+}
 
 pub(in crate::ui) trait LogHost: Sized + 'static {
     fn log_page(&self) -> Option<&Arc<Vec<Commit>>>;
+
+    fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>);
 
     fn log_click(
         &mut self,
@@ -67,9 +103,21 @@ impl LogColumns {
                 window,
                 page: &page,
             };
-            range
+            let direction = page_direction(&range, count);
+            let items = range
                 .filter_map(|index| render(view, index, &row))
-                .collect()
+                .collect();
+            if let Some(direction) = direction {
+                let page = page.clone();
+                cx.defer(move |cx| {
+                    entity.update(cx, |view, cx| {
+                        if same_page(&page, view.log_page()) {
+                            view.auto_page(direction, cx);
+                        }
+                    });
+                });
+            }
+            items
         })
         .track_scroll(scroll)
         .flex_1()
@@ -134,6 +182,19 @@ impl<T: LogHost> LogRow<'_, T> {
 }
 
 impl LogHost for DesktopView {
+    fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>) {
+        if !self.workspace.history_loading
+            && !self.workspace.history_page_failed
+            && self.workspace.history_window.can_move(direction)
+            && self.history_search().read(cx).text().trim().is_empty()
+            && self.active_git_ready()
+            && self.overlay.is_none()
+        {
+            self.workspace.page_history(direction);
+            cx.notify();
+        }
+    }
+
     fn log_page(&self) -> Option<&Arc<Vec<Commit>>> {
         Some(&self.workspace.commits)
     }

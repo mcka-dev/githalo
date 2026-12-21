@@ -848,7 +848,7 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &MenuCopy, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::Copy), cx);
-            } else if view.focus.is_focused(window) && view.try_copy_diff_selection(cx) {
+            } else if view.diff_keys_focused(window) && view.try_copy_diff_selection(cx) {
             } else {
                 window.dispatch_action(Box::new(text_field::Copy), cx);
             }
@@ -865,7 +865,7 @@ impl DesktopView {
                 window.dispatch_action(Box::new(code_editor::SelectAll), cx);
             } else if view.log_focus.is_focused(window) {
                 window.dispatch_action(Box::new(super::LogSelectAll), cx);
-            } else if view.focus.is_focused(window) && view.try_select_all_diff(cx) {
+            } else if view.diff_keys_focused(window) && view.try_select_all_diff(cx) {
             } else {
                 window.dispatch_action(Box::new(text_field::SelectAll), cx);
             }

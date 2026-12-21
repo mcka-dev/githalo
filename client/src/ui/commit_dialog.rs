@@ -88,17 +88,27 @@ impl AmendDraft {
     }
 }
 
+const MESSAGE_ROW_HEIGHT: f32 = 26.;
+
 struct MessageLog {
     filter: Entity<TextField>,
     scroll: gpui::ScrollHandle,
     rows: Option<Vec<Commit>>,
     graph: Option<super::graph::Graph>,
     selected: Option<usize>,
+    range_anchor: Option<usize>,
     message: Option<String>,
     error: Option<String>,
 }
 
 impl MessageLog {
+    fn is_selected(&self, index: usize) -> bool {
+        self.selected.is_some_and(|active| {
+            let anchor = self.range_anchor.unwrap_or(active);
+            (active.min(anchor)..=active.max(anchor)).contains(&index)
+        })
+    }
+
     fn matching(&self, filter: &str) -> impl Iterator<Item = (usize, &Commit)> {
         self.rows
             .iter()
@@ -463,6 +473,7 @@ impl DesktopView {
             rows: None,
             graph: None,
             selected: None,
+            range_anchor: None,
             message: None,
             error: None,
         });
@@ -492,19 +503,60 @@ impl DesktopView {
     }
 
     fn step_message_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.navigate_message_log(forward, false, cx);
+    }
+
+    fn navigate_message_log(&mut self, forward: bool, page: bool, cx: &mut Context<Self>) {
         let Some(log) = self.commit_form_mut().and_then(|form| form.log.as_ref()) else {
             return;
         };
         let filter = log.filter.read(cx).text().trim().to_lowercase();
         let matches: Vec<_> = log.matching(&filter).map(|(i, _)| i).collect();
         let current = log.selected.and_then(|i| matches.binary_search(&i).ok());
-        if let Some(i) = super::search_nav::next(current, matches.len(), forward) {
+        let next = if page {
+            let height = f32::from(log.scroll.bounds().size.height);
+            let delta = super::scrollbar::page_rows(height, MESSAGE_ROW_HEIGHT, forward);
+            super::history::next_log_commit(current, matches.len(), delta, false)
+        } else {
+            super::search_nav::next(current, matches.len(), forward)
+        };
+        if let Some(i) = next {
             log.scroll.scroll_to_item(i);
             self.select_commit_message(matches[i], cx);
         }
     }
 
     pub(super) fn select_commit_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select_message_range(index, None, cx);
+    }
+
+    fn jump_message_edge(&mut self, edge: &super::LogEdge, cx: &mut Context<Self>) {
+        let Some(log) = self.commit_form_mut().and_then(|form| form.log.as_ref()) else {
+            return;
+        };
+        let filter = log.filter.read(cx).text().trim().to_lowercase();
+        let matches: Vec<_> = log.matching(&filter).map(|(i, _)| i).collect();
+        let Some(pos) = edge.position(matches.len()) else {
+            return;
+        };
+        let anchor = edge.extend.then(|| {
+            log.range_anchor
+                .into_iter()
+                .chain(log.selected)
+                .find(|i| matches.binary_search(i).is_ok())
+                .unwrap_or(matches[0])
+        });
+        log.scroll.scroll_to_item(pos);
+        self.select_message_range(matches[pos], anchor, cx);
+    }
+
+    // The preview and Use Message/ID still refer to the active end of the range.
+    fn select_message_range(
+        &mut self,
+        index: usize,
+        anchor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.active_git_ready() {
             return;
         }
@@ -515,7 +567,9 @@ impl DesktopView {
         let Some(commit) = log.rows.as_ref().and_then(|rows| rows.get(index)) else {
             return;
         };
+        log.range_anchor = anchor;
         if log.selected == Some(index) && log.error.is_none() {
+            cx.notify();
             return;
         }
         let oid = commit.oid.clone();
@@ -1105,7 +1159,7 @@ impl DesktopView {
                     .role(Role::Button)
                     .tab_index(0)
                     .aria_label(label.clone())
-                    .aria_selected(log.selected == Some(index))
+                    .aria_selected(log.is_selected(index))
                     .when(row.is_unpushed, |row| {
                         row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1113,13 +1167,11 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(26.))
-                    .when(log.selected == Some(index), |row| {
-                        row.bg(rgb(theme().active))
-                    })
+                    .h(px(MESSAGE_ROW_HEIGHT))
+                    .when(log.is_selected(index), |row| row.bg(rgb(theme().active)))
                     .aria_disabled(!git_ready)
                     .when(git_ready, |item| {
-                        item.selectable_button_feedback(log.selected == Some(index))
+                        item.selectable_button_feedback(log.is_selected(index))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.select_commit_message(index, cx)
                             }))
@@ -1163,6 +1215,17 @@ impl DesktopView {
             .child(
                 div()
                     .id("commit-log-files")
+                    .focusable()
+                    .key_context("MessageLog")
+                    .on_action(cx.listener(|view, edge: &super::LogEdge, _, cx| {
+                        view.jump_message_edge(edge, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &super::ListPageUp, _, cx| {
+                        view.navigate_message_log(false, true, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &super::ListPageDown, _, cx| {
+                        view.navigate_message_log(true, true, cx)
+                    }))
                     .track_scroll(&log.scroll)
                     .h((height * 0.32).clamp(px(80.), px(360.)))
                     .overflow_y_scroll()

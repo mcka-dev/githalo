@@ -164,6 +164,8 @@ actions!(
         LogCollapse,
         LogSelectPrev,
         LogSelectNext,
+        ListPageUp,
+        ListPageDown,
         LogExtendPrev,
         LogExtendNext,
         LogSelectAll,
@@ -301,8 +303,59 @@ pub fn bind_keys(cx: &mut App) {
     window_menu::bind_keys(cx);
 }
 
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+struct LogEdge {
+    end: bool,
+    extend: bool,
+}
+
+impl LogEdge {
+    fn position(&self, count: usize) -> Option<usize> {
+        count
+            .checked_sub(1)
+            .map(|last| if self.end { last } else { 0 })
+    }
+}
+
 fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
+    let paging = Some("CommitLog || (InspectorGraph && !MenuOpen) || MessageLog || DiffList");
+    let graph = Some("CommitLog || (InspectorGraph && !MenuOpen) || MessageLog");
     [
+        KeyBinding::new(
+            "home",
+            LogEdge {
+                end: false,
+                extend: false,
+            },
+            graph,
+        ),
+        KeyBinding::new(
+            "end",
+            LogEdge {
+                end: true,
+                extend: false,
+            },
+            graph,
+        ),
+        KeyBinding::new(
+            "ctrl-shift-home",
+            LogEdge {
+                end: false,
+                extend: true,
+            },
+            graph,
+        ),
+        KeyBinding::new(
+            "ctrl-shift-end",
+            LogEdge {
+                end: true,
+                extend: true,
+            },
+            graph,
+        ),
+        KeyBinding::new("pageup", ListPageUp, paging),
+        KeyBinding::new("pagedown", ListPageDown, paging),
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
         KeyBinding::new("enter", Confirm, Some("CrossHistory")),
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
@@ -695,11 +748,13 @@ impl DesktopView {
         let files_search =
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&files_search, |view, _, _: &text_field::Changed, cx| {
+            view.workspace.cancel_history_page();
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
         })
         .detach();
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
+            view.workspace.cancel_history_page();
             if view.log_worktree_selected() && !view.log_has_worktree(cx) {
                 view.show_working_patch(false, cx);
             }
@@ -2282,10 +2337,15 @@ impl DesktopView {
         }
     }
 
-    fn diff_selection_host(&self, cx: &mut Context<Self>) -> history::DiffSelectionHost {
+    fn diff_selection_host(
+        &self,
+        patch: &history::ParsedPatch,
+        cx: &mut Context<Self>,
+    ) -> history::DiffSelectionHost {
         let activate_view = cx.entity().downgrade();
         let menu_view = cx.entity().downgrade();
         history::DiffSelectionHost {
+            focus: patch.focus_handle(cx).clone(),
             on_activate: Rc::new(move |patch, window, app| {
                 let _ = activate_view.update(app, |view, cx| {
                     view.activate_diff_patch(patch, window, cx);
@@ -2311,7 +2371,14 @@ impl DesktopView {
             prev.selection.clear();
         }
         self.active_diff_patch = Some(Rc::downgrade(patch));
-        self.focus.focus(window, cx);
+        patch.focus_handle(cx).focus(window, cx);
+    }
+
+    fn diff_keys_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+            || self
+                .resolve_active_diff_patch()
+                .is_some_and(|patch| patch.is_focused(window))
     }
 
     fn custom_diff_patch_by_id(&self, tab_id: u64) -> Option<Rc<history::ParsedPatch>> {
@@ -2713,8 +2780,7 @@ impl DesktopView {
                 .dispatch(Action::ShowPanel(Panel::Repositories));
             self.refresh_app_menus(cx);
         }
-        self.history_details
-            .sync_log(&self.workspace, &mut self.log_scroll);
+        self.sync_history_scroll(cx);
         let (selection, job) = self.history_details.update_async(&self.workspace, cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);
@@ -4288,12 +4354,12 @@ impl Render for DesktopView {
                 }
             }))
             .on_action(cx.listener(|view, _: &DiffCopy, window, cx| {
-                if view.overlay.is_none() && view.focus.is_focused(window) {
+                if view.overlay.is_none() && view.diff_keys_focused(window) {
                     view.try_copy_diff_selection(cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &DiffSelectAll, window, cx| {
-                if view.overlay.is_none() && view.focus.is_focused(window) {
+                if view.overlay.is_none() && view.diff_keys_focused(window) {
                     view.try_select_all_diff(cx);
                 }
             }))

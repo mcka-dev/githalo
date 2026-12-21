@@ -2132,7 +2132,7 @@ impl DesktopView {
             let lang_label = ed.language_label();
             let (ln, col) = ed.cursor_line_col();
             let ln = ln + ed.filters.base;
-            let sel_len = ed.selection_char_len();
+            let sel_len = ed.selection_size();
             let eol_label = if ed.uses_crlf() { "CRLF" } else { "LF" };
             let indent_label = format!("{} spaces", ed.indent_spaces());
             let wrap_on = ed.soft_wrap();
@@ -2172,7 +2172,7 @@ impl DesktopView {
                             })),
                     )
                 })
-                .when(sel_len > 0, |bar| {
+                .when_some(sel_len, |bar, sel_len| {
                     bar.child(
                         div()
                             .flex_shrink_0()

@@ -14,7 +14,9 @@ use crate::i18n::CommitTimeFormat;
 use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
 mod file_log;
+mod paging;
 pub use file_log::{FileLogEntry, file_log_at};
+pub use paging::{HistoryMove, HistoryWindow};
 
 pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
@@ -454,7 +456,15 @@ pub fn recent_for_branch(
     limit: usize,
     branch_ref: Option<&str>,
 ) -> Result<Vec<Commit>, String> {
-    let limit = limit.max(1);
+    read_range(root, 0, limit.max(1), branch_ref)
+}
+
+fn read_range(
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    branch_ref: Option<&str>,
+) -> Result<Vec<Commit>, String> {
     let mut cmd = read_command(root);
     cmd.args([
         "log",
@@ -463,19 +473,30 @@ pub fn recent_for_branch(
         "--no-color",
         "-z",
     ])
+    .arg(format!("--skip={skip}"))
     .arg(format!("--max-count={limit}"))
     .arg(COMMIT_LOG_FORMAT);
+    let Some(endpoints) = log_endpoints(root, branch_ref, &mut cmd)? else {
+        return Ok(Vec::new());
+    };
+    read_log(root, cmd, endpoints)
+}
 
-    let mut endpoints = None;
+// None means no matching tips. An empty input means tips are already on the command line.
+fn log_endpoints(
+    root: &Path,
+    branch_ref: Option<&str>,
+    cmd: &mut Command,
+) -> Result<Option<Vec<u8>>, String> {
     let local = branch_ref == Some(LOCAL_HISTORY);
     let branch_ref = branch_ref.filter(|_| !local);
     if let Some(refs) = branch_ref.filter(|s| s.contains('\n')) {
         let verified = resolve_log_refs(root, refs)?;
         if verified.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         cmd.arg("--stdin");
-        endpoints = Some(verified);
+        return Ok(Some(verified));
     } else if let Some(reference) = branch_ref.map(str::trim).filter(|s| !s.is_empty()) {
         if reference.starts_with('-') {
             return Err(tr!(REVISION_INVALID_BRANCH_COMMIT_ID).into());
@@ -493,7 +514,7 @@ pub fn recent_for_branch(
             if verified.status.code() != Some(1) {
                 return Err(crate::git::failure(tr!(GIT_HISTORY_READ_FAILED), &verified));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let oid = std::str::from_utf8(&verified.stdout)
             .map_err(|_| tr!(REVISION_INVALID_BRANCH_COMMIT_ID))?
@@ -525,13 +546,19 @@ pub fn recent_for_branch(
             }
         }
     }
+    cmd.arg("--");
+    Ok(Some(Vec::new()))
+}
+
+fn read_log(root: &Path, mut cmd: Command, endpoints: Vec<u8>) -> Result<Vec<Commit>, String> {
     // Decoration is independent of the verified log endpoint. Neither read runs
     // on the UI thread, and an unavailable decoration must not hide the history.
     let (data, mut refs_by_oid) = std::thread::scope(|scope| {
         let refs = scope.spawn(|| read_commit_refs(root));
-        let data = match endpoints {
-            Some(input) => run_with_stdin(&mut cmd, &input),
-            None => run(cmd.arg("--")),
+        let data = if endpoints.is_empty() {
+            run(&mut cmd)
+        } else {
+            run_with_stdin(&mut cmd, &endpoints)
         };
         (data, refs.join().unwrap_or_default())
     });
@@ -594,6 +621,10 @@ fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
                 Ok(_) => {
                     if let Some(index) = visible.remove(line.trim_end()) {
                         unpushed.push(index);
+                        if visible.is_empty() {
+                            // All requested OIDs were emitted. Avoid walking older local history.
+                            break true;
+                        }
                     }
                     line.clear();
                 }
@@ -603,8 +634,14 @@ fn mark_unpushed(root: &Path, commits: &mut [Commit]) {
                 }
             }
         };
+        // Git for Windows can forward stdout to a grandchild. Close the pipe before
+        // waiting so that a writer blocked on a full pipe can exit as well.
+        drop(reader);
         let status = child.wait();
         let stderr = reader_err.join().unwrap_or_default();
+        if read && visible.is_empty() {
+            return true;
+        }
         match status {
             Ok(status) if status.success() => {
                 crate::git::diagnostics::report(&command, &stderr);

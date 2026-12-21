@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 use githalo::code_style;
 use githalo::history::{
-    MissingCommitParent, format_commit_detail_time, format_commit_exact_datetime,
+    HistoryMove, MissingCommitParent, format_commit_detail_time, format_commit_exact_datetime,
     format_commit_time,
 };
 use githalo::i18n::{
@@ -40,13 +40,16 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
-use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
+use super::{
+    ListPageDown, ListPageUp, LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext,
+    LogSelectPrev,
+};
 
 mod compact;
 mod list;
 mod message;
 mod preview;
-pub(super) use list::LogHost;
+pub(super) use list::{LogHost, preserve_top};
 
 pub(super) fn missing_parent_panel<V: 'static>(
     parent: &MissingCommitParent,
@@ -750,7 +753,78 @@ impl DesktopView {
     }
 
     pub(super) fn log_has_worktree(&self, cx: &App) -> bool {
-        self.repo_view_panel() == super::Panel::Repositories && self.log_shows_checkout(cx)
+        self.workspace.history_window.start == 0
+            && self.repo_view_panel() == super::Panel::Repositories
+            && self.log_shows_checkout(cx)
+    }
+
+    pub(super) fn sync_history_scroll(&mut self, cx: &mut Context<Self>) {
+        let shift = self.workspace.history_scroll.take();
+        let old_compact = self
+            .history_details
+            .log_cache
+            .get_mut()
+            .compact
+            .as_ref()
+            .map(|c| c.visible());
+        self.history_details
+            .sync_log(&self.workspace, &mut self.log_scroll);
+        let Some((direction, start, len)) = shift else {
+            return;
+        };
+        match direction {
+            HistoryMove::First => {
+                if self.log_has_worktree(cx) {
+                    self.select_log_worktree(cx);
+                } else {
+                    self.log_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+            }
+            HistoryMove::Last => {
+                if self.log_worktree_selected() {
+                    self.show_repo_view(super::Panel::Repositories, cx);
+                }
+                let count =
+                    self.visible_commit_indices(cx).len() + usize::from(self.log_has_worktree(cx));
+                self.log_scroll
+                    .scroll_to_item(count.saturating_sub(1), ScrollStrategy::Nearest);
+            }
+            HistoryMove::Older | HistoryMove::Newer => {
+                if !self.history_search().read(cx).text().trim().is_empty() {
+                    return;
+                }
+                let old_offset = usize::from(
+                    start == 0
+                        && self.repo_view_panel() == super::Panel::Repositories
+                        && self.log_shows_checkout(cx),
+                );
+                let top = self
+                    .log_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .logical_scroll_top()
+                    .0;
+                let old_row = top.saturating_sub(old_offset);
+                let source = old_compact
+                    .as_ref()
+                    .and_then(|v| v.get(old_row))
+                    .copied()
+                    .unwrap_or(old_row);
+                let new_source =
+                    (start + source).saturating_sub(self.workspace.history_window.start);
+                let visible = self.visible_commit_indices(cx);
+                let new_row = visible.partition_point(|i| *i < new_source);
+                let old_count = old_compact.as_ref().map_or(len, |v| v.len()) + old_offset;
+                if top >= old_offset {
+                    preserve_top(
+                        &self.log_scroll,
+                        old_count,
+                        new_row + usize::from(self.log_has_worktree(cx)),
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn select_log_worktree(&mut self, cx: &mut Context<Self>) {
@@ -791,6 +865,7 @@ impl DesktopView {
         let start = self
             .workspace
             .commit_position(anchor)
+            .filter(|_| !self.log_worktree_selected())
             .filter(|index| visible.binary_search(index).is_ok())
             .or(fallback)?;
         let oids = visible_commit_range(visible, start, target)
@@ -800,7 +875,7 @@ impl DesktopView {
         Some(Action::SelectCommits {
             oids,
             primary: Some(primary.clone()),
-            anchor: Some(anchor.clone()),
+            anchor: Some(self.workspace.commits[start].oid.clone()),
         })
     }
 
@@ -885,10 +960,53 @@ impl DesktopView {
             self.select_log_worktree(cx);
             return;
         };
+        self.select_graph_position(&visible, next_pos, cur_pos, extend, cx);
+    }
+
+    fn jump_log_edge(&mut self, edge: &super::LogEdge, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let direction = if edge.end {
+            HistoryMove::Last
+        } else {
+            HistoryMove::First
+        };
+        if !edge.extend
+            && self.history_search().read(cx).text().trim().is_empty()
+            && self.workspace.history_window.can_move(direction)
+            && self.active_git_ready()
+        {
+            self.workspace.page_history(direction);
+            cx.notify();
+            return;
+        }
+        self.workspace.cancel_history_page();
+        // Working Tree is a navigation target, but cannot be part of a commit range.
+        if !edge.end && !edge.extend && self.log_has_worktree(cx) {
+            self.select_log_worktree(cx);
+            return;
+        }
+        let visible = self.visible_commit_indices(cx);
+        if let Some(pos) = edge.position(visible.len()) {
+            let current = self.commit_match_position(&visible).unwrap_or(0);
+            self.select_graph_position(&visible, pos, Some(current), edge.extend, cx);
+        }
+    }
+
+    fn select_graph_position(
+        &mut self,
+        visible: &[usize],
+        next_pos: usize,
+        cur_pos: Option<usize>,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let has_worktree = self.log_has_worktree(cx);
         let target = visible[next_pos];
         let action = if extend {
             let fallback = visible[cur_pos.unwrap_or(next_pos)];
-            self.commit_range_action(&visible, target, Some(fallback))
+            self.commit_range_action(visible, target, Some(fallback))
         } else {
             None
         };
@@ -1049,14 +1167,20 @@ impl DesktopView {
         } else {
             self.workspace.selected_commits.len()
         };
-        let can_load_more = commits.len() >= self.workspace.history_limit;
+        let can_load_more = self.workspace.history_window.more;
 
         let total = commits.len();
         let meta = match (filtered, selected_count > 1) {
             _ if total == 0 && self.workspace.history_loading => tr!(LOG_HISTORY).to_owned(),
+            _ if self.workspace.history_loading => tr!(COMMON_LOADING_ACTION).to_owned(),
             (_, true) => tr_format!(LogSelectedLoaded, selected_count, total),
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
             (false, _) if count < total => tr_format!(LogCompactCount, count, total),
+            (false, _)
+                if let Some(range) = history_range(&self.workspace.history_window, total) =>
+            {
+                range
+            }
             (_, _) => tr_format!(LogCommitsLoaded, total),
         };
         div()
@@ -1083,7 +1207,7 @@ impl DesktopView {
                         "load-more-history",
                         tr!(LOG_LOAD_EARLIER),
                         false,
-                        self.active_git_ready(),
+                        self.active_git_ready() && !self.workspace.history_loading,
                     )
                     .when(self.active_git_ready(), |b| {
                         b.on_click(cx.listener(|view, _, _, cx| {
@@ -1243,6 +1367,9 @@ impl DesktopView {
                 }
             }))
             .track_focus(&self.log_focus)
+            .on_action(
+                cx.listener(|view, edge: &super::LogEdge, _, cx| view.jump_log_edge(edge, cx)),
+            )
             .on_action(cx.listener(|view, _: &super::LogExpand, _, cx| {
                 view.change_run(None, Some(true), cx)
             }))
@@ -1254,6 +1381,20 @@ impl DesktopView {
             }))
             .on_action(cx.listener(|view, _: &LogSelectNext, _, cx| {
                 view.move_commit_selection(1, false, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ListPageUp, window, cx| {
+                if view.overlay.is_none() {
+                    view.move_commit_selection(
+                        log_page(&view.log_scroll, window, false),
+                        false,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ListPageDown, window, cx| {
+                if view.overlay.is_none() {
+                    view.move_commit_selection(log_page(&view.log_scroll, window, true), false, cx);
+                }
             }))
             .on_action(cx.listener(|view, _: &LogExtendPrev, _, cx| {
                 view.move_commit_selection(-1, true, cx);
@@ -3128,6 +3269,7 @@ impl DesktopView {
                         },
                     ) as ExpandOmittedFn
                 });
+            let host = Some(self.diff_selection_host(&patch, cx));
             if !side_by_side {
                 let gutter = if place == DiffPlace::Inline && narrow_preview(width) {
                     UnifiedGutter::Compact
@@ -3141,7 +3283,7 @@ impl DesktopView {
                     gutter,
                     None,
                     on_expand_omitted,
-                    Some(self.diff_selection_host(cx)),
+                    host,
                 );
             }
             let (left_label, right_label) = self.commit_diff_column_labels(Some(path));
@@ -3154,7 +3296,7 @@ impl DesktopView {
                 &right_label,
                 None,
                 on_expand_omitted,
-                Some(self.diff_selection_host(cx)),
+                host,
             )
         } else if self.workspace.diff_loading {
             empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
@@ -3789,16 +3931,37 @@ fn filter_includes_worktree(filter: Option<&str>, branch: Option<&str>) -> bool 
     })
 }
 
+pub(super) fn log_page(
+    scroll: &gpui::UniformListScrollHandle,
+    window: &mut Window,
+    forward: bool,
+) -> isize {
+    super::scrollbar::scroll_page(
+        scroll,
+        f32::from(window.rem_size()) * LOG_ROW_REMS,
+        forward,
+        window,
+    )
+}
+
 pub(super) fn next_log_commit(
     current: Option<usize>,
     count: usize,
     delta: isize,
     allow_worktree: bool,
 ) -> Option<usize> {
-    if count == 0 || (allow_worktree && delta < 0 && current.unwrap_or(0) == 0) {
+    if count == 0 {
         return None;
     }
-    Some(current.map_or(0, |pos| pos.saturating_add_signed(delta).min(count - 1)))
+    if current.is_none() && !allow_worktree {
+        return Some(0);
+    }
+    // The working tree occupies visual row zero only in the main, unfiltered graph.
+    let offset = usize::from(allow_worktree);
+    let row = current.map_or(0, |pos| pos + offset);
+    row.saturating_add_signed(delta)
+        .min(count - 1 + offset)
+        .checked_sub(offset)
 }
 
 fn log_entry() -> Div {
@@ -3829,6 +3992,18 @@ fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitT
 }
 
 pub(super) const LOG_ROW_REMS: f32 = 2.125;
+
+pub(super) fn history_range(
+    window: &githalo::history::HistoryWindow,
+    count: usize,
+) -> Option<String> {
+    let total = window.total().filter(|&n| n > count)?;
+    Some(format!(
+        "{}–{} / {total}",
+        window.start + 1,
+        window.start + count
+    ))
+}
 
 pub(super) struct OpenHiddenRefs {
     pub(super) source: usize,
@@ -5702,6 +5877,7 @@ type DiffContextMenuFn = Rc<
 /// 连接 `ParsedPatch` 选区交互与外层视图焦点、剪贴板和右键菜单的回调句柄。
 #[derive(Clone)]
 pub(super) struct DiffSelectionHost {
+    pub(super) focus: gpui::FocusHandle,
     pub(super) on_activate: DiffActivateFn,
     pub(super) on_context_menu: DiffContextMenuFn,
 }
@@ -6328,6 +6504,7 @@ impl PatchData {
         });
         (
             ParsedPatch {
+                focus: Default::default(),
                 lines,
                 longest,
                 unified_block_starts,
@@ -6425,6 +6602,7 @@ impl PatchLoader {
 }
 
 pub(super) struct ParsedPatch {
+    focus: std::cell::OnceCell<gpui::FocusHandle>,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
     /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
@@ -6452,6 +6630,16 @@ pub(super) struct ParsedPatch {
 }
 
 impl ParsedPatch {
+    pub(super) fn focus_handle(&self, cx: &mut App) -> &gpui::FocusHandle {
+        self.focus.get_or_init(|| cx.focus_handle())
+    }
+
+    pub(super) fn is_focused(&self, window: &Window) -> bool {
+        self.focus
+            .get()
+            .is_some_and(|handle| handle.is_focused(window))
+    }
+
     /// 根据新文件 1-based 行号定位 `uniform_list` 中对应的行索引（找不到更大/相等行号时回退末行）。
     pub(super) fn row_for_new_line(
         &self,
@@ -7826,6 +8014,31 @@ pub(super) fn diff_overview_ruler(
     )
 }
 
+pub(super) fn with_diff_paging<T: gpui::InteractiveElement>(
+    pane: T,
+    focus: &gpui::FocusHandle,
+    scroll: &gpui::UniformListScrollHandle,
+) -> T {
+    let up = scroll.clone();
+    let down = scroll.clone();
+    pane.track_focus(focus)
+        .key_context("DiffList")
+        .on_action(move |_: &ListPageUp, window, _| {
+            scroll_diff_page(&up, false, window);
+        })
+        .on_action(move |_: &ListPageDown, window, _| {
+            scroll_diff_page(&down, true, window);
+        })
+}
+
+pub(super) fn scroll_diff_page(
+    scroll: &gpui::UniformListScrollHandle,
+    forward: bool,
+    window: &mut Window,
+) {
+    super::scrollbar::scroll_page(scroll, code_style::row_height_px(), forward, window);
+}
+
 /// 为虚拟化 Diff 列表接入鼠标划选（含分侧隔离、双击选词、三击选行、Shift 扩展、边缘自动滚屏及右键复制菜单）。
 pub(super) fn attach_diff_selection_handlers(
     list_wrap: Div,
@@ -7837,7 +8050,12 @@ pub(super) fn attach_diff_selection_handlers(
     let begin_sel = patch.selection.clone();
     let event_patch = patch;
     let event_scroll = scroll;
-    div()
+    let container = if let Some(host) = &host {
+        with_diff_paging(div(), &host.focus, &event_scroll)
+    } else {
+        div()
+    };
+    container
         .relative()
         .flex_1()
         .min_h_0()
@@ -7871,12 +8089,12 @@ pub(super) fn attach_diff_selection_handlers(
                         }
                         match event.button {
                             MouseButton::Left => {
+                                if let Some(h) = &down_host {
+                                    (h.on_activate)(&down_patch, window, cx);
+                                }
                                 if let Some((side, pos)) =
                                     down_patch.selection.hit_test(event.position, None)
                                 {
-                                    if let Some(h) = &down_host {
-                                        (h.on_activate)(&down_patch, window, cx);
-                                    }
                                     down_patch.selection.apply_mouse_down(
                                         &down_patch,
                                         side,
@@ -9722,6 +9940,25 @@ mod tests {
         assert_eq!(visible_commit_range(&visible, 4, 4), &[4]);
         assert_eq!(visible_commit_range(&visible, 1, 5), &[2, 4]);
         assert!(visible_commit_range(&[], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn graph_pages_count_only_visible_rows_and_include_the_optional_worktree() {
+        let visible = [0, 3, 5, 6, 12, 16, 22, 23, 24, 30];
+        let next = |pos, delta, tree| next_log_commit(pos, visible.len(), delta, tree);
+        assert_eq!(next(None, 4, true), Some(3));
+        assert_eq!(next(Some(3), -4, true), None);
+        assert_eq!(next(Some(1), -4, true), None);
+        assert_eq!(next(Some(4), -4, true), Some(0));
+        for tree in [false, true] {
+            let down = next(Some(2), 4, tree);
+            assert_eq!(down.map(|i| visible[i]), Some(22));
+            assert_eq!(next(down, -4, tree), Some(2));
+            assert_eq!(next(down, 4, tree), Some(9));
+            assert_eq!(next(Some(9), 4, tree), Some(9));
+        }
+        assert_eq!(next(Some(2), -4, false), Some(0));
+        assert_eq!(next_log_commit(None, 0, 5, false), None);
     }
 
     #[test]

@@ -676,6 +676,7 @@ pub(super) struct DailyUi {
     pub(super) compact_composer_open: bool,
     pub(super) draft_drag: Option<(Pixels, Pixels)>,
     pub(super) review_patch: Option<(u64, Rc<ParsedPatch>)>,
+    pub(super) review_scroll: UniformListScrollHandle,
 }
 
 impl DailyUi {
@@ -746,6 +747,7 @@ impl Default for DailyUi {
             compact_composer_open: false,
             draft_drag: None,
             review_patch: None,
+            review_scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -1154,6 +1156,7 @@ impl DesktopView {
             (None, None) => false,
         };
         if review_stale {
+            self.daily_ui.review_scroll = UniformListScrollHandle::new();
             self.daily_ui.review_patch = review.cloned().and_then(|review| match &review.kind {
                 ReviewKind::Commit { preview, .. } => {
                     let data = self.daily_ui.review_loader.prepare(
@@ -5310,8 +5313,8 @@ impl DesktopView {
             let ruler_scroll = self.daily_ui.patch_scroll.clone();
             let sel_patch = patch.patch.clone();
             let sel_scroll = self.daily_ui.patch_scroll.clone();
-            let selection_host =
-                (!self.workspace.daily.diff_loading).then(|| self.diff_selection_host(cx));
+            let selection_host = (!self.workspace.daily.diff_loading)
+                .then(|| self.diff_selection_host(&patch.patch, cx));
             let h_scroll = patch.patch.h_scroll.clone();
             let center_w = block_actions
                 .as_ref()
@@ -5416,8 +5419,8 @@ impl DesktopView {
         let ruler_scroll = self.daily_ui.patch_scroll.clone();
         let sel_patch = patch.patch.clone();
         let sel_scroll = self.daily_ui.patch_scroll.clone();
-        let selection_host =
-            (!self.workspace.daily.diff_loading).then(|| self.diff_selection_host(cx));
+        let selection_host = (!self.workspace.daily.diff_loading)
+            .then(|| self.diff_selection_host(&patch.patch, cx));
         let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
             uniform_list(
                 "working-patch-lines",

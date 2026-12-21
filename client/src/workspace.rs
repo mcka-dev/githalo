@@ -458,6 +458,10 @@ pub struct Workspace {
     details_ready: bool,
     pub branch_filter: Option<String>,
     pub history_limit: usize,
+    pub history_window: crate::history::HistoryWindow,
+    pub history_page_failed: bool,
+    history_move: Option<crate::history::HistoryMove>,
+    pub history_scroll: Option<(crate::history::HistoryMove, usize, usize)>,
     pub selected_commit: Option<String>,
     pub selected_commits: Vec<String>,
     pub selection_anchor: Option<String>,
@@ -582,6 +586,10 @@ impl Workspace {
                 details_ready: false,
                 branch_filter: Some("HEAD".to_owned()),
                 history_limit: crate::history::RECENT_LIMIT,
+                history_window: Default::default(),
+                history_page_failed: false,
+                history_move: None,
+                history_scroll: None,
                 selected_commit: None,
                 selected_commits: vec![],
                 selection_anchor: None,
@@ -1375,10 +1383,7 @@ impl Workspace {
             }
             Action::SetShowChangesToParents(show) => self.set_show_changes_to_parents(show),
             Action::LoadMoreHistory => {
-                self.history_limit = self
-                    .history_limit
-                    .saturating_add(crate::history::RECENT_LIMIT);
-                self.load_history();
+                self.page_history(crate::history::HistoryMove::Older);
             }
             Action::SelectFile(path) => self.select_file(&path),
             Action::SelectParentFile { parent_oid, path } => {

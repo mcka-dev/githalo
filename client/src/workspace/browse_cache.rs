@@ -7,6 +7,7 @@ pub(super) type CommitIndex = HashMap<String, usize>;
 
 #[derive(Clone)]
 pub(super) struct Page {
+    pub window: crate::history::HistoryWindow,
     pub commits: Arc<Vec<Commit>>,
     pub index: Arc<CommitIndex>,
     pub selected: Option<String>,
@@ -43,6 +44,7 @@ impl Page {
                 .sum::<usize>()
                 <= 1024 * 1024;
         Self {
+            window: Default::default(),
             commits: Arc::new(commits),
             index: Arc::new(index),
             selected: None,
@@ -195,7 +197,7 @@ impl BrowseCache {
     pub fn store_page(&mut self, target: WorktreeTarget, filter: Option<String>, page: &Page) {
         let target = (target, filter);
         self.pages.take(&target);
-        if page.cacheable {
+        if page.cacheable && page.window.start == 0 {
             self.pages.put(target, page.clone());
         }
     }

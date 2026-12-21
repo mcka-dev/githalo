@@ -608,6 +608,7 @@ impl DesktopView {
                     });
                 },
             );
+            let host = Some(self.diff_selection_host(&patch, cx));
             render_patch_view_with_options(
                 "shelf-patch-lines",
                 patch,
@@ -617,7 +618,7 @@ impl DesktopView {
                 tr!(SHELF_PANEL_SHELVED),
                 None,
                 Some(on_expand_omitted),
-                Some(self.diff_selection_host(cx)),
+                host,
             )
         } else {
             empty(tr!(SHELF_PANEL_SELECT_SHELF_FILE_PREVIEW_ITS_DIFF)).into_any_element()
@@ -940,6 +941,7 @@ impl DesktopView {
         } else if state.diff_loading || self.shelf_ui.patch_loader.pending() {
             empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
+            let host = Some(self.diff_selection_host(&patch, cx));
             render_patch_view_with_options(
                 "fullscreen-shelf-patch-lines",
                 patch,
@@ -949,7 +951,7 @@ impl DesktopView {
                 tr!(SHELF_PANEL_SHELVED),
                 None,
                 None,
-                Some(self.diff_selection_host(cx)),
+                host,
             )
         } else {
             empty(tr!(SHELF_PANEL_SELECT_SHELF_FILE_PREVIEW_ITS_DIFF)).into_any_element()

@@ -29,7 +29,7 @@ impl EditMenuHost for CodeEditor {
 
     fn edit_command_enabled(&self, command: EditCommand) -> bool {
         let editable = !self.read_only && self.marked.is_none();
-        let selected = !self.selection().is_empty();
+        let selected = !self.selection().is_empty() || self.pager.has_hidden_anchor();
         match command {
             EditCommand::Undo => editable && !self.undo_stack.is_empty(),
             EditCommand::Redo => editable && !self.redo_stack.is_empty(),
@@ -59,6 +59,7 @@ impl EditMenuHost for CodeEditor {
             }
             EditCommand::Delete => self.delete(true, window, cx),
             EditCommand::SelectAll => {
+                self.pager.reset_selection();
                 self.anchor = 0;
                 self.move_caret(self.text.len(), true, true, window, cx);
             }

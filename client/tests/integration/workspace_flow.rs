@@ -560,6 +560,56 @@ fn branch_filter_selects_tip_once_without_switching_or_staging() {
 }
 
 #[test]
+fn history_scroll_extends_the_first_page_and_branch_change_cancels_end() {
+    use githalo::history::HistoryMove;
+    let directory = tempdir().unwrap();
+    let repo = directory.path().join("history");
+    git(directory.path(), &["init", "-b", "main", "history"]);
+    let mut import = git_command(&repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for i in 0..239 {
+        writeln!(input, "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 3\n{i:03}\n", 1700000000 + i).unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    git(&repo, &["branch", "short", "HEAD~230"]);
+    let mut h = Harness::open(&directory.path().join("workspace.sqlite3"));
+    h.add_repo(&repo.canonicalize().unwrap(), None);
+    h.wait("load first 200 commits", settled);
+    assert_eq!(h.workspace.commits.len(), 200);
+    h.workspace.page_history(HistoryMove::Last);
+    assert!(h.workspace.history_loading);
+    h.workspace
+        .dispatch(Action::SetBranchFilter(Some("refs/heads/short".into())));
+    h.wait("load selected branch", settled);
+    assert_eq!(h.workspace.commits.len(), 9);
+    assert_eq!(
+        h.workspace.selected_commit.as_ref(),
+        Some(&h.workspace.commits[0].oid)
+    );
+    assert!(!h.workspace.history_window.more);
+    h.workspace
+        .dispatch(Action::SetBranchFilter(Some("refs/heads/main".into())));
+    h.wait("return to main", settled);
+    let selection = h.workspace.commits[190].oid.clone();
+    h.workspace
+        .dispatch(Action::SelectCommit(selection.clone()));
+    h.workspace.dispatch(Action::LoadMoreHistory);
+    h.workspace.dispatch(Action::LoadMoreHistory);
+    h.wait("append remaining commits", settled);
+    assert_eq!(h.workspace.selected_commit, Some(selection));
+    assert_eq!(h.workspace.commits.len(), 239);
+    assert_eq!(h.workspace.commits[238].subject, "000");
+    assert!(!h.workspace.history_window.more);
+    h.workspace.dispatch(Action::LoadMoreHistory);
+    assert!(!h.workspace.history_loading);
+}
+
+#[test]
 fn pending_history_reads_cannot_replace_a_later_cached_selection() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

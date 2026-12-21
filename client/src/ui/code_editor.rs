@@ -28,6 +28,8 @@ mod edit_menu;
 pub(super) mod filters;
 mod paging;
 use githalo::project_files::filters::{Flags, SearchFilter};
+#[cfg(all(test, windows))]
+mod native_paging;
 mod wrap;
 
 actions!(
@@ -53,8 +55,12 @@ actions!(
         SelectLineEnd,
         DocStart,
         DocEnd,
+        SelectDocStart,
+        SelectDocEnd,
         PageUp,
         PageDown,
+        SelectPageUp,
+        SelectPageDown,
         Newline,
         Indent,
         Outdent,
@@ -72,6 +78,10 @@ actions!(
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings());
+}
+
+fn bindings() -> impl IntoIterator<Item = KeyBinding> {
     const CTX: Option<&str> = Some("CodeEditor");
     const EDITING: Option<&str> = Some("CodeEditor && !EditMenuOpen");
     let (
@@ -85,6 +95,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         sel_line_end,
         doc_start,
         doc_end,
+        sel_doc_start,
+        sel_doc_end,
         open_replace,
     ) = if cfg!(target_os = "macos") {
         (
@@ -98,6 +110,8 @@ pub(super) fn bind_keys(cx: &mut App) {
             "cmd-shift-right",
             "cmd-up",
             "cmd-down",
+            "cmd-shift-up",
+            "cmd-shift-down",
             "alt-cmd-f",
         )
     } else {
@@ -112,10 +126,12 @@ pub(super) fn bind_keys(cx: &mut App) {
             "shift-end",
             "ctrl-home",
             "ctrl-end",
+            "ctrl-shift-home",
+            "ctrl-shift-end",
             "ctrl-h",
         )
     };
-    cx.bind_keys([
+    [
         KeyBinding::new("backspace", Backspace, CTX),
         KeyBinding::new("delete", DeleteForward, CTX),
         KeyBinding::new("left", Left, CTX),
@@ -140,8 +156,12 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-end", SelectLineEnd, CTX),
         KeyBinding::new(doc_start, DocStart, CTX),
         KeyBinding::new(doc_end, DocEnd, CTX),
-        KeyBinding::new("pageup", PageUp, CTX),
-        KeyBinding::new("pagedown", PageDown, CTX),
+        KeyBinding::new(sel_doc_start, SelectDocStart, EDITING),
+        KeyBinding::new(sel_doc_end, SelectDocEnd, EDITING),
+        KeyBinding::new("pageup", PageUp, EDITING),
+        KeyBinding::new("pagedown", PageDown, EDITING),
+        KeyBinding::new("shift-pageup", SelectPageUp, EDITING),
+        KeyBinding::new("shift-pagedown", SelectPageDown, EDITING),
         KeyBinding::new("enter", Newline, EDITING),
         KeyBinding::new("tab", Indent, EDITING),
         KeyBinding::new("shift-tab", Outdent, EDITING),
@@ -156,7 +176,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary_keystroke!("f"), OpenFind, CTX),
         KeyBinding::new(open_replace, OpenReplace, CTX),
         KeyBinding::new(primary_keystroke!("g"), OpenGotoLine, CTX),
-    ]);
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -234,7 +254,24 @@ struct RenderedLine {
     blame_label: Option<(String, String)>,
 }
 
+struct PageMotion {
+    index: usize,
+    row: usize,
+    delta: isize,
+    x: Pixels,
+    format: LineFormat,
+}
+
+#[derive(Clone)]
+struct LineFormat {
+    font: Font,
+    size: Pixels,
+    wrap_width: Option<Pixels>,
+}
+
 struct EditorLayout {
+    text_version: u64,
+    format: LineFormat,
     bounds: Bounds<Pixels>,
     blame_width: Pixels,
     gutter_width: Pixels,
@@ -579,18 +616,17 @@ impl CodeEditor {
         (line_idx + 1, col)
     }
 
-    pub(super) fn selection_char_len(&self) -> usize {
-        let sel = self.selection();
-        if sel.is_empty() {
-            0
-        } else {
-            self.text[sel].chars().count()
+    pub(super) fn selection_size(&self) -> Option<String> {
+        if let Some(bytes) = self.selection_bytes() {
+            return Some(super::file_viewer::format_bytes(bytes));
         }
+        let chars = self.pager.hidden_chars() + self.selected_text().chars().count();
+        (chars != 0).then(|| chars.to_string())
     }
 
     pub(super) fn selected_text_single_line(&self) -> Option<String> {
         let sel = self.selection();
-        if sel.is_empty() {
+        if sel.is_empty() || self.pager.has_hidden_anchor() {
             return None;
         }
         let s = &self.text[sel];
@@ -735,6 +771,7 @@ impl CodeEditor {
             .saturating_sub(1)
             .min(self.line_starts.len().saturating_sub(1));
         let byte_offset = self.line_starts[line_idx];
+        self.pager.reset_selection();
         self.anchor = byte_offset;
         self.caret = byte_offset;
         self.preferred_x = None;
@@ -847,6 +884,7 @@ impl CodeEditor {
         let Some(range) = self.find_matches.get(self.active_match).cloned() else {
             return;
         };
+        self.pager.reset_selection();
         self.anchor = range.start;
         self.caret = range.end;
         self.preferred_x = None;
@@ -1496,7 +1534,9 @@ impl CodeEditor {
     ) {
         self.edit_menu = None;
         let target = target.min(self.text.len());
+        self.pager.cancel_extension();
         if !extend {
+            self.pager.reset_selection();
             self.anchor = target;
         }
         self.caret = target;
@@ -1587,6 +1627,110 @@ impl CodeEditor {
                         .map_or(target_text.len(), |(i, _)| i)
             });
         self.move_caret(target_byte, extend, false, window, cx);
+    }
+
+    fn move_page(&mut self, forward: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        if !extend {
+            self.pager.cancel_extension();
+        }
+        let Some(layout) = &self.layout else { return };
+        let height = line_height_px();
+        let delta =
+            super::scrollbar::page_rows(f32::from(layout.bounds.size.height), height, forward);
+        if extend && self.pager.queue_extension(delta) {
+            return;
+        }
+        let index = self.line_index_at(self.caret);
+        let line_h = px(height);
+        let origin = if let Some(line) = self.page_line(index) {
+            line.shaped
+                .position_for_index(self.caret.saturating_sub(line.byte_start), line_h)
+        } else {
+            self.shape_editor_line(index, true, &layout.format, window)
+                .and_then(|(line, start, _)| {
+                    line.position_for_index(self.caret.saturating_sub(start), line_h)
+                })
+        }
+        .unwrap_or_default();
+        let motion = PageMotion {
+            index,
+            row: (f32::from(origin.y) / height).round() as usize,
+            delta,
+            x: self.preferred_x.unwrap_or(origin.x),
+            format: layout.format.clone(),
+        };
+        self.move_page_rows(motion, extend, window, cx);
+    }
+
+    fn page_line(&self, index: usize) -> Option<&RenderedLine> {
+        // Edits can reach the input handler before the next paint.
+        let layout = self
+            .layout
+            .as_ref()
+            .filter(|l| l.text_version == self.text_version)?;
+        layout
+            .visible_lines
+            .iter()
+            .find(|line| line.line_idx == index)
+    }
+
+    fn move_page_rows(
+        &mut self,
+        motion: PageMotion,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let height = line_height_px();
+        let line_h = px(height);
+        let shape = |index| self.shape_editor_line(index, true, &motion.format, window);
+        let (index, row, remaining) = visual_page_target(
+            motion.index,
+            motion.row,
+            motion.delta,
+            self.line_starts.len(),
+            |index| {
+                if !self.soft_wrap {
+                    return 1;
+                }
+                let h = self
+                    .page_line(index)
+                    .map(|line| line.height)
+                    .or_else(|| shape(index).map(|(line, _, _)| line.size(line_h).height))
+                    .unwrap_or(line_h);
+                (f32::from(h) / height).round() as usize
+            },
+        );
+        if remaining != 0 && extend && self.can_extend_page(remaining > 0) {
+            self.extend_page(motion, remaining, window, cx);
+            return;
+        }
+        let target = if remaining != 0 && (index, row) == (motion.index, motion.row) {
+            if !extend && self.adjacent_page(remaining > 0, window, cx) {
+                return;
+            }
+            if remaining > 0 { self.text.len() } else { 0 }
+        } else {
+            let hit = |line: &WrappedLine, start: usize| {
+                let y = line_h * (row as f32 + 0.5);
+                start
+                    + line
+                        .closest_index_for_position(point(motion.x, y), line_h)
+                        .unwrap_or_else(|i| i)
+            };
+            if let Some(line) = self.page_line(index) {
+                hit(&line.shaped, line.byte_start)
+            } else {
+                shape(index).map_or(self.line_starts[index], |(line, start, _)| {
+                    hit(&line, start)
+                })
+            }
+        };
+        self.preferred_x = Some(motion.x);
+        if self.layout.is_some() {
+            self.scroll_y = (self.scroll_y + line_h * motion.delta as f32).max(px(0.));
+        }
+        self.move_caret(target, extend, false, window, cx);
     }
 
     fn move_line_edge(&mut self, end: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -1689,7 +1833,10 @@ impl CodeEditor {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn copy(&self, cx: &App) {
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.copy_paged_selection(cx) {
+            return;
+        }
         let sel = self.selection();
         if !sel.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.text[sel].to_owned()));
@@ -1749,6 +1896,7 @@ impl CodeEditor {
         } else {
             self.text.len()
         };
+        self.pager.reset_selection();
         self.anchor = start;
         self.caret = end;
         self.preferred_x = None;
@@ -2064,6 +2212,43 @@ impl CodeEditor {
         Some((caret, anchor))
     }
 
+    fn shape_editor_line(
+        &self,
+        index: usize,
+        focused: bool,
+        format: &LineFormat,
+        window: &Window,
+    ) -> Option<(WrappedLine, usize, Option<u32>)> {
+        let range = self.line_byte_range(index);
+        let line = &self.text[range.clone()];
+        let (start, filter) = self.filters.line_style(line);
+        let text = clamp_shaped_line(&line[start..]);
+        let runs = self.build_line_runs(
+            index,
+            text,
+            range.start + start,
+            focused,
+            &format.font,
+            filter,
+        );
+        let shaped = window
+            .text_system()
+            .shape_text(
+                SharedString::new(text),
+                format.size,
+                &runs,
+                format.wrap_width,
+                None,
+            )
+            .ok()?
+            .pop()?;
+        Some((
+            shaped,
+            range.start + start,
+            filter.map(|(_, c)| c.background),
+        ))
+    }
+
     fn compute_layout(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -2133,32 +2318,13 @@ impl CodeEditor {
         self.scroll_y = self.scroll_y.clamp(px(0.), max_scroll_y);
 
         let style = window.text_style();
-        let base_font = style.font();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let shape_line = |editor: &Self, index| {
-            let range = editor.line_byte_range(index);
-            let line = &editor.text[range.clone()];
-            let (start, filter) = editor.filters.line_style(line);
-            let text = clamp_shaped_line(&line[start..]);
-            let runs = editor.build_line_runs(
-                index,
-                text,
-                range.start + start,
-                focused,
-                &base_font,
-                filter,
-            );
-            let shaped = window
-                .text_system()
-                .shape_text(SharedString::new(text), font_size, &runs, wrap_width, None)
-                .ok()?
-                .pop()?;
-            Some((
-                shaped,
-                range.start + start,
-                filter.map(|(_, c)| c.background),
-            ))
+        let format = LineFormat {
+            font: style.font(),
+            size: style.font_size.to_pixels(window.rem_size()),
+            wrap_width,
         };
+        let shape_line =
+            |editor: &Self, index| editor.shape_editor_line(index, focused, &format, window);
 
         // Measure with the same styled lines we paint, including any font changes.
         let mut wrapped = None;
@@ -2330,6 +2496,8 @@ impl CodeEditor {
         };
 
         EditorLayout {
+            text_version: self.text_version,
+            format,
             bounds,
             blame_width,
             gutter_width,
@@ -2480,6 +2648,7 @@ impl CodeEditor {
                 } else if event.click_count == 2 {
                     self.dragging = false;
                     let range = self.word_range_at(byte_offset);
+                    self.pager.reset_selection();
                     self.anchor = range.start;
                     self.move_caret(range.end, true, true, window, cx);
                 } else {
@@ -2758,6 +2927,7 @@ impl EntityInputHandler for CodeEditor {
         cx: &mut Context<Self>,
     ) {
         let bytes = self.byte_range(range);
+        self.pager.reset_selection();
         self.anchor = bytes.start;
         self.move_caret(bytes.end, true, true, window, cx);
     }
@@ -3376,11 +3546,15 @@ impl Render for CodeEditor {
             .on_action(cx.listener(|ed, _: &DocStart, w, cx| ed.document_edge(false, w, cx)))
             .on_action(cx.listener(|ed, _: &DocEnd, w, cx| ed.document_edge(true, w, cx)))
             .on_action(
-                cx.listener(|ed, _: &PageUp, w, cx| ed.move_vertical_lines(-20, false, w, cx)),
+                cx.listener(|ed, _: &SelectDocStart, w, cx| ed.select_document_edge(false, w, cx)),
             )
             .on_action(
-                cx.listener(|ed, _: &PageDown, w, cx| ed.move_vertical_lines(20, false, w, cx)),
+                cx.listener(|ed, _: &SelectDocEnd, w, cx| ed.select_document_edge(true, w, cx)),
             )
+            .on_action(cx.listener(|ed, _: &PageUp, w, cx| ed.move_page(false, false, w, cx)))
+            .on_action(cx.listener(|ed, _: &PageDown, w, cx| ed.move_page(true, false, w, cx)))
+            .on_action(cx.listener(|ed, _: &SelectPageUp, w, cx| ed.move_page(false, true, w, cx)))
+            .on_action(cx.listener(|ed, _: &SelectPageDown, w, cx| ed.move_page(true, true, w, cx)))
             .on_action(cx.listener(|ed, _: &Newline, w, cx| ed.insert_newline_with_indent(w, cx)))
             .on_action(cx.listener(|ed, _: &Indent, w, cx| ed.indent_selection(false, w, cx)))
             .on_action(cx.listener(|ed, _: &Outdent, w, cx| ed.indent_selection(true, w, cx)))
@@ -3440,6 +3614,36 @@ fn log_window_text(text: &str, starts: &[usize], lines: Range<usize>) -> String 
         sample.push_str(clamp_shaped_line(&text[starts[line]..end]));
     }
     sample
+}
+
+// Walk only the rows crossed by this key press. Cached offscreen wrap heights can be estimates.
+fn visual_page_target(
+    mut line: usize,
+    subrow: usize,
+    delta: isize,
+    count: usize,
+    mut rows: impl FnMut(usize) -> usize,
+) -> (usize, usize, isize) {
+    let mut row = subrow as isize + delta;
+    while row < 0 && line > 0 {
+        line -= 1;
+        row += rows(line).max(1) as isize;
+    }
+    if delta < 0 {
+        return (line, row.max(0) as usize, row.min(0));
+    }
+    loop {
+        let height = rows(line).max(1) as isize;
+        if row < height || line + 1 == count {
+            return (
+                line,
+                row.min(height - 1) as usize,
+                (row - height + 1).max(0),
+            );
+        }
+        row -= height;
+        line += 1;
+    }
 }
 
 fn clamp_shaped_line(line: &str) -> &str {
@@ -3760,6 +3964,127 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_keys_route_by_focus_and_leave_alt_shortcuts_alone() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(
+            crate::ui::main_bindings()
+                .into_iter()
+                .chain(bindings())
+                .collect(),
+        );
+        let resolve = |focus: &str, key: &'static str| {
+            let context = KeyContext::parse(focus).unwrap();
+            map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &[context])
+                .0
+        };
+        for focus in ["CommitLog", "InspectorGraph", "MessageLog", "DiffList"] {
+            for (key, end, extend) in [
+                ("home", false, false),
+                ("end", true, false),
+                ("ctrl-shift-home", false, true),
+                ("ctrl-shift-end", true, true),
+            ] {
+                let keys = resolve(focus, key);
+                let edge = keys
+                    .iter()
+                    .find_map(|k| k.action().as_any().downcast_ref::<crate::ui::LogEdge>());
+                if focus == "DiffList" {
+                    assert!(edge.is_none());
+                } else {
+                    assert_eq!(edge, Some(&crate::ui::LogEdge { end, extend }));
+                    assert_eq!(edge.unwrap().position(0), None);
+                    assert_eq!(edge.unwrap().position(4), Some(if end { 3 } else { 0 }));
+                }
+            }
+            assert!(
+                resolve(focus, "pageup")[0]
+                    .action()
+                    .as_any()
+                    .is::<crate::ui::ListPageUp>()
+            );
+            assert!(
+                resolve(focus, "pagedown")[0]
+                    .action()
+                    .as_any()
+                    .is::<crate::ui::ListPageDown>()
+            );
+            assert!(resolve(focus, "alt-pageup").is_empty());
+            assert!(resolve(focus, "alt-pagedown").is_empty());
+        }
+        for focus in [
+            "TextField",
+            "DiffSearch",
+            "InspectorGraph MenuOpen",
+            "CodeEditor EditMenuOpen",
+        ] {
+            assert!(resolve(focus, "pageup").is_empty());
+            assert!(resolve(focus, "pagedown").is_empty());
+        }
+        for focus in ["CodeEditor", "CodeEditor EditMenuTarget"] {
+            let (start, end) = if cfg!(target_os = "macos") {
+                ("cmd-shift-up", "cmd-shift-down")
+            } else {
+                ("ctrl-shift-home", "ctrl-shift-end")
+            };
+            assert!(
+                resolve(focus, start)[0]
+                    .action()
+                    .as_any()
+                    .is::<SelectDocStart>()
+            );
+            assert!(
+                resolve(focus, end)[0]
+                    .action()
+                    .as_any()
+                    .is::<SelectDocEnd>()
+            );
+            assert!(resolve(focus, "pageup")[0].action().as_any().is::<PageUp>());
+            assert!(
+                resolve(focus, "pagedown")[0]
+                    .action()
+                    .as_any()
+                    .is::<PageDown>()
+            );
+            assert!(
+                resolve(focus, "shift-pageup")[0]
+                    .action()
+                    .as_any()
+                    .is::<SelectPageUp>()
+            );
+            assert!(
+                resolve(focus, "shift-pagedown")[0]
+                    .action()
+                    .as_any()
+                    .is::<SelectPageDown>()
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_pages_follow_visual_rows_in_both_directions() {
+        let heights = [1, 3, 1, 22, 1, 4];
+        assert_eq!(
+            visual_page_target(1, 1, -8, heights.len(), |i| heights[i]),
+            (0, 0, -6)
+        );
+        assert_eq!(
+            visual_page_target(5, 2, 8, heights.len(), |i| heights[i]),
+            (5, 3, 7)
+        );
+        let page = |(line, row), delta| {
+            let (line, row, _) =
+                visual_page_target(line, row, delta, heights.len(), |i| heights[i]);
+            (line, row)
+        };
+        let down = page((1, 1), 8);
+        assert_eq!(down, (3, 5));
+        assert_eq!(page(down, -8), (1, 1));
+        assert_eq!(page(down, 8), (3, 13));
+        assert_eq!(page((3, 21), 8), (5, 3));
+        assert_eq!(page((1, 0), -8), (0, 0));
+    }
 
     #[test]
     fn wrapped_log_preserves_logical_rows_and_colors_during_scroll_and_reflow() {

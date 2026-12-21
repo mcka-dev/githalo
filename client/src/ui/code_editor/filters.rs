@@ -333,6 +333,7 @@ impl CodeEditor {
         debug_assert!(self.read_only);
         self.filters.base = base;
         self.filters.paged = paged;
+        self.pager.reset_selection();
         self.anchor = 0;
         self.caret = 0;
         self.marked = None;

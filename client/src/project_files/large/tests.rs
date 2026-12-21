@@ -38,6 +38,10 @@ fn editor_reads_complete_rows_in_both_directions_and_rejects_stale_pages() {
     let (page, first) = open(dir.path());
     assert_eq!(first, "x".repeat(HALF as usize - 1));
     assert_eq!(page.end, HALF + 1);
+    assert_eq!(
+        page.read_selection(0..HALF + 1).unwrap(),
+        format!("{}\n", first)
+    );
     assert!(page.crlf);
     let (second, text) = page.seek(page.end, Some(1)).unwrap();
     assert_eq!(second.offsets[second.target], page.end);
@@ -63,6 +67,39 @@ fn editor_reads_complete_rows_in_both_directions_and_rejects_stale_pages() {
 }
 
 #[test]
+fn selection_crosses_overlapping_windows_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.log");
+    let row = "warn: запись 🚀";
+    let data = format!("{row}\r\n").repeat(100_000);
+    std::fs::write(&path, &data).unwrap();
+    let (page, _) = open(dir.path());
+    let anchor = page.file_offset(4, "warn: з").unwrap();
+    let (next, _, gap) = page.selection_neighbor(true).unwrap();
+    assert!(gap);
+    assert_eq!(next.offsets[next.target], page.end);
+    let (third, _, _) = next.selection_neighbor(true).unwrap();
+    let caret = third.file_offset(third.target + 7, row).unwrap();
+    let (back, _, gap) = third.selection_neighbor(false).unwrap();
+    assert!(gap);
+    assert_eq!(back.offsets[back.target + 1], third.start);
+    assert_eq!(
+        back.read_selection(anchor..caret).unwrap(),
+        data[anchor as usize..caret as usize].replace("\r\n", "\n")
+    );
+    let (tail, text) = back.seek(back.size(), None).unwrap();
+    assert!(text.ends_with('\n'));
+    assert_eq!(tail.offsets.last(), Some(&tail.size()));
+    assert_eq!(
+        tail.read_selection(tail.size() - 2..tail.size()).unwrap(),
+        "\n"
+    );
+    std::fs::write(path, "changed").unwrap();
+    assert!(third.read_selection(anchor..caret).is_err());
+    assert!(third.selection_neighbor(false).is_err());
+}
+
+#[test]
 fn oversized_record_has_bounded_utf8_fragments_but_never_partial_filter_matches() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.log");
@@ -71,6 +108,14 @@ fn oversized_record_has_bounded_utf8_fragments_but_never_partial_filter_matches(
     let (page, head) = open(dir.path());
     assert!(head.starts_with("start ") && head.len() < 8192);
     assert_eq!(page.base, None);
+    let (next, fragment, gap) = page.selection_neighbor(true).unwrap();
+    assert!(!gap);
+    assert_eq!(next.start, page.end);
+    assert_eq!(fragment, text[next.start as usize..next.end as usize]);
+    let (prev, fragment, gap) = next.selection_neighbor(false).unwrap();
+    assert!(!gap);
+    assert_eq!(prev.end, next.start);
+    assert_eq!(fragment, head);
     for byte in [page.size() / 2, page.size()] {
         let (part, fragment) = page.seek(byte, None).unwrap();
         assert_eq!(fragment, text[part.start as usize..part.end as usize]);
@@ -103,6 +148,14 @@ fn utf16_random_access_handles_odd_offsets_surrogates_and_all_line_endings() {
         std::fs::write(dir.path().join("test.log"), bytes).unwrap();
         let (page, first) = open(dir.path());
         assert!(first.starts_with("\u{feff}warn: запись 🚀\ninfo\ntrace\n"));
+        let start = page.file_offset(0, "\u{feff}warn: ").unwrap();
+        let end = page.file_offset(1, "in").unwrap();
+        assert_eq!(
+            page.column(0, first.lines().next().unwrap(), start)
+                .unwrap(),
+            "\u{feff}warn: ".len()
+        );
+        assert_eq!(page.read_selection(start..end).unwrap(), "запись 🚀\nin");
         for offset in [page.end + 1, (page.size() / 2) | 1, page.size() - 1] {
             let (part, text) = page.seek(offset, None).unwrap();
             assert!(part.offsets[part.target] <= offset && offset < part.end);

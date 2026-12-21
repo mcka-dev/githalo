@@ -72,6 +72,10 @@ impl Codec {
         self.0 == UTF_16LE || self.0 == UTF_16BE
     }
 
+    pub(crate) fn decoder(self) -> encoding_rs::Decoder {
+        self.0.new_decoder_without_bom_handling()
+    }
+
     pub(crate) fn display(self, bytes: &[u8]) -> String {
         self.0.decode_without_bom_handling(bytes).0.into_owned()
     }

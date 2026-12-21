@@ -1138,6 +1138,7 @@ impl DesktopView {
                     },
                 ) as ExpandOmittedFn
             });
+        let host = (!self.stash_ui.holding).then(|| self.diff_selection_host(&patch, cx));
         render_patch_view_with_options(
             "stash-patch-lines",
             patch,
@@ -1147,7 +1148,7 @@ impl DesktopView {
             tr!(STASH_PANEL_STASHED),
             None,
             on_expand_omitted,
-            (!self.stash_ui.holding).then(|| self.diff_selection_host(cx)),
+            host,
         )
     }
 

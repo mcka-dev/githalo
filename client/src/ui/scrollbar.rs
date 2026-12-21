@@ -11,6 +11,27 @@ use std::{cell::RefCell, rc::Rc};
 const VSCROLL_PAD_Y: f32 = 2.0;
 const VSCROLL_MIN_THUMB: f32 = 28.0;
 
+/// Keep one row of context between pages, even after resizing or changing the font.
+pub(super) fn page_rows(viewport: f32, row: f32, forward: bool) -> isize {
+    let rows = ((viewport / row.max(1.)).floor() as isize - 1).max(1);
+    if forward { rows } else { -rows }
+}
+
+pub(super) fn scroll_page(
+    scroll: &UniformListScrollHandle,
+    row: f32,
+    forward: bool,
+    window: &mut Window,
+) -> isize {
+    let height = f32::from(scroll.0.borrow().base_handle.bounds().size.height);
+    let (y, _, viewport, _) = read_vscroll_metrics(scroll, height);
+    let delta = page_rows(viewport, row, forward);
+    if ListScrollbar::apply_scroll_y(scroll, y + delta as f32 * row) {
+        window.refresh();
+    }
+    delta
+}
+
 /// 根据滚动状态与轨道尺寸计算纵向滑块的 `(offset_y, thumb_h, travel)`。
 pub(super) fn compute_vscroll_thumb_geometry(
     scroll_y: f32,
@@ -333,6 +354,21 @@ impl ListScrollbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_step_tracks_panel_height_and_row_scaling() {
+        for (height, row, expected) in [
+            (0., 18., 1),
+            (12., 18., 1),
+            (119., 20., 4),
+            (200., 20., 9),
+            (200., 40., 4),
+            (400., 40., 9),
+        ] {
+            assert_eq!(page_rows(height, row, true), expected);
+            assert_eq!(page_rows(height, row, false), -expected);
+        }
+    }
 
     #[test]
     fn track_click_centers_the_thumb_and_reaches_both_ends() {

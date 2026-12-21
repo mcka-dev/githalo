@@ -1,0 +1,437 @@
+use super::*;
+use githalo::i18n::AppPreferences;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+fn key(w: &Window, cx: &mut App, key: &'static str) {
+    w.defer(cx, move |w, cx| {
+        assert!(w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+    });
+}
+
+fn page_size(scroll: &UniformListScrollHandle, w: &Window) -> usize {
+    let height = scroll.0.borrow().last_item_size.unwrap().item.height;
+    let rows = f32::from(height) / (f32::from(w.rem_size()) * history::LOG_ROW_REMS);
+    assert!(rows >= 3.);
+    rows.floor() as usize - 1
+}
+
+fn test_repo(count: usize) -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut git = Command::new("git")
+        .current_dir(&root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = git.stdin.take().unwrap();
+    for i in 0..count {
+        writeln!(input, "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 8\n{i:08}\n", 1700000000 + i).unwrap();
+    }
+    drop(input);
+    assert!(git.wait().unwrap().success());
+    std::fs::write(root.join("example.txt"), "working tree\n").unwrap();
+    // This test runs alone, with an isolated workspace and preferences.
+    unsafe {
+        std::env::set_var("GITHALO_DB", temp.path().join("test.sqlite3"));
+    }
+    (temp, root)
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop and a separate GPUI process"]
+fn native_graph_page_keys() {
+    let (_temp, root) = test_repo(120);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened = cx.open_window(
+                options("GitHalo · Graph paging".into(), None, cx),
+                |w, cx| {
+                    // Journal only exists in the wide Working Tree layout.
+                    w.resize(size(px(1640.), px(1080.)));
+                    cx.new(|cx| DesktopView::new(w, AppPreferences::default(), None, cx))
+                },
+            );
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut step = 0;
+                let mut edge_step = 0;
+                let mut page = 0;
+                for _ in 0..150 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    let advanced = if step < 11 {
+                        handle
+                            .update(cx, |v, w, cx| {
+                                if matches!(step, 4 | 7 | 10) {
+                                    let pos = v
+                                        .workspace
+                                        .selected_commit
+                                        .as_deref()
+                                        .and_then(|oid| v.workspace.commit_position(oid));
+                                    let count = v.workspace.selected_commits.len();
+                                    match edge_step {
+                                        0 => {
+                                            assert_eq!(pos, Some(2));
+                                            key(w, cx, "ctrl-shift-end");
+                                        }
+                                        1 => {
+                                            assert_eq!((pos, count), (Some(119), 118));
+                                            key(w, cx, "ctrl-shift-home");
+                                        }
+                                        2 => {
+                                            assert_eq!((pos, count), (Some(0), 3));
+                                            key(w, cx, "home");
+                                        }
+                                        3 => {
+                                            if v.log_has_worktree(cx) {
+                                                assert!(v.log_worktree_selected());
+                                            } else {
+                                                assert_eq!((pos, count), (Some(0), 1));
+                                            }
+                                            key(w, cx, "end");
+                                        }
+                                        _ => {
+                                            assert_eq!((pos, count), (Some(119), 1));
+                                            v.dispatch(
+                                                Action::SelectCommit(
+                                                    v.workspace.commits[2].oid.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    edge_step = (edge_step + 1) % 5;
+                                    if edge_step != 0 {
+                                        return false;
+                                    }
+                                }
+                                match step {
+                                    0 if v.workspace.ready => v.dispatch(
+                                        Action::AddRepo {
+                                            path: root.clone(),
+                                            group: None,
+                                        },
+                                        cx,
+                                    ),
+                                    1 | 4 | 7 if v.workspace.commits.len() == 120 => {
+                                        if step > 1 {
+                                            assert_eq!(
+                                                v.workspace.selected_commit.as_ref(),
+                                                Some(&v.workspace.commits[2].oid)
+                                            );
+                                        }
+                                        v.working_journal_collapsed = false;
+                                        v.working_journal_height = Some(px(300.));
+                                        v.show_repo_view(
+                                            [
+                                                Panel::Repositories,
+                                                Panel::ProjectFiles,
+                                                Panel::Commit,
+                                            ][step / 3],
+                                            cx,
+                                        );
+                                    }
+                                    2 | 5 | 8
+                                        if v.workspace.commits.len() == 120
+                                            && !v.workspace.history_loading =>
+                                    {
+                                        if !v.log_focus.is_focused(w)
+                                            || v.workspace.selected_commit.as_ref()
+                                                != Some(&v.workspace.commits[2].oid)
+                                        {
+                                            v.dispatch(
+                                                Action::SelectCommit(
+                                                    v.workspace.commits[2].oid.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                            v.log_focus.focus(w, cx);
+                                            return false;
+                                        }
+                                        page = page_size(&v.log_scroll, w);
+                                        key(w, cx, "pagedown");
+                                    }
+                                    3 | 6 | 9 => {
+                                        assert_eq!(
+                                            v.workspace.selected_commit.as_ref(),
+                                            Some(&v.workspace.commits[2 + page].oid),
+                                            "step {step}"
+                                        );
+                                        assert!(
+                                            v.log_scroll.0.borrow().base_handle.offset().y < px(0.)
+                                        );
+                                        key(w, cx, "pageup");
+                                    }
+                                    10 => {
+                                        assert_eq!(
+                                            v.workspace.selected_commit.as_ref(),
+                                            Some(&v.workspace.commits[2].oid)
+                                        );
+                                        v.open_log(cx);
+                                    }
+                                    _ => return false,
+                                }
+                                true
+                            })
+                            .unwrap()
+                    } else {
+                        cx.update(|cx| {
+                            let Some(inspector) = cx
+                                .windows()
+                                .into_iter()
+                                .find_map(|h| h.downcast::<Inspector>())
+                            else {
+                                return false;
+                            };
+                            inspector
+                                .update(cx, |v, w, cx| {
+                                    let Some(log) = &v.log else {
+                                        return false;
+                                    };
+                                    if log.commits.len() != 120
+                                        || v.log_scroll.0.borrow().last_item_size.is_none()
+                                    {
+                                        return false;
+                                    }
+                                    match step {
+                                        11 => {
+                                            v.select_nodes(2, false, false, cx);
+                                            v.log_graph_focus.focus(w, cx);
+                                        }
+                                        12 => {
+                                            page = page_size(&v.log_scroll, w);
+                                            key(w, cx, "pagedown");
+                                        }
+                                        13 => {
+                                            assert_eq!(log.selected, Some(2 + page));
+                                            key(w, cx, "pageup");
+                                        }
+                                        14 => {
+                                            assert_eq!(log.selected, Some(2));
+                                            key(w, cx, "ctrl-shift-end");
+                                        }
+                                        15 => {
+                                            assert_eq!(
+                                                (log.selected, log.selection.len()),
+                                                (Some(119), 118)
+                                            );
+                                            key(w, cx, "ctrl-shift-home");
+                                        }
+                                        16 => {
+                                            assert_eq!(
+                                                (log.selected, log.selection.len()),
+                                                (Some(0), 3)
+                                            );
+                                            key(w, cx, "end");
+                                        }
+                                        17 => {
+                                            assert_eq!(
+                                                (log.selected, log.selection.len()),
+                                                (Some(119), 1)
+                                            );
+                                            key(w, cx, "home");
+                                        }
+                                        _ => assert_eq!(
+                                            (log.selected, log.selection.len()),
+                                            (Some(0), 1)
+                                        ),
+                                    }
+                                    true
+                                })
+                                .unwrap()
+                        })
+                    };
+                    if advanced {
+                        eprintln!("Passed phase {step}");
+                        step += 1;
+                    }
+                    if step == 19 {
+                        break;
+                    }
+                }
+                eprintln!("Graph navigation completed {step}/19");
+                finished.store(step == 19, Ordering::Relaxed);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.load(Ordering::Relaxed));
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop and a separate GPUI process"]
+fn native_auto_history() {
+    let (_temp, root) = test_repo(4321);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened = cx.open_window(
+                options("GitHalo · Long history".into(), None, cx),
+                |w, cx| cx.new(|cx| DesktopView::new(w, AppPreferences::default(), None, cx)),
+            );
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut step = 0;
+                let top = |scroll: &UniformListScrollHandle| {
+                    scroll.0.borrow().base_handle.logical_scroll_top().0
+                };
+                for _ in 0..250 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    let advanced = if step < 10 {
+                        handle
+                            .update(cx, |v, w, cx| {
+                                let ws = &v.workspace;
+                                if ws.history_loading {
+                                    return false;
+                                }
+                                let start = ws.history_window.start;
+                                let len = ws.commits.len();
+                                let row = top(&v.log_scroll);
+                                let selected = ws
+                                    .selected_commit
+                                    .as_deref()
+                                    .and_then(|oid| ws.commit_position(oid));
+                                match step {
+                                    0 if ws.ready => v.dispatch(
+                                        Action::AddRepo {
+                                            path: root.clone(),
+                                            group: None,
+                                        },
+                                        cx,
+                                    ),
+                                    1 if len == 200 => v.show_repo_view(Panel::Repositories, cx),
+                                    2 if len == 200
+                                        && v.log_scroll.0.borrow().last_item_size.is_some() =>
+                                    {
+                                        v.log_focus.focus(w, cx);
+                                        key(w, cx, "end");
+                                    }
+                                    3 if start == 2321 && row > 1900 => {
+                                        assert_eq!(selected, Some(1999));
+                                        assert_eq!(ws.commits.last().unwrap().subject, "00000000");
+                                        assert!(!ws.history_window.more);
+                                        key(w, cx, "home");
+                                    }
+                                    4 if start == 0 && row == 0 => {
+                                        assert!(v.log_worktree_selected());
+                                        v.dispatch(
+                                            Action::SelectCommit(
+                                                v.workspace.commits[1985].oid.clone(),
+                                            ),
+                                            cx,
+                                        );
+                                        v.log_scroll
+                                            .scroll_to_item(1970, gpui::ScrollStrategy::Top);
+                                        cx.notify();
+                                    }
+                                    5 if start == 1000 => {
+                                        assert_eq!(selected, Some(985));
+                                        // The first window includes one extra Working Tree row.
+                                        assert_eq!(row, 1970 - 1 - 1000);
+                                        v.log_scroll
+                                            .scroll_to_item(1970, gpui::ScrollStrategy::Top);
+                                        cx.notify();
+                                    }
+                                    6 if start == 2000 => {
+                                        assert!(row.abs_diff(970) <= 1, "row {row}");
+                                        v.log_scroll.scroll_to_bottom();
+                                        cx.notify();
+                                    }
+                                    7 if start == 2321 => {
+                                        assert!(!ws.history_window.more);
+                                        assert_eq!(ws.commits.last().unwrap().subject, "00000000");
+                                        v.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                        cx.notify();
+                                    }
+                                    8 if start == 1321 => {
+                                        assert!(row.abs_diff(1000) <= 1, "row {row}");
+                                        key(w, cx, "home");
+                                    }
+                                    9 if start == 0 && row == 0 => v.open_log(cx),
+                                    _ => return false,
+                                }
+                                true
+                            })
+                            .unwrap()
+                    } else {
+                        cx.update(|cx| {
+                            let Some(inspector) = cx
+                                .windows()
+                                .into_iter()
+                                .find_map(|h| h.downcast::<Inspector>())
+                            else {
+                                return false;
+                            };
+                            inspector
+                                .update(cx, |v, w, cx| {
+                                    let Some(log) = &v.log else {
+                                        return false;
+                                    };
+                                    if log.paging.is_some()
+                                        || log.commits.is_empty()
+                                        || v.log_scroll.0.borrow().last_item_size.is_none()
+                                    {
+                                        return false;
+                                    }
+                                    let row = top(&v.log_scroll);
+                                    match step {
+                                        10 => {
+                                            v.log_graph_focus.focus(w, cx);
+                                            key(w, cx, "end");
+                                        }
+                                        11 if log.window.start == 2321 && row > 1900 => {
+                                            assert_eq!(log.selected, Some(1999));
+                                            assert_eq!(log.commits[1999].subject, "00000000");
+                                            key(w, cx, "home");
+                                        }
+                                        12 if log.window.start == 0 && row == 0 => {
+                                            assert_eq!(log.selected, Some(0));
+                                            v.log_scroll.scroll_to_bottom();
+                                            cx.notify();
+                                        }
+                                        13 if log.window.start == 1000 => {
+                                            assert!((900..1000).contains(&row), "row {row}")
+                                        }
+                                        _ => return false,
+                                    }
+                                    true
+                                })
+                                .unwrap()
+                        })
+                    };
+                    if advanced {
+                        eprintln!("Passed phase {step}");
+                        step += 1;
+                    }
+                    if step == 14 {
+                        break;
+                    }
+                }
+                eprintln!("Long graph navigation completed {step}/14");
+                finished.store(step == 14, Ordering::Relaxed);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.load(Ordering::Relaxed));
+}

@@ -1225,7 +1225,9 @@ impl DesktopView {
                                     let patch = patch.clone();
                                     let count = patch.lines.len();
                                     let longest = patch.longest;
-                                    uniform_list(
+                                    let focus = patch.focus_handle(cx).clone();
+                                    let scroll = &self.daily_ui.review_scroll;
+                                    let lines = uniform_list(
                                         "commit-preview-lines",
                                         count,
                                         move |range, _, _| {
@@ -1241,6 +1243,7 @@ impl DesktopView {
                                                 .collect::<Vec<_>>()
                                         },
                                     )
+                                    .track_scroll(scroll)
                                     .with_width_from_item(longest)
                                     .with_horizontal_sizing_behavior(
                                         ListHorizontalSizingBehavior::Unconstrained,
@@ -1249,7 +1252,8 @@ impl DesktopView {
                                     .bg(rgb(theme().panel))
                                     .rounded(px(4.))
                                     .border_1()
-                                    .border_color(rgb(theme().border))
+                                    .border_color(rgb(theme().border));
+                                    super::history::with_diff_paging(lines, &focus, scroll)
                                 }),
                         )
                 }
