@@ -629,7 +629,7 @@ struct Repo<'a> {
     worktree: &'a WorktreeTarget,
     identity: RepoIdentity,
     index: PathBuf,
-    index_paths: HashSet<Vec<u8>>,
+    index_paths: HashSet<Vec<u8>>, // Index names lack porcelain's trailing slash on embedded worktrees.
 }
 
 type Index<'a> = Option<&'a Path>;
@@ -647,11 +647,11 @@ impl<'a> Repo<'a> {
     }
 
     fn track_paths<'p>(&mut self, paths: impl IntoIterator<Item = &'p Path>) {
-        self.index_paths.extend(
-            paths
-                .into_iter()
-                .map(|path| crate::platform::git_path(path).as_encoded_bytes().to_vec()),
-        );
+        self.index_paths.extend(paths.into_iter().map(|path| {
+            let path = crate::platform::git_path(path);
+            let bytes = path.as_encoded_bytes();
+            bytes.strip_suffix(b"/").unwrap_or(bytes).to_vec()
+        }));
     }
 
     fn verify_identity(&self, identity: &RepoIdentity) -> Result<(), String> {

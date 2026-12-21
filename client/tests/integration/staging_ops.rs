@@ -2063,3 +2063,29 @@ fn amend_with_scope_merges_checked_files_or_updates_message_preserving_excluded_
     );
     assert_eq!(fixture.git(&["show", ":keep.txt"]), "k2-staged\n");
 }
+
+#[test]
+fn batch_stage_keeps_a_nested_gitlink_distinct_from_its_siblings() {
+    let fixture = Fixture::empty("sha1");
+    let oid = fixture.seed(&[("outer.txt", "before\n")]);
+    let nested = "modules/nested tree";
+    fixture.git(&["worktree", "add", "--quiet", "--detach", nested, "HEAD"]);
+    fixture.write("modules/nested tree.txt", "leave untracked\n");
+    fixture.write("outer.txt", "after\n");
+
+    let snapshot = fixture.changes();
+    let selected = [PathBuf::from(nested), PathBuf::from("outer.txt")];
+    assert_eq!(
+        staging::batch_stage_paths(&fixture.target, &snapshot, &selected).unwrap(),
+        2
+    );
+    assert_eq!(
+        fixture.git(&["ls-files", "--stage", "--", "modules"]),
+        format!("160000 {oid} 0\t{nested}\n")
+    );
+    assert_eq!(fixture.git(&["show", ":outer.txt"]), "after\n");
+    assert_eq!(
+        fixture.git(&["ls-files", "--others", "--exclude-standard"]),
+        "modules/nested tree.txt\n"
+    );
+}
