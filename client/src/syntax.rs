@@ -20,7 +20,7 @@ pub use log::{is_log_path, try_highlight_log_line};
 /// Keep the log tokenizer and editor layout on the same bounded UTF-8 prefix.
 pub const MAX_SHAPED_LINE_BYTES: usize = 8 * 1024;
 
-/// Cap full-file syntax highlighting at 8,000 lines so huge logs/dumps stay instant.
+/// A fenced Markdown snippet shares its caller's rendering budget.
 const MAX_HIGHLIGHT_LINES: usize = 8_000;
 /// Cap per-stream diff highlighting lines so massive patches stay responsive.
 const MAX_DIFF_HIGHLIGHT_LINES: usize = 5_000;
@@ -35,8 +35,6 @@ const MAX_SCOPE_DEPTH: usize = 24;
 /// two-line streak avoids false resets when `syntect` lazily compiles regexes on first entry
 /// into an embedded syntax (e.g. `<style>` CSS or `<script>` JS).
 const SLOW_LINE_RESET_THRESHOLD: Duration = Duration::from_millis(40);
-/// Hard wall-clock budget for a background full-document highlight pass.
-const DOCUMENT_HIGHLIGHT_BUDGET: Duration = Duration::from_millis(600);
 /// Hard wall-clock budget for a single background diff stream highlight pass.
 const DIFF_HIGHLIGHT_BUDGET: Duration = Duration::from_millis(300);
 
@@ -475,58 +473,53 @@ pub fn highlight_document(path: &Path, text: &str) -> Vec<Vec<SyntaxSpan>> {
 
 /// Highlight an entire document with an explicit light/dark theme selection.
 pub fn highlight_document_for_theme(path: &Path, text: &str, light: bool) -> Vec<Vec<SyntaxSpan>> {
-    if is_log_path(path) {
-        return log::highlight(
-            text.split('\n'),
-            light,
-            MAX_HIGHLIGHT_LINES,
-            DOCUMENT_HIGHLIGHT_BUDGET,
-        );
-    }
-    let eng = engine();
-    let syntax = find_syntax(&eng.syntaxes, path, text);
-    let theme = if light {
-        &eng.light_theme
-    } else {
-        &eng.dark_theme
-    };
-    let mut highlighter = SafeLineHighlighter::new(syntax, theme);
     let mut result = Vec::new();
-
-    if text.is_empty() {
-        result.push(Vec::new());
-        return result;
-    }
-
-    let started = Instant::now();
-    let mut budget_exceeded = false;
-    let mut processed = 0usize;
-    for (idx, line_with_ending) in LinesWithEndings::from(text).enumerate() {
-        let content_len = line_with_ending.trim_end_matches(['\r', '\n']).len();
-        if idx >= MAX_HIGHLIGHT_LINES || budget_exceeded {
-            result.push(Vec::new());
-            continue;
-        }
-        if processed > 0
-            && processed.is_multiple_of(16)
-            && started.elapsed() >= DOCUMENT_HIGHLIGHT_BUDGET
-        {
-            budget_exceeded = true;
-            result.push(Vec::new());
-            continue;
-        }
-        processed += 1;
-        result.push(highlighter.highlight_line(
-            &eng.syntaxes,
-            line_with_ending,
-            content_len,
-            light,
-        ));
-    }
-    if text.ends_with('\n') {
-        result.push(Vec::new());
-    }
+    highlight_document_batches(path, text, light, |rows| {
+        result.extend(rows);
+        true
+    });
     result
+}
+
+/// Publish partial results while retaining the parser state across batches.
+/// Returning false stops work when a tab closes or a newer revision wins.
+pub fn highlight_document_batches(
+    path: &Path,
+    text: &str,
+    light: bool,
+    mut publish: impl FnMut(Vec<Vec<SyntaxSpan>>) -> bool,
+) {
+    let mut parser = (!is_log_path(path)).then(|| {
+        let eng = engine();
+        let syntax = find_syntax(&eng.syntaxes, path, text);
+        let theme = if light {
+            &eng.light_theme
+        } else {
+            &eng.dark_theme
+        };
+        (SafeLineHighlighter::new(syntax, theme), &eng.syntaxes)
+    });
+    let mut batch = Vec::new();
+    let mut started = Instant::now();
+    for line in LinesWithEndings::from(text) {
+        let len = line.trim_end_matches(['\r', '\n']).len();
+        batch.push(match &mut parser {
+            Some((highlighter, syntaxes)) => highlighter.highlight_line(syntaxes, line, len, light),
+            None => log::document_line(&line[..len], light),
+        });
+        if batch.len() >= 256 || started.elapsed() >= Duration::from_millis(32) {
+            if !publish(std::mem::take(&mut batch)) {
+                return;
+            }
+            started = Instant::now();
+        }
+    }
+    if text.is_empty() || text.ends_with('\n') {
+        batch.push(Vec::new());
+    }
+    if !batch.is_empty() {
+        publish(batch);
+    }
 }
 
 /// Highlight a sequence of code lines (without trailing newlines), suitable for Diff viewers.
@@ -671,6 +664,50 @@ pub fn highlight_code_segments_for_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_batches_keep_csharp_state_and_color_the_tail_in_both_themes() {
+        let text = format!(
+            "/*\n{}*/\npublic int Count = 42;\n",
+            "still a comment\n".repeat(8192)
+        );
+        for light in [false, true] {
+            let mut rows = Vec::new();
+            let mut batches = 0;
+            highlight_document_batches(Path::new("Service.cs"), &text, light, |batch| {
+                assert!((1..=256).contains(&batch.len()));
+                batches += 1;
+                rows.extend(batch);
+                true
+            });
+            assert!(batches > 32);
+            assert_eq!(rows.len(), 8196);
+            assert!(!rows[1].is_empty());
+            for i in [288, 8000, 8192] {
+                assert_eq!(rows[i], rows[1]);
+            }
+            assert!(rows[8194].windows(2).any(|s| s[0].color != s[1].color));
+            assert!(rows[8195].is_empty());
+        }
+    }
+
+    #[test]
+    fn streaming_documents_can_cancel_and_keep_log_rows_aligned_after_8000_lines() {
+        let text = "2026-12-11 09:49:07.192 info: запись 🚀\r\n".repeat(8100);
+        for file in ["app.cs", "app.log"] {
+            let mut calls = 0;
+            highlight_document_batches(Path::new(file), &text, false, |_| {
+                calls += 1;
+                false
+            });
+            assert_eq!(calls, 1);
+        }
+        let rows = highlight_document_for_theme(Path::new("app.log"), &text, false);
+        assert_eq!(rows.len(), 8101);
+        assert!(!rows[0].is_empty());
+        assert!(rows[..8100].iter().all(|r| r == &rows[0]));
+        assert!(rows[8100].is_empty());
+    }
 
     #[test]
     fn xml_dotnet_configs_match_xml_even_in_partial_diffs_without_a_header() {

@@ -1090,6 +1090,7 @@ impl Workspace {
             entry.error = None;
         } else {
             self.open_project_files.push(OpenProjectFile {
+                page: None,
                 path: path.clone(),
                 loading: true,
                 content: None,
@@ -1401,6 +1402,7 @@ impl Workspace {
         match result {
             Ok(loaded) => {
                 entry.content = Some(loaded.content);
+                entry.page = loaded.page;
                 entry.version = loaded.version;
                 entry.from_save = false;
                 entry.error = None;

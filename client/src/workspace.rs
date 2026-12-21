@@ -141,6 +141,7 @@ pub enum NestedAdoptMode {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenProjectFile {
+    pub page: Option<crate::project_files::large::Page>,
     pub path: PathBuf,
     pub loading: bool,
     pub content: Option<ProjectFileContent>,

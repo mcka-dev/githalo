@@ -1,6 +1,7 @@
 pub mod filters;
 mod git_paths;
 pub(crate) mod ignored;
+pub mod large;
 pub mod search;
 
 use crate::tr;
@@ -267,10 +268,11 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
 
 pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
     let real = resolve_existing(root, relative)?;
-    read_resolved(root, &real, relative, false).map(|(content, _)| content)
+    read_resolved(root, &real, relative, false).map(|(content, _, _)| content)
 }
 
 pub(crate) struct EditorFile {
+    pub page: Option<large::Page>,
     pub path: PathBuf,
     pub content: ProjectFileContent,
     pub version: Option<FileVersion>,
@@ -304,8 +306,9 @@ pub(crate) fn read_for_editor(
         let _ = base;
         relative.to_owned()
     };
-    let (content, version) = read_resolved(root, &real, relative, true)?;
+    let (content, version, page) = read_resolved(root, &real, relative, true)?;
     Ok(EditorFile {
+        page,
         path,
         content,
         version,
@@ -317,7 +320,7 @@ fn read_resolved(
     real: &Path,
     relative: &Path,
     for_editor: bool,
-) -> Result<(ProjectFileContent, Option<FileVersion>), String> {
+) -> Result<(ProjectFileContent, Option<FileVersion>, Option<large::Page>), String> {
     let meta = fs::metadata(real).map_err(|e| {
         tr_format!(
             FileFailedReadFileInformation,
@@ -326,28 +329,39 @@ fn read_resolved(
         )
     })?;
     if meta.is_dir() {
-        return Ok((ProjectFileContent::Directory, None));
+        return Ok((ProjectFileContent::Directory, None, None));
     }
     let total_bytes = meta.len();
     let mut file = fs::File::open(real)
         .map_err(|e| tr_format!(FileFailedOpen, relative = relative.display(), e))?;
     let mut buf = Vec::new();
-    let read_cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
+    let paged = for_editor && total_bytes > MAX_PREVIEW_BYTES as u64;
+    let read_cap = if paged {
+        large::HALF
+    } else {
+        MAX_PREVIEW_BYTES as u64 + 1
+    };
     Read::by_ref(&mut file)
         .take(read_cap)
         .read_to_end(&mut buf)
         .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
-    let truncated = buf.len() > MAX_PREVIEW_BYTES;
+    let truncated = paged || buf.len() > MAX_PREVIEW_BYTES;
     if truncated {
         buf.truncate(MAX_PREVIEW_BYTES);
     }
     let probe_len = buf.len().min(8192);
-    let codec = crate::text_encoding::Codec::detect(root, &buf);
+    let codec = large::detect(root, &buf, truncated);
     if !codec.utf16() && buf[..probe_len].contains(&0) {
-        return Ok((ProjectFileContent::Binary { total_bytes }, None));
+        return Ok((ProjectFileContent::Binary { total_bytes }, None, None));
     }
     let version = (for_editor && !truncated).then(|| FileVersion::encoded(&buf, codec));
-    let content = if version.is_some() {
+    let mut page = None;
+    let content = if paged {
+        let source = large::Source::new(root, relative, &meta, codec, &buf);
+        let (first, content) = source.page(0, Some(0)).map_err(|e| e.to_string())?;
+        page = Some(first);
+        content
+    } else if version.is_some() {
         codec.decode(buf)?
     } else {
         codec.display(&buf)
@@ -359,6 +373,7 @@ fn read_resolved(
             truncated,
         },
         version,
+        page,
     ))
 }
 

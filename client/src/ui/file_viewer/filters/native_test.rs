@@ -10,7 +10,7 @@ fn record(index: usize) -> String {
     let tag = ["Alpha", "plain", "Beta"][index % 3];
     let repeat = if index == 6005 { 210 } else { 12 + index % 19 };
     format!(
-        "{index:05} 🚀 {} {tag} {}",
+        "2026-12-11 09:49:07.192 info: {index:05} 🚀 {} {tag} {}",
         "data ".repeat(if index == 6005 { 44 } else { index % 11 }),
         "запись payload ".repeat(repeat)
     )
@@ -20,10 +20,6 @@ fn check_rows(ed: &CodeEditor) -> Option<usize> {
     let mut first = None;
     for (number, text, bg, wrapped) in ed.visible_filter_rows() {
         let index = number - 1;
-        // The large-file preview can end partway through its last line.
-        if !ed.filters.paged && number == ed.line_count() {
-            continue;
-        }
         assert_eq!(text, record(index));
         let expected = match index % 3 {
             0 => Some(ed.filters.rules[0].colors.background),
@@ -39,17 +35,18 @@ fn check_rows(ed: &CodeEditor) -> Option<usize> {
 }
 
 fn scroll_burst(
+    events: usize,
     position: gpui::Point<gpui::Pixels>,
     dy: f32,
     w: &Window,
     cx: &mut Context<DesktopView>,
 ) {
     w.defer(cx, move |w, cx| {
-        for _ in 0..4 {
+        for _ in 0..events {
             w.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
                     position,
-                    delta: ScrollDelta::Pixels(point(px(0.), px(dy / 4.))),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy / events as f32))),
                     ..Default::default()
                 }),
                 cx,
@@ -128,7 +125,21 @@ fn native_files_filters_round_trip() {
     std::fs::write(root.join("guide.md"), "# Guide\n🚀 Fault\nFaulted\n").unwrap();
     let log = (0..7200).map(record).collect::<Vec<_>>().join("\r\n");
     assert!(log.len() > githalo::project_files::MAX_PREVIEW_BYTES);
+    let mid = log.len() / 2;
+    let middle = record(
+        log.as_bytes()[..mid]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count(),
+    );
     std::fs::write(root.join("wrap.log"), log).unwrap();
+    let csharp = format!("/*\n{}*/\npublic int Count = 42;", "comment\n".repeat(8192));
+    std::fs::write(root.join("Service.cs"), csharp).unwrap();
+    let xml = format!(
+        "<?xml version=\"1.0\"?>\r\n{}<end name=\"value\" />",
+        "<value />\r\n".repeat(200000)
+    );
+    std::fs::write(root.join("data.txt"), xml).unwrap();
     let previous = std::env::var_os("GITHALO_DB");
     // Run in a separate process with its own preferences and workspace.
     unsafe {
@@ -287,7 +298,7 @@ fn native_files_filters_round_trip() {
                                     let Some(first) = check_rows(ed) else {
                                         return false;
                                     };
-                                    if previous_row == Some(first) {
+                                    if !ed.page_ready() || previous_row == Some(first) {
                                         return false;
                                     }
                                     previous_row = Some(first);
@@ -296,7 +307,7 @@ fn native_files_filters_round_trip() {
                                             -80000., -90000., 130000., -1e8, 1e8, -60000., -90000.,
                                             70000., -1e8,
                                         ][phase - 14];
-                                        scroll_burst(position, dy, w, cx);
+                                        scroll_burst(4, position, dy, w, cx);
                                     } else {
                                         editor.update(cx, |ed, cx| ed.filters_page(4000, cx));
                                     }
@@ -378,7 +389,9 @@ fn native_files_filters_round_trip() {
                                                 }
                                                 w.resize(size);
                                             }
-                                            34 => scroll_burst(bounds.center(), 1e8, w, cx),
+                                            // Stop at the page boundary. An additional wheel
+                                            // event here would fetch the preceding page.
+                                            34 => scroll_burst(1, bounds.center(), 1e8, w, cx),
                                             _ => unreachable!(),
                                         }
                                     }
@@ -408,8 +421,69 @@ fn native_files_filters_round_trip() {
                                         assert_eq!(check_rows(ed), Some(ed.filters.base + 1));
                                     }
                                 }
-                                37 => {
-                                    return true;
+                                37..=40 => {
+                                    let editor = v.active_editor().unwrap();
+                                    let ed = editor.read(cx);
+                                    if !ed.page_ready() || ed.filter_viewport().is_none() {
+                                        return false;
+                                    }
+                                    assert_eq!(ed.page_error(), None);
+                                    if phase != 37 {
+                                        let target = match phase {
+                                            38 => &middle,
+                                            39 => &record(7199),
+                                            _ => &record(0),
+                                        };
+                                        assert!(ed.visible_filter_rows().any(|r| r.1 == target));
+                                        assert!(ed.current_line_colored(target));
+                                    }
+                                    if phase == 40 {
+                                        v.open_project_file_tab("Service.cs".into(), true, w, cx);
+                                    } else {
+                                        editor.update(cx, |ed, cx| match phase {
+                                            37 => {
+                                                ed.document_edge(true, w, cx);
+                                                ed.seek_fraction(0.5, w, cx);
+                                            }
+                                            38 => ed.document_edge(true, w, cx),
+                                            _ => ed.document_edge(false, w, cx),
+                                        });
+                                    }
+                                }
+                                41..=44 => {
+                                    let expected =
+                                        if phase < 43 { "Service.cs" } else { "data.txt" };
+                                    if v.workspace.active_project_file.as_deref()
+                                        != Some(Path::new(expected))
+                                    {
+                                        return false;
+                                    }
+                                    let Some(editor) = v.active_editor() else {
+                                        return false;
+                                    };
+                                    if phase == 41 || phase == 43 {
+                                        editor.update(cx, |ed, cx| ed.document_edge(true, w, cx));
+                                    } else {
+                                        let target = if phase == 42 {
+                                            "public int Count = 42;"
+                                        } else {
+                                            "<end name=\"value\" />"
+                                        };
+                                        let ed = editor.read(cx);
+                                        if !ed.page_ready()
+                                            || !ed.current_line_colored(target)
+                                            || !ed.visible_filter_rows().any(|r| r.1 == target)
+                                        {
+                                            return false;
+                                        }
+                                        if phase == 44 {
+                                            assert_eq!(ed.language_label(), "XML");
+                                            assert!(ed.uses_crlf());
+                                            return true;
+                                        }
+                                        assert_eq!(ed.cursor_line_col().0, 8195);
+                                        v.open_project_file_tab("data.txt".into(), true, w, cx);
+                                    }
                                 }
                                 _ => return false,
                             }
@@ -418,7 +492,7 @@ fn native_files_filters_round_trip() {
                         })
                         .unwrap();
                     if done {
-                        step.store(38, Ordering::Relaxed);
+                        step.store(45, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -435,7 +509,7 @@ fn native_files_filters_round_trip() {
     }
     assert_eq!(
         finished.load(Ordering::Relaxed),
-        38,
+        45,
         "native filter workflow stopped"
     );
 }

@@ -1,11 +1,10 @@
 use super::Matcher;
-use crate::text_encoding::Codec;
+use crate::project_files::large;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 pub enum Source {
     Buffer(String),
@@ -33,13 +32,7 @@ pub struct Results {
 
 enum Data {
     Buffer(String),
-    File {
-        root: PathBuf,
-        path: PathBuf,
-        encoding: Encoding,
-        size: u64,
-        modified: Option<SystemTime>,
-    },
+    File(large::Source),
 }
 
 // Keep the index bounded even for a filter that matches every line of a very large log.
@@ -102,111 +95,6 @@ impl Index {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Encoding {
-    codec: Codec,
-    big_endian: bool,
-}
-
-impl Data {
-    fn reader(&self) -> io::Result<Lines> {
-        let Self::File {
-            root,
-            path,
-            encoding,
-            size,
-            modified,
-        } = self
-        else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        let file = File::open(
-            crate::project_files::resolve_existing(root, path).map_err(io::Error::other)?,
-        )?;
-        let meta = file.metadata()?;
-        if meta.len() != *size || meta.modified().ok() != *modified {
-            return Err(io::Error::other(crate::tr!(EDITOR_FILTER_FILE_CHANGED)));
-        }
-        Ok(Lines {
-            file: BufReader::with_capacity(64 * 1024, file),
-            encoding: *encoding,
-            buf: Vec::new(),
-            offset: 0,
-        })
-    }
-}
-
-struct Lines {
-    file: BufReader<File>,
-    encoding: Encoding,
-    buf: Vec<u8>,
-    offset: u64,
-}
-
-impl Lines {
-    fn seek(&mut self, offset: u64) -> io::Result<()> {
-        if offset != self.offset {
-            self.file
-                .seek_relative(offset as i64 - self.offset as i64)?;
-            self.offset = offset;
-        }
-        Ok(())
-    }
-
-    fn next(&mut self) -> io::Result<Option<std::borrow::Cow<'_, str>>> {
-        self.buf.clear();
-        let stride = if self.encoding.codec.utf16() { 2 } else { 1 };
-        loop {
-            let buf = self.file.fill_buf()?;
-            if buf.is_empty() && self.buf.is_empty() {
-                return Ok(None);
-            }
-            let delimiter = if stride == 1 {
-                buf.iter().position(|b| matches!(b, b'\n' | b'\r'))
-            } else {
-                buf.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .position(|pair| {
-                        let i = usize::from(self.encoding.big_endian);
-                        pair[1 - i] == 0 && matches!(pair[i], b'\r' | b'\n')
-                    })
-                    .map(|i| i * 2)
-            };
-            let n = delimiter.unwrap_or(buf.len());
-            if self.buf.len() + n > 16 * 1024 * 1024 {
-                return Err(io::Error::other(crate::tr!(EDITOR_FILTER_LINE_TOO_LONG)));
-            }
-            self.buf.extend_from_slice(&buf[..n]);
-            let cr = delimiter.is_some() && buf[n + usize::from(self.encoding.big_endian)] == b'\r';
-            let used = n + if delimiter.is_some() { stride } else { 0 };
-            self.file.consume(used);
-            self.offset += used as u64;
-            if cr {
-                let lf: &[u8] = if stride == 1 {
-                    b"\n"
-                } else if self.encoding.big_endian {
-                    b"\0\n"
-                } else {
-                    b"\n\0"
-                };
-                if self.file.fill_buf()?.starts_with(lf) {
-                    self.file.consume(stride);
-                    self.offset += stride as u64;
-                }
-            }
-            if delimiter.is_some() || used == 0 {
-                break;
-            }
-        }
-        if self.encoding.codec == Codec::UTF8 {
-            Ok(Some(String::from_utf8_lossy(&self.buf)))
-        } else {
-            Ok(Some(self.encoding.codec.display(&self.buf).into()))
-        }
-    }
-}
-
 pub fn scan(
     source: Source,
     rules: &[super::Rule],
@@ -244,20 +132,16 @@ pub fn scan(
             let meta = file.metadata().map_err(|e| e.to_string())?;
             let size = meta.len();
             let mut prefix = Vec::new();
-            file.take(crate::project_files::MAX_PREVIEW_BYTES as u64)
+            file.take(large::HALF)
                 .read_to_end(&mut prefix)
                 .map_err(|e| e.to_string())?;
-            let encoding = Encoding {
-                codec: Codec::detect(&root, &prefix),
-                big_endian: prefix.starts_with(&[0xfe, 0xff]),
-            };
-            let data = Data::File {
-                root,
-                path,
-                encoding,
-                size,
-                modified: meta.modified().ok(),
-            };
+            let data = large::Source::new(
+                &root,
+                &path,
+                &meta,
+                large::detect(&root, &prefix, size > prefix.len() as u64),
+                &prefix,
+            );
             let mut reader = data.reader().map_err(|e| e.to_string())?;
             let mut next = 0;
             while reader.offset < size {
@@ -274,7 +158,7 @@ pub fn scan(
                 visit(offset, &line).map_err(|e| e.to_string())?;
             }
             data.reader().map_err(|e| e.to_string())?;
-            data
+            Data::File(data)
         }
     };
     Ok(Some(Results {
@@ -289,8 +173,8 @@ pub fn scan(
 
 impl Results {
     pub fn page(&self, start: usize, len: usize) -> io::Result<Vec<Row>> {
-        let mut reader = match self.source {
-            Data::File { .. } => Some(self.source.reader()?),
+        let mut reader = match &self.source {
+            Data::File(data) => Some(data.reader()?),
             _ => None,
         };
         let mut rows = Vec::new();
@@ -302,7 +186,7 @@ impl Results {
                 Data::Buffer(text) => {
                     std::borrow::Cow::Borrowed(text[offset as usize..].split('\n').next().unwrap())
                 }
-                Data::File { .. } => {
+                Data::File(_) => {
                     let r = reader.as_mut().unwrap();
                     r.seek(offset)?;
                     r.next()?.ok_or(io::ErrorKind::UnexpectedEof)?
@@ -333,36 +217,15 @@ impl Results {
     }
 
     /// A bounded, read-only window around a match outside the editor preview.
+    pub fn window(&self, row: &Row) -> io::Result<(large::Page, String)> {
+        let Data::File(data) = &self.source else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        data.page(row.offset, Some(row.line))
+    }
+
     pub fn context(&self, row: &Row) -> io::Result<(usize, String)> {
-        let mut r = self.source.reader()?;
-        let from = row.offset.saturating_sub(32 * 1024);
-        r.seek(from)?;
-        if from > 0 {
-            r.next()?;
-        }
-        let mut base = row.line;
-        let mut text = String::new();
-        if r.offset > row.offset {
-            r.seek(row.offset)?;
-        }
-        while r.offset < row.offset {
-            let line = r.next()?.ok_or(io::ErrorKind::UnexpectedEof)?;
-            text.push_str(&line);
-            text.push('\n');
-            base = base.saturating_sub(1);
-        }
-        for i in 0..256 {
-            let Some(line) = r.next()? else {
-                break;
-            };
-            if i > 0 {
-                text.push('\n');
-            }
-            text.push_str(&line);
-            if text.len() >= 256 * 1024 {
-                break;
-            }
-        }
-        Ok((base, text))
+        let (page, text) = self.window(row)?;
+        Ok((page.base.ok_or(io::ErrorKind::InvalidData)?, text))
     }
 }

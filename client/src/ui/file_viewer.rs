@@ -11,7 +11,6 @@ use std::rc::Rc;
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
 use githalo::project_files::{FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave};
-use githalo::syntax;
 use githalo::workspace::{
     Action, ChangedFile, FileGitStatus, OpenProjectFile, Panel, ProjectFileContent,
 };
@@ -472,9 +471,11 @@ impl DesktopView {
                         content, truncated, ..
                     }) = &open.content
                         && (force || open.revision > ed.base_revision())
+                        && (force || !ed.keep_file_page(open.page.as_ref(), open.revision))
                     {
                         if force || !ed.is_dirty() || open.from_save {
                             ed.set_read_only(*truncated, cx);
+                            ed.set_file_page(open.page.clone());
                             text_synced = true;
                         }
                         ed.sync_saved_revision(
@@ -509,6 +510,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         struct PendingEditor {
+            page: Option<githalo::project_files::large::Page>,
             path: PathBuf,
             content: String,
             revision: u64,
@@ -533,6 +535,7 @@ impl DesktopView {
                     return None;
                 };
                 Some(PendingEditor {
+                    page: open.page.clone(),
                     path: open.path.clone(),
                     content: content.clone(),
                     revision: open.revision,
@@ -546,6 +549,7 @@ impl DesktopView {
             .collect();
 
         for PendingEditor {
+            page,
             path,
             content,
             revision,
@@ -561,6 +565,7 @@ impl DesktopView {
                 let mut ed =
                     CodeEditor::new(path.clone(), content, revision, version, read_only, cx)
                         .with_file_edit_menu();
+                ed.set_file_page(page);
                 if let Some(root) = root {
                     let key = file_key(&root, &path);
                     let rules = self
@@ -2063,13 +2068,17 @@ impl DesktopView {
         } else {
             body
         };
+        let page_error = editor
+            .as_ref()
+            .and_then(|e| e.read(cx).page_error().map(str::to_owned));
         let find_error = editor
             .as_ref()
             .filter(|_| find_bar.is_some())
-            .and_then(|e| e.read(cx).find_error.clone());
+            .and_then(|e| e.read(cx).find_error.clone())
+            .or(page_error);
         let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
             let ed = ed_entity.read(cx);
-            let lang_label = syntax::language_label_for_text(&path, ed.text());
+            let lang_label = ed.language_label();
             let (ln, col) = ed.cursor_line_col();
             let ln = ln + ed.filters.base;
             let sel_len = ed.selection_char_len();
@@ -2128,7 +2137,7 @@ impl DesktopView {
                         .rounded(px(3.))
                         .text_color(rgb(theme().muted))
                         .button_feedback()
-                        .child(format!("Ln {ln}, Col {col}"))
+                        .child(ed.location_label(ln, col))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_editor_goto_bar(window, cx);
                         })),

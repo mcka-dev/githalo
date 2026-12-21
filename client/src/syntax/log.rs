@@ -157,6 +157,10 @@ fn classify(line: &str, m: regex_automata::Match, light: bool) -> Option<SyntaxS
     Some(kind.span(m.start(), m.end(), light))
 }
 
+pub(super) fn document_line(line: &str, light: bool) -> Vec<SyntaxSpan> {
+    highlight_line(&TOKENS, line, light)
+}
+
 fn highlight_line(regex: &Regex, line: &str, light: bool) -> Vec<SyntaxSpan> {
     let line = truncate_to_char_boundary(line.trim_end_matches('\r'), MAX_SHAPED_LINE_BYTES);
     regex

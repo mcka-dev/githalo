@@ -26,6 +26,7 @@ use super::scrollbar::{compute_vscroll_thumb_geometry, thumb_rgba, track_click_o
 
 mod edit_menu;
 pub(super) mod filters;
+mod paging;
 use githalo::project_files::filters::{Flags, SearchFilter};
 mod wrap;
 
@@ -326,6 +327,7 @@ impl EditorHighlights {
 }
 
 pub(super) struct CodeEditor {
+    pager: paging::Pager,
     focus: FocusHandle,
     path: PathBuf,
     read_only: bool,
@@ -397,6 +399,7 @@ impl CodeEditor {
         let line_starts = compute_line_starts(&normalized);
 
         let mut editor = Self {
+            pager: paging::Pager::default(),
             focus: cx.focus_handle(),
             highlights: EditorHighlights::new(&path),
             path,
@@ -548,7 +551,17 @@ impl CodeEditor {
     }
 
     pub(super) fn uses_crlf(&self) -> bool {
-        self.uses_crlf
+        self.pager.first.as_ref().map_or(self.uses_crlf, |p| p.crlf)
+    }
+
+    pub(super) fn language_label(&self) -> &'static str {
+        // A byte seek can put the XML declaration outside the visible page.
+        let header = if self.pager.first.is_some() {
+            &self.original_text
+        } else {
+            &self.text
+        };
+        syntax::language_label_for_text(&self.path, header)
     }
 
     pub(super) fn indent_spaces(&self) -> usize {
@@ -669,17 +682,17 @@ impl CodeEditor {
     }
 
     pub(super) fn has_bookmark(&self, line_idx: usize) -> bool {
-        self.bookmarks.contains(&(self.filters.base + line_idx))
+        self.bookmarks.contains(&self.bookmark_key(line_idx))
     }
 
     pub(super) fn bookmark_count(&self) -> usize {
         self.bookmarks
-            .range(self.filters.base..self.filters.base + self.line_starts.len())
+            .range(self.bookmark_key(0)..self.bookmark_key(self.line_starts.len()))
             .count()
     }
 
     pub(super) fn toggle_bookmark(&mut self, line_idx: usize, cx: &mut Context<Self>) -> bool {
-        let clamped = self.filters.base + line_idx.min(self.line_starts.len().saturating_sub(1));
+        let clamped = self.bookmark_key(line_idx.min(self.line_starts.len().saturating_sub(1)));
         let added = if self.bookmarks.contains(&clamped) {
             self.bookmarks.remove(&clamped);
             false
@@ -695,9 +708,9 @@ impl CodeEditor {
         if self.bookmarks.is_empty() {
             return;
         }
-        let base = self.filters.base;
-        let end = base + self.line_starts.len();
-        let cur_line = base + self.line_index_at(self.caret);
+        let base = self.bookmark_key(0);
+        let end = self.bookmark_key(self.line_starts.len());
+        let cur_line = self.bookmark_key(self.line_index_at(self.caret));
         let next = self
             .bookmarks
             .range((cur_line + 1)..end)
@@ -705,7 +718,10 @@ impl CodeEditor {
             .or_else(|| self.bookmarks.range(base..end).next())
             .copied();
         if let Some(line_idx) = next {
-            self.goto_line(line_idx - base + 1, window, cx);
+            let local = self.pager.current.as_ref().map_or(line_idx - base, |p| {
+                p.offsets.partition_point(|&b| b < line_idx as u64)
+            });
+            self.goto_line(local + 1, window, cx);
         }
     }
 
@@ -972,7 +988,14 @@ impl CodeEditor {
                         .then(|| {
                             let (start, text) =
                                 editor.highlights.sample(&editor.text, &editor.line_starts);
-                            (editor.path.clone(), start, text)
+                            let path = if editor.pager.first.is_some()
+                                && editor.language_label() == "XML"
+                            {
+                                editor.path.with_extension("xml")
+                            } else {
+                                editor.path.clone()
+                            };
+                            (path, start, text)
                         })
                 })
                 .ok()
@@ -980,16 +1003,48 @@ impl CodeEditor {
             let Some((path, start, text)) = payload else {
                 return;
             };
-            let spans = executor
-                .spawn(async move { syntax::highlight_document_for_theme(&path, &text, light) })
-                .await;
-            let _ = entity.update(cx, |editor, cx| {
-                if editor.text_version == version
-                    && editor.highlights.publish(generation, start, spans)
-                {
-                    cx.notify();
-                }
+            let (tx, rx) = async_channel::bounded(2);
+            let _worker = executor.spawn(async move {
+                syntax::highlight_document_batches(&path, &text, light, |rows| {
+                    tx.send_blocking(rows).is_ok()
+                });
             });
+            let mut next = start;
+            while let Ok(rows) = rx.recv().await {
+                if entity
+                    .update(cx, |editor, cx| {
+                        if editor.text_version != version
+                            || editor.highlights.generation != generation
+                        {
+                            return false;
+                        }
+                        let end = next + rows.len();
+                        if editor.highlights.log_window.is_some() && next == start {
+                            editor.highlights.publish(generation, start, rows);
+                        } else {
+                            // Keep the remaining valid rows while a new parse catches up.
+                            let cached = &mut editor.highlights.rows;
+                            let from = next - start;
+                            let to = (end - start).min(cached.len());
+                            cached.splice(from..to, rows);
+                        }
+                        if editor.layout.as_ref().is_none_or(|layout| {
+                            layout
+                                .visible_lines
+                                .iter()
+                                .any(|r| (next..end).contains(&r.line_idx))
+                        }) {
+                            cx.notify();
+                        }
+                        next = end;
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
         }));
     }
 
@@ -1488,6 +1543,13 @@ impl CodeEditor {
         cx: &mut Context<Self>,
     ) {
         let cur_line = self.line_index_at(self.caret);
+        if !extend
+            && ((delta < 0 && cur_line == 0)
+                || (delta > 0 && cur_line + 1 == self.line_starts.len()))
+            && self.adjacent_page(delta > 0, window, cx)
+        {
+            return;
+        }
         let cur_range = self.line_byte_range(cur_line);
         let col_chars = self.text[cur_range.start..self.caret].chars().count();
 
@@ -1722,7 +1784,9 @@ impl CodeEditor {
             .to_string()
             .len()
             .max(3);
-        px(code_style::editor_gutter_width_px(digits))
+        px(code_style::editor_gutter_width_px(
+            digits + usize::from(self.pager.relative()),
+        ))
     }
 
     fn ensure_wrap_cache(&mut self, wrap_width: Pixels, window: &Window) {
@@ -1747,7 +1811,7 @@ impl CodeEditor {
         let line_h = px(line_h_px);
         let mut line_heights = Vec::with_capacity(self.line_starts.len());
 
-        let exact = self.line_starts.len() <= MAX_EXACT_WRAP_LINES;
+        let exact = self.pager.current.is_none() && self.line_starts.len() <= MAX_EXACT_WRAP_LINES;
         let chars_per_row =
             ((f32::from(wrap_width) / code_style::mono_char_width_px()).floor() as usize).max(16);
 
@@ -2232,19 +2296,22 @@ impl CodeEditor {
 
         // Compute scrollbar thumbs
         let height = f32::from(bounds.size.height);
-        let v_thumb = compute_vscroll_thumb_geometry(
-            f32::from(self.scroll_y),
-            f32::from(max_scroll_y),
-            height,
-            height,
-        )
-        .map(|(top, thumb_h, travel)| {
-            let thumb = Bounds::new(
-                point(bounds.right() - px(9.), bounds.top() + px(top)),
-                size(px(6.), px(thumb_h)),
-            );
-            (thumb, travel)
-        });
+        let (offset, extent) =
+            if let Some(progress) = self.pager.position(self.scroll_y, max_scroll_y) {
+                let size = self.pager.current.as_ref().unwrap().size() as f32;
+                (progress * size, size)
+            } else {
+                (f32::from(self.scroll_y), f32::from(max_scroll_y))
+            };
+        let v_thumb = compute_vscroll_thumb_geometry(offset, extent, height, height).map(
+            |(top, thumb_h, travel)| {
+                let thumb = Bounds::new(
+                    point(bounds.right() - px(9.), bounds.top() + px(top)),
+                    size(px(6.), px(thumb_h)),
+                );
+                (thumb, travel)
+            },
+        );
 
         let max_scroll_x =
             (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
@@ -2328,6 +2395,35 @@ impl CodeEditor {
 
         match self.hit_test_zone(event.position) {
             HitZone::VScrollbar => {
+                if let Some(layout) = &self.layout
+                    && let Some((thumb, travel)) = layout.v_thumb
+                    && let Some(progress) = self.pager.position(
+                        self.scroll_y,
+                        layout.total_height - layout.bounds.size.height,
+                    )
+                {
+                    let outside =
+                        event.position.y < thumb.top() || event.position.y > thumb.bottom();
+                    let at = if outside {
+                        track_click_offset(
+                            f32::from(event.position.y - layout.bounds.top()),
+                            f32::from(thumb.size.height),
+                            travel,
+                            1.,
+                        )
+                    } else {
+                        progress
+                    };
+                    self.scroll_drag = Some(ScrollDrag::Vertical {
+                        start_y: event.position.y,
+                        start_scroll: px(at),
+                    });
+                    if outside {
+                        self.seek_fraction(at, window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(layout) = &self.layout
                     && let Some((thumb, travel)) = layout.v_thumb
                     && (event.position.y < thumb.top() || event.position.y > thumb.bottom())
@@ -2464,6 +2560,14 @@ impl CodeEditor {
                         let max_scroll =
                             (layout.total_height - layout.bounds.size.height).max(px(0.));
                         let movable = px(layout.v_thumb.map_or(1., |(_, travel)| travel.max(1.)));
+                        if self.pager.current.is_some() {
+                            self.seek_fraction(
+                                f32::from(start_scroll) + (event.position.y - start_y) / movable,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
                         let delta = (event.position.y - start_y) / movable * max_scroll;
                         self.scroll_y = (start_scroll + delta).clamp(px(0.), max_scroll);
                         self.follow_caret = false;
@@ -2496,13 +2600,27 @@ impl CodeEditor {
         }
     }
 
-    fn handle_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_menu = None;
         let delta = event.delta.pixel_delta(px(line_height_px()));
+        if delta.y != px(0.) {
+            self.pager.cancel_opposite_scroll(delta.y < px(0.));
+        }
         self.follow_caret = false;
         let max_y = self.layout.as_ref().map_or(px(0.), |l| {
             (l.total_height - l.bounds.size.height).max(px(0.))
         });
+        if ((delta.y < px(0.) && self.scroll_y >= max_y)
+            || (delta.y > px(0.) && self.scroll_y <= px(0.)))
+            && self.adjacent_page(delta.y < px(0.), window, cx)
+        {
+            return;
+        }
         self.scroll_y = (self.scroll_y - delta.y).clamp(px(0.), max_y);
         if !self.soft_wrap && delta.x != px(0.) {
             let max_x = self.layout.as_ref().map_or(px(0.), |l| {
@@ -2966,7 +3084,11 @@ impl Render for CodeEditor {
                                     rgb(t.editor_bookmark_color),
                                 ));
                             }
-                            let num_str = rl.display_number.to_string();
+                            let num_str = if paint_entity.read(cx).pager.relative() {
+                                format!("+{}", rl.display_number)
+                            } else {
+                                rl.display_number.to_string()
+                            };
                             let num_color = if is_bookmarked {
                                 t.editor_bookmark_color
                             } else if is_current {
@@ -3251,11 +3373,8 @@ impl Render for CodeEditor {
             .on_action(
                 cx.listener(|ed, _: &SelectLineEnd, w, cx| ed.move_line_edge(true, true, w, cx)),
             )
-            .on_action(cx.listener(|ed, _: &DocStart, w, cx| ed.move_caret(0, false, true, w, cx)))
-            .on_action(cx.listener(|ed, _: &DocEnd, w, cx| {
-                let end = ed.text.len();
-                ed.move_caret(end, false, true, w, cx);
-            }))
+            .on_action(cx.listener(|ed, _: &DocStart, w, cx| ed.document_edge(false, w, cx)))
+            .on_action(cx.listener(|ed, _: &DocEnd, w, cx| ed.document_edge(true, w, cx)))
             .on_action(
                 cx.listener(|ed, _: &PageUp, w, cx| ed.move_vertical_lines(-20, false, w, cx)),
             )

@@ -36,6 +36,11 @@ pub(crate) struct FileFilters {
 }
 
 impl FileFilters {
+    pub(super) fn cancel_jump(&mut self) {
+        if self.activity == Activity::Jump {
+            self.reset_task();
+        }
+    }
     pub(crate) fn busy(&self) -> bool {
         self.activity != Activity::Idle
     }
@@ -266,6 +271,7 @@ impl CodeEditor {
     }
 
     pub(crate) fn filter_jump(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.pager.cancel();
         let f = &mut self.filters;
         // A second click on the same results page supersedes an in-flight
         // context read. A new scan or page invalidates the displayed rows.
@@ -286,7 +292,7 @@ impl CodeEditor {
         f.task = Some(cx.spawn(async move |entity, cx| {
             let (page, row) = cx
                 .background_executor()
-                .spawn(async move { (index.context(&row), row) })
+                .spawn(async move { (index.window(&row), row) })
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = entity.update(cx, |ed, cx| {
@@ -294,7 +300,9 @@ impl CodeEditor {
                         return;
                     }
                     match page {
-                        Ok((base, text)) => {
+                        Ok((page, text)) => {
+                            let base = page.base.unwrap_or_default();
+                            ed.pager.current = Some(page);
                             ed.set_preview(base, text, true, cx);
                             ed.select_result(&row, window, cx);
                         }
@@ -308,12 +316,20 @@ impl CodeEditor {
 
     pub(crate) fn filter_back(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.filters.paged && !self.filters.busy() {
+            self.pager.cancel();
+            self.pager.current = self.pager.first.clone();
             self.set_preview(0, self.original_text.clone(), false, cx);
             self.goto_line(1, window, cx);
         }
     }
 
-    fn set_preview(&mut self, base: usize, text: String, paged: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_preview(
+        &mut self,
+        base: usize,
+        text: String,
+        paged: bool,
+        cx: &mut Context<Self>,
+    ) {
         debug_assert!(self.read_only);
         self.filters.base = base;
         self.filters.paged = paged;
@@ -323,6 +339,7 @@ impl CodeEditor {
         self.layout = None;
         self.scroll_x = px(0.);
         self.scroll_y = px(0.);
+        self.highlights.rows.clear();
         self.text = text;
         self.rebuild_text_caches(false, cx);
     }
