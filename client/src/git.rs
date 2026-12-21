@@ -9,7 +9,7 @@ use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
@@ -732,6 +732,11 @@ fn fetch_all_remotes_inner(
     let mut upstream_oid: Option<String> = None;
 
     let preferences = crate::repository_settings::Values::for_fetch(root)?;
+    let (mut modules, module_error) =
+        match crate::submodule::FetchPlan::prepare(root, preferences.fetch_modules()) {
+            Ok(plan) => (plan, None),
+            Err(error) => (None, Some(redact_urls_in_text(&error))),
+        };
     for remote in &remotes {
         let mut command = read_remote_command(root, remote)?;
         command.args([
@@ -742,12 +747,16 @@ fn fetch_all_remotes_inner(
             "fetch",
             "--porcelain",
             preferences.prune_arg(),
-            preferences.fetch_modules(),
+            "--no-recurse-submodules",
             "--no-auto-maintenance",
             "--no-write-commit-graph",
         ]);
         if !write_fetch_head {
             command.arg("--no-write-fetch-head");
+        }
+        if modules.is_some() {
+            // Include unchanged tips so a failed child fetch can be retried.
+            command.arg("--verbose");
         }
         command.arg("--").arg(remote);
 
@@ -774,6 +783,12 @@ fn fetch_all_remotes_inner(
             .filter_map(|raw| line_content(raw).ok())
         {
             if let Some(update) = parse_porcelain_fetch_line(line) {
+                if matches!(update.flag, b' ' | b'+' | b'*' | b't' | b'=')
+                    && let Some(plan) = &mut modules
+                    && let Ok(oid) = object_id(update.new_oid)
+                {
+                    plan.record_tip(oid);
+                }
                 if update.reference.starts_with(b"refs/remotes/") {
                     match update.flag {
                         b'*' => new_branches += 1,
@@ -803,6 +818,12 @@ fn fetch_all_remotes_inner(
             .into_iter()
             .next()
             .unwrap_or_else(|| tr!(GIT_FAILED_FETCH_REMOTE_GIT).into()));
+    }
+
+    if let Some(error) = module_error {
+        warnings.push(error);
+    } else if let Some(plan) = modules {
+        warnings.extend(plan.fetch(root));
     }
 
     let upstream = match configured_upstream {
@@ -1666,6 +1687,35 @@ pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
         crate::wsl::normalize_failure_output(&mut output);
     }
     Ok(output)
+}
+
+pub(crate) fn checked_with_input(
+    command: &mut Command,
+    input: &[u8],
+    task: &str,
+) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .git_spawn()
+        .map_err(|error| crate::git_env::launch_error(command, error))?;
+    let mut stdin = child.stdin.take().expect("piped Git stdin");
+    let (write, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (writer.join().expect("Git stdin writer"), output)
+    });
+    let mut output = output.map_err(|error| crate::git_env::launch_error(command, error))?;
+    if crate::wsl::is_wsl_command(command) {
+        crate::wsl::normalize_failure_output(&mut output);
+    }
+    if !output.status.success() {
+        return Err(failure(task, &output));
+    }
+    diagnostics::report(command, &output.stderr);
+    write.map_err(|error| tr_format!(GitTaskMessage, task, message = error))?;
+    Ok(output.stdout)
 }
 
 /// Read a preview without buffering the rest of the blob or blocking on a full stderr pipe.

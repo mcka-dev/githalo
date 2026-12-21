@@ -7,6 +7,9 @@ use std::{
     path::Path,
 };
 
+mod fetch;
+pub(crate) use fetch::{FetchMode, FetchPlan};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     Initialize,

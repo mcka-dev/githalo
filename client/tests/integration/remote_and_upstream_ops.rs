@@ -109,6 +109,247 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) -> String 
     git(root, &["rev-parse", "HEAD"])
 }
 
+struct SubmoduleFetchFixture {
+    _directory: TempDir,
+    target: WorktreeTarget,
+    local: PathBuf,
+    peer: PathBuf,
+    upstream: String,
+    child_commits: [String; 2],
+    original_head: String,
+    child_heads: [String; 2],
+    child_indexes: [String; 2],
+}
+
+const MODULES: [&str; 2] = ["modules/changed path", "modules/unchanged"];
+
+impl SubmoduleFetchFixture {
+    fn new(mode: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, local, peer) = setup_remote_and_clones(&directory);
+        let children = MODULES.map(|path| peer.join(path));
+        for (index, (path, child)) in MODULES.iter().zip(&children).enumerate() {
+            let source = directory.path().join(format!("module-{index}"));
+            fs::create_dir(&source).unwrap();
+            git(&source, &["init", "--initial-branch=main"]);
+            configure_repo(&source);
+            commit_file(
+                &source,
+                ".gitattributes",
+                "shared.txt -text\n",
+                "Keep fixture bytes",
+            );
+            commit_file(&source, "shared.txt", "module base\n", "module base");
+            git(
+                &peer,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--",
+                    source.to_str().unwrap(),
+                    path,
+                ],
+            );
+            configure_repo(child);
+        }
+        git(&peer, &["commit", "-m", "Register both modules"]);
+        git(&peer, &["push", "origin", "main"]);
+        git(&local, &["pull", "--ff-only"]);
+        git(
+            &local,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        );
+        git(&local, &["config", "fetch.recurseSubmodules", mode]);
+        git(&local, &["config", "githalo.submoduleUpdate", "no"]);
+        let original_head = git(&local, &["rev-parse", "HEAD"]);
+        let child_heads = MODULES.map(|path| {
+            let module = local.join(path);
+            git(&module, &["config", "protocol.file.allow", "always"]);
+            fs::write(module.join("working-only.txt"), b"keep this edit").unwrap();
+            git(&module, &["rev-parse", "HEAD"])
+        });
+        let child_indexes = MODULES.map(|path| git(&local.join(path), &["ls-files", "--stage"]));
+        let child_commits = std::array::from_fn(|index| {
+            let source = directory.path().join(format!("module-{index}"));
+            commit_file(&source, "shared.txt", "published update\n", "module update")
+        });
+        git(&children[0], &["fetch", "--"]);
+        git(&children[0], &["checkout", "--detach", &child_commits[0]]);
+        git(&peer, &["add", "--", MODULES[0]]);
+        git(&peer, &["commit", "-m", "Advance the first module"]);
+        let upstream = commit_file(&peer, "parent.txt", "parent update\n", "parent tip");
+        git(&peer, &["push", "origin", "main"]);
+        Self {
+            _directory: directory,
+            target,
+            local,
+            peer,
+            upstream,
+            child_commits,
+            original_head,
+            child_heads,
+            child_indexes,
+        }
+    }
+
+    fn fetch(&self) -> githalo::git::FetchAllOutcome {
+        githalo::git::fetch_all_remotes(&githalo::git::read_sync(&self.target)).unwrap()
+    }
+
+    fn assert_children(&self, fetched: [bool; 2]) {
+        for (index, (path, fetched)) in MODULES.iter().zip(fetched).enumerate() {
+            let module = self.local.join(path);
+            let exists = git_cmd(&module)
+                .args(["cat-file", "-e", &self.child_commits[index]])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert_eq!(exists, fetched, "{path}");
+            assert_eq!(
+                git(&module, &["rev-parse", "HEAD"]),
+                self.child_heads[index]
+            );
+            assert_eq!(
+                git(&module, &["ls-files", "--stage"]),
+                self.child_indexes[index]
+            );
+            assert_eq!(
+                fs::read(module.join("working-only.txt")).unwrap(),
+                b"keep this edit"
+            );
+        }
+    }
+}
+
+fn assert_submodule_fetch_and_pull(mode: &str, expected: [bool; 2]) {
+    let fixture = SubmoduleFetchFixture::new(mode);
+    let result = fixture.fetch();
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert_eq!(result.updated_branches, 1);
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "HEAD"]),
+        fixture.original_head
+    );
+    fixture.assert_children(expected);
+
+    let fixture = SubmoduleFetchFixture::new(mode);
+    let result = branch_ops::run_remote(&preview_pull(&fixture.target).unwrap()).unwrap();
+    assert!(
+        matches!(result, RemoteOutcome::Pulled { head_oid, .. } if head_oid == fixture.upstream)
+    );
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "HEAD"]),
+        fixture.upstream
+    );
+    assert_eq!(
+        git(&fixture.local, &["for-each-ref", "refs/githalo/pull/"]),
+        ""
+    );
+    fixture.assert_children(expected);
+}
+
+#[test]
+fn submodule_no_preserves_parent_porcelain_without_fetching_children() {
+    assert_submodule_fetch_and_pull("no", [false, false]);
+}
+
+#[test]
+fn submodule_yes_fetches_both_populated_children_without_checkout() {
+    assert_submodule_fetch_and_pull("yes", [true, true]);
+}
+
+#[test]
+fn submodule_on_demand_fetches_only_the_required_child() {
+    assert_submodule_fetch_and_pull("on-demand", [true, false]);
+}
+
+#[test]
+fn submodule_on_demand_finds_gitlinks_in_intermediate_commits() {
+    let fixture = SubmoduleFetchFixture::new("on-demand");
+    git(
+        &fixture.peer.join(MODULES[0]),
+        &["checkout", "--detach", &fixture.child_heads[0]],
+    );
+    git(&fixture.peer, &["add", "--", MODULES[0]]);
+    git(
+        &fixture.peer,
+        &["commit", "-m", "Restore the original gitlink"],
+    );
+    git(&fixture.peer, &["push", "origin", "main"]);
+
+    let outcome = fixture.fetch();
+    assert_eq!(outcome.updated_branches, 1);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    fixture.assert_children([true, false]);
+}
+
+#[test]
+fn submodule_fetch_failure_keeps_parent_counts_and_retries_current_tip() {
+    let fixture = SubmoduleFetchFixture::new("on-demand");
+    let child = fixture.local.join(MODULES[0]);
+    let origin = git(&child, &["remote", "get-url", "origin"]);
+    let missing = fixture.local.join("missing-origin");
+    git(
+        &child,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let first = fixture.fetch();
+    assert_eq!(first.updated_branches, 1);
+    assert_eq!(first.warnings.len(), 1);
+    assert!(first.warnings[0].contains(MODULES[0]));
+    fixture.assert_children([false, false]);
+
+    git(&child, &["remote", "set-url", "origin", &origin]);
+    let retry = fixture.fetch();
+    assert_eq!(retry.updated_branches, 0);
+    assert!(retry.warnings.is_empty(), "{:?}", retry.warnings);
+    fixture.assert_children([true, false]);
+}
+
+#[test]
+fn submodule_fetch_failure_stops_pull_before_integrating() {
+    let fixture = SubmoduleFetchFixture::new("on-demand");
+    let child = fixture.local.join(MODULES[0]);
+    let origin = git(&child, &["remote", "get-url", "origin"]);
+    let missing = fixture.local.join("missing-origin");
+    git(
+        &child,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+
+    let error = branch_ops::run_remote(&preview_pull(&fixture.target).unwrap()).unwrap_err();
+    assert!(error.message.contains(MODULES[0]));
+    assert!(error.fetched.is_none());
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "HEAD"]),
+        fixture.original_head
+    );
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "origin/main"]),
+        fixture.original_head
+    );
+    assert_eq!(
+        git(&fixture.local, &["for-each-ref", "refs/githalo/pull/"]),
+        ""
+    );
+
+    git(&child, &["remote", "set-url", "origin", &origin]);
+    let outcome = branch_ops::run_remote(&preview_pull(&fixture.target).unwrap()).unwrap();
+    assert!(
+        matches!(outcome, RemoteOutcome::Pulled { head_oid, .. } if head_oid == fixture.upstream)
+    );
+    fixture.assert_children([true, false]);
+}
+
 #[test]
 fn sync_push_first_integrates_after_rejection_without_retrying_or_forcing() {
     let dir = tempfile::tempdir().unwrap();

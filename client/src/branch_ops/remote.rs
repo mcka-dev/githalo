@@ -16,6 +16,7 @@ use crate::git::{
     FetchOutcome, checked, commit_oid, config_bool, config_values, failure, is_oid, line_content,
     os_string, read_command, ref_exists, refspec_match, run, split_at_byte,
 };
+use crate::submodule::{FetchMode, FetchPlan};
 use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
 mod recovery;
@@ -75,7 +76,8 @@ pub struct PushOptions {
 pub struct RemotePreview {
     kind: RemoteOperation,
     sync_push: Option<Box<RemotePreview>>,
-    submodules: &'static str,
+    fetch_modules: FetchMode,
+    push_submodules: &'static str,
     update_modules: Option<ModuleUpdate>,
     explicit_destination: bool,
     state: WorktreeState,
@@ -106,13 +108,9 @@ impl RemotePreview {
         })
     }
     pub fn push_submodules_label(&self) -> Option<&'static str> {
-        match self.sync_push.as_deref().unwrap_or(self).submodules {
+        match self.sync_push.as_deref().unwrap_or(self).push_submodules {
             "--recurse-submodules=check" => Some(tr!(REPO_CONFIG_CHECK)),
-            "--recurse-submodules=on-demand"
-                if self.sync_push.is_some() || self.kind == RemoteOperation::Push =>
-            {
-                Some(tr!(REPO_CONFIG_FIRST))
-            }
+            "--recurse-submodules=on-demand" => Some(tr!(REPO_CONFIG_FIRST)),
             _ => None,
         }
     }
@@ -282,7 +280,8 @@ fn preview_pull_for_branch(
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
         sync_push: None,
-        submodules: settings.fetch_modules(),
+        fetch_modules: settings.fetch_modules(),
+        push_submodules: "--no-recurse-submodules",
         update_modules,
         explicit_destination: false,
         state,
@@ -409,8 +408,9 @@ fn preview_push_for_branch(
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
         sync_push: None,
+        fetch_modules: FetchMode::No,
         update_modules: None,
-        submodules: match preferred_config(&target.root, OsStr::new("push.recurseSubmodules"))?
+        push_submodules: match preferred_config(&target.root, OsStr::new("push.recurseSubmodules"))?
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .as_deref()
         {
@@ -1131,6 +1131,7 @@ fn pull_branch(
         .transpose()?
         .flatten();
     let temporary_ref = format!("refs/githalo/pull/{}", operation_id());
+    let modules = FetchPlan::prepare(&state.target.root, preview.fetch_modules)?;
     let mut fetched = None;
     on_progress(RemoteProgress {
         percent: None,
@@ -1139,6 +1140,18 @@ fn pull_branch(
     let result = fetch_for_pull(preview, &temporary_ref, on_progress).and_then(|oid| {
         // Network I/O can outlast a checkout, a commit, or a configuration edit.
         verify_preview(preview)?;
+        if let Some(mut plan) = modules {
+            plan.record_tip(oid.clone());
+            on_progress(RemoteProgress {
+                percent: None,
+                detail: tr!(REPO_CONFIG_FETCH_MODULES).to_owned(),
+            });
+            let errors = plan.fetch(&state.target.root);
+            if !errors.is_empty() {
+                return Err(errors.join("\n"));
+            }
+            verify_preview(preview)?;
+        }
         fetched = match preview.tracking_ref.as_deref() {
             Some(reference)
                 if update_tracking_ref(state, reference, &oid, tracking_before.as_deref())? =>
@@ -1233,7 +1246,7 @@ fn fetch_for_pull(
             "--no-tags",
             "--no-prune",
             "--no-prune-tags",
-            preview.submodules,
+            "--no-recurse-submodules",
             "--no-update-head-ok",
             "--no-auto-maintenance",
             "--no-write-commit-graph",
@@ -1381,7 +1394,7 @@ fn run_push(
         .args([
             "--no-mirror",
             "--no-follow-tags",
-            preview.submodules,
+            preview.push_submodules,
             "--no-prune",
             "--receive-pack",
         ])

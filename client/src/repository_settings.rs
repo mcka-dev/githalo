@@ -186,15 +186,16 @@ impl Values {
         }
     }
 
-    pub(crate) fn fetch_modules(&self) -> &'static str {
+    pub(crate) fn fetch_modules(&self) -> crate::submodule::FetchMode {
+        use crate::submodule::FetchMode;
         match self
             .get(FetchModules)
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("true" | "yes" | "on" | "1") => "--recurse-submodules=yes",
-            Some("on-demand") => "--recurse-submodules=on-demand",
-            _ => "--no-recurse-submodules",
+            Some("true" | "yes" | "on" | "1") => FetchMode::Yes,
+            Some("on-demand") => FetchMode::OnDemand,
+            _ => FetchMode::No,
         }
     }
 
