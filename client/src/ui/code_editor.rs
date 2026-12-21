@@ -10,7 +10,7 @@ use githalo::project_files::{
     FileVersion, GutterDiffHunk, GutterDiffKind, GutterDiffMap, ProjectFileSave,
     rollback_hunk_in_text,
 };
-use githalo::syntax::{self, SyntaxSpan};
+use githalo::syntax::{self, MAX_SHAPED_LINE_BYTES, SyntaxSpan};
 use githalo::workspace::BlameLine;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
@@ -25,6 +25,7 @@ use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
 use super::scrollbar::{compute_vscroll_thumb_geometry, thumb_rgba, track_click_offset};
 
 mod edit_menu;
+mod wrap;
 
 actions!(
     code_editor,
@@ -193,8 +194,6 @@ const MAX_UNDO_STEPS: usize = 200;
 const MAX_UNDO_BYTES: usize = 24 * 1024 * 1024;
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
 const MAX_EXACT_WRAP_LINES: usize = 2_500;
-/// 传给 CoreText / text_system 塑形的单行字节上限，防止超长压缩单行（如 500 KiB JSON）阻塞主线程。
-const MAX_SHAPED_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 struct UndoSnapshot {
@@ -251,9 +250,7 @@ struct WrapHeightCache {
     wrap_width_px: i32,
     font_size_tenths: i32,
     style_revision: u64,
-    line_tops: Vec<Pixels>,
-    line_heights: Vec<Pixels>,
-    total_height: Pixels,
+    rows: wrap::WrapHeights,
 }
 
 #[derive(Default)]
@@ -1253,9 +1250,8 @@ impl CodeEditor {
     fn line_top(&self, line_idx: usize) -> Pixels {
         if self.soft_wrap
             && let Some(cache) = &self.wrap_cache
-            && let Some(&top) = cache.line_tops.get(line_idx)
         {
-            return top;
+            return cache.rows.top(line_idx);
         }
         px(TOP_PADDING + line_idx as f32 * line_height_px())
     }
@@ -1679,16 +1675,13 @@ impl CodeEditor {
         }
         let line_h_px = line_height_px();
         let line_h = px(line_h_px);
-        let mut line_tops = Vec::with_capacity(self.line_starts.len());
         let mut line_heights = Vec::with_capacity(self.line_starts.len());
-        let mut top = px(TOP_PADDING);
 
         let exact = self.line_starts.len() <= MAX_EXACT_WRAP_LINES;
         let chars_per_row =
             ((f32::from(wrap_width) / code_style::mono_char_width_px()).floor() as usize).max(16);
 
         for line_idx in 0..self.line_starts.len() {
-            line_tops.push(top);
             let range = self.line_byte_range(line_idx);
             let line_str = clamp_shaped_line(&self.text[range]);
             let h = if line_str.is_empty() {
@@ -1719,7 +1712,6 @@ impl CodeEditor {
                 px(rows as f32 * line_h_px)
             };
             line_heights.push(h);
-            top += h;
         }
 
         self.wrap_cache = Some(WrapHeightCache {
@@ -1727,9 +1719,7 @@ impl CodeEditor {
             wrap_width_px: width_px,
             font_size_tenths,
             style_revision: style_rev,
-            line_tops,
-            line_heights,
-            total_height: top + px(line_h_px * 2.0),
+            rows: wrap::WrapHeights::new(line_heights, line_h),
         });
     }
 
@@ -1924,26 +1914,22 @@ impl CodeEditor {
 
         let line_h_px = line_height_px();
         let line_h = px(line_h_px);
-        let total_height = if let Some(cache) = &self.wrap_cache
+        let mut total_height = if let Some(cache) = &self.wrap_cache
             && self.soft_wrap
         {
-            cache.total_height
+            cache.rows.total()
         } else {
             px(TOP_PADDING + (self.line_starts.len() as f32 + 2.0) * line_h_px)
         };
 
-        let max_scroll_y = (total_height - bounds.size.height).max(px(0.));
+        let mut max_scroll_y = (total_height - bounds.size.height).max(px(0.));
         if self.follow_caret {
             let caret_line = self.line_index_at(self.caret);
             let caret_top = self.line_top(caret_line);
             let caret_h = if self.soft_wrap
                 && let Some(cache) = &self.wrap_cache
             {
-                cache
-                    .line_heights
-                    .get(caret_line)
-                    .copied()
-                    .unwrap_or(line_h)
+                cache.rows.height(caret_line)
             } else {
                 line_h
             };
@@ -1956,22 +1942,45 @@ impl CodeEditor {
         }
         self.scroll_y = self.scroll_y.clamp(px(0.), max_scroll_y);
 
-        // Determine visible logical line range
-        let view_top = (self.scroll_y - px(line_h_px * 2.0)).max(px(0.));
-        let view_bottom = self.scroll_y + bounds.size.height + px(line_h_px * 2.0);
+        let style = window.text_style();
+        let base_font = style.font();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let shape_line = |editor: &Self, index| {
+            let range = editor.line_byte_range(index);
+            let text = clamp_shaped_line(&editor.text[range.clone()]);
+            let runs = editor.build_line_runs(index, text, range.start, focused, &base_font);
+            window
+                .text_system()
+                .shape_text(SharedString::new(text), font_size, &runs, wrap_width, None)
+                .ok()?
+                .pop()
+        };
+
+        // Measure with the same styled lines we paint, including any font changes.
+        let mut wrapped = None;
         let (first_line, last_line) = if self.soft_wrap
-            && let Some(cache) = &self.wrap_cache
+            && let Some(mut cache) = self.wrap_cache.take()
         {
-            let first = cache
-                .line_tops
-                .partition_point(|&t| t < view_top)
-                .saturating_sub(1);
-            let last = cache
-                .line_tops
-                .partition_point(|&t| t <= view_bottom)
-                .min(self.line_starts.len());
-            (first, last.max((first + 1).min(self.line_starts.len())))
+            let mut scroll = self.scroll_y;
+            let (visible, lines) =
+                cache
+                    .rows
+                    .measure_visible(&mut scroll, bounds.size.height, |index| {
+                        let shaped = shape_line(self, index);
+                        let height = shaped
+                            .as_ref()
+                            .map_or(line_h, |line| line.size(line_h).height.max(line_h));
+                        (height, shaped)
+                    });
+            self.scroll_y = scroll;
+            total_height = cache.rows.total();
+            max_scroll_y = (total_height - bounds.size.height).max(px(0.));
+            self.wrap_cache = Some(cache);
+            wrapped = Some(lines);
+            (visible.start, visible.end)
         } else {
+            let view_top = (self.scroll_y - px(line_h_px * 2.0)).max(px(0.));
+            let view_bottom = self.scroll_y + bounds.size.height + px(line_h_px * 2.0);
             let first = ((f32::from(view_top) - TOP_PADDING).max(0.0) / line_h_px).floor() as usize;
             let last =
                 (((f32::from(view_bottom) - TOP_PADDING).max(0.0) / line_h_px).ceil() as usize + 1)
@@ -1988,28 +1997,17 @@ impl CodeEditor {
         {
             self.start_highlight(false, cx);
         }
-        let style = window.text_style();
-        let base_font = style.font();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-
         let caret_line = self.line_index_at(self.caret);
         let mut prev_blame_oid: Option<&str> = None;
         let mut visible_lines = Vec::with_capacity(last_line.saturating_sub(first_line));
         let mut max_line_width = px(0.);
         for line_idx in first_line..last_line {
-            let range = self.line_byte_range(line_idx);
-            let line_str = clamp_shaped_line(&self.text[range.clone()]);
-            let line_shared = SharedString::new(line_str);
             let top = self.line_top(line_idx);
-            let runs = self.build_line_runs(line_idx, line_str, range.start, focused, &base_font);
-            if let Ok(mut shaped_vec) = window.text_system().shape_text(
-                line_shared.clone(),
-                font_size,
-                &runs,
-                wrap_width,
-                None,
-            ) && let Some(shaped) = shaped_vec.pop()
-            {
+            let line = match &mut wrapped {
+                Some(lines) => lines.pop_front().flatten(),
+                None => shape_line(self, line_idx),
+            };
+            if let Some(shaped) = line {
                 let h = shaped.size(line_h).height.max(line_h);
                 if !self.soft_wrap {
                     max_line_width = max_line_width.max(shaped.width());
@@ -2034,9 +2032,9 @@ impl CodeEditor {
                 };
                 visible_lines.push(RenderedLine {
                     line_idx,
-                    byte_start: range.start,
-                    byte_len: line_str.len(),
-                    text: line_shared,
+                    byte_start: self.line_starts[line_idx],
+                    byte_len: shaped.text.len(),
+                    text: shaped.text.clone(),
                     top,
                     height: h,
                     shaped,
@@ -3481,6 +3479,119 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_log_preserves_logical_rows_and_colors_during_scroll_and_reflow() {
+        let path = Path::new("large.log");
+        let long = format!(
+            "info: App[42] {} 🔋 System.IO.IOException",
+            "запись ".repeat(410)
+        );
+        let text = format!(
+            "{}\n{long}\n\nwarn: next\n{long}",
+            "dbug: row\n".repeat(62_700)
+        );
+        let starts = compute_line_starts(&text);
+        let count = starts.len();
+        let records = text.split('\n').collect::<Vec<_>>();
+        let first_long = count - 4;
+        let line_h = px(20.);
+        let viewport = line_h * 6.;
+        for light in [false, true] {
+            let expected = syntax::highlight_document_for_theme(path, &long, light);
+            let tail = expected[0].last().unwrap();
+            assert!(tail.start > 4096);
+            assert_eq!(&long[tail.start..tail.end], "System.IO.IOException");
+            let mut cache = EditorHighlights::new(path);
+            // Reflow to a narrower width while keeping the same syntax cache.
+            for actual_rows in [45., 93.] {
+                let mut estimates = vec![line_h; count];
+                estimates[first_long] = line_h * 4.;
+                estimates[count - 1] = line_h * 4.;
+                let mut geometry = wrap::WrapHeights::new(estimates, line_h);
+                for (target, offset) in [
+                    (first_long, 0.),
+                    (first_long, 8.5),
+                    (first_long, actual_rows - 2.),
+                    (0, 0.),
+                    (count - 1, 0.),
+                    (first_long, 5.),
+                    (first_long + 2, 0.),
+                ] {
+                    let at_end = target == count - 1;
+                    let mut scroll = if at_end {
+                        geometry.total() - viewport
+                    } else {
+                        geometry.top(target) + line_h * offset
+                    };
+                    let (visible, lines) = geometry.measure_visible(&mut scroll, viewport, |i| {
+                        let height = if records[i] == long {
+                            line_h * actual_rows
+                        } else {
+                            line_h
+                        };
+                        (height, (i, cache.line(i, records[i], light).into_owned()))
+                    });
+                    assert!(visible.contains(&target), "{target} outside {visible:?}");
+                    assert_eq!(lines.len(), visible.len());
+                    if at_end {
+                        assert_eq!(scroll, geometry.total() - viewport);
+                    } else {
+                        assert_eq!(scroll, geometry.top(target) + line_h * offset);
+                    }
+                    if cache.request_log_window(visible.clone(), count) {
+                        let generation = cache.next_generation();
+                        let (start, sample) = cache.sample(&text, &starts);
+                        let rows = syntax::highlight_document_for_theme(path, &sample, light);
+                        assert!(cache.publish(generation, start, rows));
+                    }
+                    for (index, (shaped_index, spans)) in visible.zip(lines) {
+                        assert_eq!(shaped_index, index);
+                        let record = records[index];
+                        let expected = syntax::highlight_document_for_theme(path, record, light);
+                        assert_eq!(spans, expected[0]);
+                        assert_eq!(cache.line(index, record, light).as_ref(), expected[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_viewport_has_no_overlaps_or_gaps_when_estimates_change() {
+        let line_h = px(18.);
+        let viewport = line_h * 20.;
+        let mut rows = wrap::WrapHeights::new(vec![line_h * 3.; 62_701], line_h);
+        let measured = |i: usize| line_h * [1., 9., 2., 1., 4.][i % 5];
+        for index in [40_003, 40_000, 12, 0, 62_693, 31_001] {
+            let mut scroll = rows.top(index) + px(5.);
+            let (visible, lines) =
+                rows.measure_visible(&mut scroll, viewport, |i| (measured(i), i));
+            assert_eq!(rows.top(index) - scroll, px(-5.));
+            assert!(visible.start == 0 || rows.top(visible.start) <= scroll);
+            assert!(rows.top(visible.end) >= scroll + viewport);
+            for (i, line) in visible.zip(lines) {
+                assert_eq!(line, i);
+                assert_eq!(rows.top(i + 1), rows.top(i) + measured(i));
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_jump_inside_overestimated_line_keeps_its_last_row_visible() {
+        let line_h = px(20.);
+        let viewport = line_h * 12.;
+        let mut estimates = vec![line_h; 10_000];
+        estimates[9000] = line_h * 40.;
+        let mut rows = wrap::WrapHeights::new(estimates, line_h);
+        let mut scroll = rows.top(9000) + line_h * 32.;
+        let (visible, _) = rows.measure_visible(&mut scroll, viewport, |i| {
+            (if i == 9000 { line_h * 8. } else { line_h }, ())
+        });
+        assert_eq!(scroll, rows.top(9001) - line_h);
+        assert!(visible.contains(&9000));
+        assert!(rows.top(visible.end) >= scroll + viewport);
+    }
 
     #[test]
     fn log_scroll_and_end_jump_keep_exact_spans_even_when_results_arrive_out_of_order() {

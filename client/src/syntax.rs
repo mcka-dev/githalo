@@ -17,6 +17,9 @@ use syntect::util::LinesWithEndings;
 mod log;
 pub use log::{is_log_path, try_highlight_log_line};
 
+/// Keep the log tokenizer and editor layout on the same bounded UTF-8 prefix.
+pub const MAX_SHAPED_LINE_BYTES: usize = 8 * 1024;
+
 /// Cap full-file syntax highlighting at 8,000 lines so huge logs/dumps stay instant.
 const MAX_HIGHLIGHT_LINES: usize = 8_000;
 /// Cap per-stream diff highlighting lines so massive patches stay responsive.

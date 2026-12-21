@@ -1,6 +1,6 @@
 //! Log records are independent, so a viewer can start highlighting at any line.
 
-use super::{MAX_LINE_BYTES, SyntaxSpan, truncate_to_char_boundary};
+use super::{MAX_SHAPED_LINE_BYTES, SyntaxSpan, truncate_to_char_boundary};
 use regex_automata::meta::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -158,7 +158,7 @@ fn classify(line: &str, m: regex_automata::Match, light: bool) -> Option<SyntaxS
 }
 
 fn highlight_line(regex: &Regex, line: &str, light: bool) -> Vec<SyntaxSpan> {
-    let line = truncate_to_char_boundary(line.trim_end_matches('\r'), MAX_LINE_BYTES);
+    let line = truncate_to_char_boundary(line.trim_end_matches('\r'), MAX_SHAPED_LINE_BYTES);
     regex
         .find_iter(line)
         .filter_map(|m| classify(line, m, light))
@@ -315,13 +315,13 @@ mod tests {
         let spans = tokens(line, false);
         assert!(spans.iter().all(|(_, span)| !span.bold));
         assert!(spans.iter().any(|(s, _)| *s == r#""ERROR""#));
-        let long = format!("warn: {}🚀", "界".repeat(MAX_LINE_BYTES));
+        let long = format!("warn: {}🚀", "界".repeat(MAX_SHAPED_LINE_BYTES));
         assert_eq!(tokens(&long, false)[0].0, "warn:");
     }
 
     #[test]
     fn limits_long_records_without_losing_the_next_line() {
-        let line = format!("info: {}💡ERROR", " ".repeat(MAX_LINE_BYTES - 7));
+        let line = format!("info: {}💡ERROR", " ".repeat(MAX_SHAPED_LINE_BYTES - 7));
         let document = format!("{line}\r\ncrit: stop");
         let rows = highlight_document_for_theme(Path::new("app.log"), &document, false);
         assert_eq!(rows[0].len(), 1);
