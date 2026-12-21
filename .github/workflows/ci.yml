@@ -107,3 +107,19 @@ jobs:
         with:
           name: GitHalo-Windows-x64
           path: ${{ runner.temp }}/githalo-windows/*
+
+  windows-git-compatibility:
+    name: Windows Git 2.43.0 compatibility (x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client -> target
+      - name: Test with Git for Windows 2.43.0
+        shell: pwsh
+        run: ./.github/scripts/test-windows-git-compatibility.ps1 -WorkDirectory "$env:RUNNER_TEMP"
