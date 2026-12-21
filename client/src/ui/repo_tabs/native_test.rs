@@ -6,6 +6,282 @@ use windows_sys::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
+thread_local! {
+    static TAB_CONTROLS: std::cell::RefCell<HashMap<gpui::ElementId, Bounds<Pixels>>> = Default::default();
+}
+
+pub(in crate::ui) fn track(control: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
+    let id = gpui::Element::id(&control).unwrap();
+    control.child(
+        canvas(
+            move |bounds, _, _| {
+                TAB_CONTROLS.with_borrow_mut(|controls| controls.insert(id, bounds));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+fn click(
+    id: impl Into<gpui::ElementId>,
+    button: MouseButton,
+    on_tab: bool,
+    w: &Window,
+    cx: &mut Context<DesktopView>,
+) {
+    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let id = id.into();
+    let mut position = TAB_CONTROLS.with_borrow(|controls| controls[&id].center());
+    if on_tab {
+        // Click the title immediately to the left of the measured close button.
+        position.x -= px(25.);
+    }
+    w.defer(cx, move |w, cx| {
+        w.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            cx,
+        );
+        w.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button,
+                click_count: 1,
+                first_mouse: false,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        w.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    });
+}
+
+fn tab_close_step(
+    step: usize,
+    ids: &[WorktreeId],
+    v: &mut DesktopView,
+    w: &mut Window,
+    cx: &mut Context<DesktopView>,
+) -> bool {
+    use MouseButton::{Left, Middle, Right};
+    let repo = ("close-repo-tab", ids[1].get() as usize);
+    let file = ("close-project-file-tab", 0usize);
+    match step {
+        // A middle click on an inactive pinned repository must respect its lock.
+        0 if v.repo_tabs.ids().len() == 2 => {
+            assert_eq!(v.workspace.selected, Some(ids[0]));
+            click(repo, Middle, true, w, cx);
+        }
+        1 => {
+            assert!(matches!(
+                &v.overlay,
+                Some(Overlay::Dialog(Dialog::CloseRepoTabs { tabs, .. }))
+                    if tabs.len() == 1 && tabs[0].id == ids[1]
+            ));
+            v.close_overlay(w, cx);
+            assert_eq!(v.workspace.selected, Some(ids[0]));
+            v.show_repo_view(Panel::ProjectFiles, cx);
+            v.open_project_file_tab("a.txt".into(), true, w, cx);
+        }
+        2 if v.active_code_editor().is_some() => {
+            v.open_project_file_tab("b.txt".into(), true, w, cx)
+        }
+        3 if v.active_code_editor().is_some() => {
+            let ed = v.active_code_editor().unwrap();
+            ed.update(cx, |ed, cx| ed.insert_selection("edit", w, cx));
+            assert!(ed.read(cx).is_dirty());
+            click(file, Middle, true, w, cx);
+        }
+        4 => {
+            assert_eq!(v.workspace.open_project_files.len(), 1);
+            assert_eq!(
+                v.workspace.active_project_file.as_deref(),
+                Some(std::path::Path::new("b.txt"))
+            );
+            click(file, Middle, false, w, cx);
+        }
+        5 => {
+            assert!(matches!(
+                &v.overlay,
+                Some(Overlay::Dialog(Dialog::UnsavedChanges(PendingDirtyAction::CloseFiles {
+                    paths, ..
+                }))) if paths.len() == 1
+            ));
+            v.close_overlay(w, cx);
+            v.workspace.selected_file = Some("a.txt".into());
+            cx.notify();
+        }
+        // Commit diff, repository version and standalone diff use separate viewers.
+        6 => click("close-commit-diff-tab", Middle, true, w, cx),
+        7 => {
+            assert!(v.workspace.selected_file.is_none());
+            let target = v.active_worktree().unwrap().clone();
+            v.open_repo_version_tab(target, "HEAD".into(), "a.txt".into(), cx);
+        }
+        8 | 10 => {
+            let id = v.custom_tabs.active_id.unwrap();
+            click(("close-custom-tab", id as usize), Middle, true, w, cx);
+        }
+        9 => {
+            assert!(v.custom_tabs.tabs.is_empty());
+            let target = v.active_worktree().unwrap().clone();
+            let file = githalo::history::ChangedFile {
+                path: "b.txt".into(),
+                status: "M".into(),
+                previous_path: None,
+            };
+            v.open_commit_file_diff_tab(target, vec!["HEAD".into()], file, None, cx);
+        }
+        // Cancel once, then discard edits and close the entire document strip.
+        11 => {
+            assert!(v.custom_tabs.tabs.is_empty());
+            let target = v.active_worktree().unwrap().clone();
+            v.open_repo_version_tab(target, "HEAD".into(), "b.txt".into(), cx);
+            v.open_project_file_tab("a.txt".into(), true, w, cx);
+            v.workspace.selected_file = Some("a.txt".into());
+        }
+        12 if v.active_code_editor().is_some() => click(file, Right, true, w, cx),
+        13 | 16 | 19 => {
+            assert!(v.visible_menu(cx).is_some());
+            click("close-all", Left, false, w, cx);
+        }
+        14 | 17 => {
+            let Some(Overlay::Dialog(Dialog::UnsavedChanges(action))) = &v.overlay else {
+                panic!("missing unsaved changes prompt at {step}")
+            };
+            assert!(
+                matches!(action, PendingDirtyAction::CloseFiles { paths, .. } if paths.len() == 2)
+            );
+            if step == 14 {
+                v.close_overlay(w, cx);
+            } else {
+                v.execute_pending_dirty_action(action.clone(), false, w, cx);
+            }
+        }
+        15 => {
+            assert_eq!(v.workspace.open_project_files.len(), 2);
+            assert_eq!(v.custom_tabs.tabs.len(), 1);
+            assert!(v.workspace.selected_file.is_some());
+            click(file, Right, true, w, cx);
+        }
+        // Close both repositories, then reopen a preview and middle-click its X.
+        18 => {
+            assert!(v.workspace.open_project_files.is_empty() && v.custom_tabs.tabs.is_empty());
+            assert!(v.workspace.selected_file.is_none());
+            assert_eq!(v.repo_tabs.ids().len(), 2);
+            click(repo, Right, true, w, cx);
+        }
+        20 => {
+            let Some(Overlay::Dialog(Dialog::CloseRepoTabs { tabs, anchor })) = &v.overlay else {
+                panic!("missing pinned tabs prompt")
+            };
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(*anchor, None);
+            let tabs = tabs.clone();
+            v.close_overlay(w, cx);
+            v.confirm_close_tabs(tabs, None, w, cx);
+        }
+        21 => {
+            assert!(v.repo_tabs.ids().is_empty() && v.workspace.selected.is_none());
+            assert_eq!(v.workspace.repos.len(), 2);
+            v.request_tab(ids[1], None, false, None, w, cx);
+        }
+        22 if v.workspace.selected == Some(ids[1]) => {
+            assert_eq!(v.repo_tabs.rail.preview, Some(ids[1]));
+            click(repo, Middle, false, w, cx);
+        }
+        23 => {
+            assert!(v.overlay.is_none());
+            assert!(v.repo_tabs.ids().is_empty() && v.workspace.selected.is_none());
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
+fn native_tab_middle_click_and_close_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("workspace.sqlite3");
+    let roots = ["Alpha", "Beta"].map(|name| {
+        let path = dir.path().join(name);
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(path.join("a.txt"), "first").unwrap();
+        std::fs::write(path.join("b.txt"), "second").unwrap();
+        path.canonicalize().unwrap()
+    });
+    let ids = githalo::registry::Registry::open(&db)
+        .unwrap()
+        .register_batch(&roots, None)
+        .unwrap();
+    let prefs = AppPreferences {
+        open_tabs: ids.iter().map(|id| id.get()).collect(),
+        ..Default::default()
+    };
+    let previous = std::env::var_os("GITHALO_DB");
+    // Run in a separate test process with an isolated profile.
+    unsafe { std::env::set_var("GITHALO_DB", &db) };
+    let done = Arc::new(Mutex::new(false));
+    let result = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            bind_keys(cx);
+            let options = detached::options("Tab close test".into(), None, cx);
+            let opened = cx.open_window(options, |w, cx| {
+                cx.new(|cx| DesktopView::new(w, prefs, None, cx))
+            });
+            let background = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut step = 0;
+                for _ in 0..180 {
+                    background.timer(Duration::from_millis(130)).await;
+                    let advance = handle
+                        .update(cx, |v, w, cx| tab_close_step(step, &ids, v, w, cx))
+                        .unwrap();
+                    if advance {
+                        step += 1;
+                    }
+                    if step == 24 {
+                        break;
+                    }
+                }
+                *done.lock().unwrap() = step == 24;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    unsafe {
+        if let Some(value) = previous {
+            std::env::set_var("GITHALO_DB", value);
+        } else {
+            std::env::remove_var("GITHALO_DB");
+        }
+    }
+    assert!(*result.lock().unwrap());
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, Vec<WorktreeId>) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("workspace.sqlite3");

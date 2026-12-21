@@ -2882,9 +2882,13 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PendingDirtyAction::CloseFiles { target, paths } => {
+            PendingDirtyAction::CloseFiles {
+                target,
+                paths,
+                related,
+            } => {
                 if self.active_worktree() == Some(&target) {
-                    self.force_close_project_files(&paths, cx);
+                    self.force_close_project_files(&paths, related, cx);
                 }
             }
             PendingDirtyAction::ReloadFile(path) => {

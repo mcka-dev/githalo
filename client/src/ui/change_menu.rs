@@ -1883,7 +1883,6 @@ impl DesktopView {
             .map(|tab| {
                 let is_active = self.custom_tabs.active_id == Some(tab.id);
                 let tab_id = tab.id;
-                let close_id = tab.id;
                 let leading = match &tab.kind {
                     CustomMainTabKind::Diff { path, .. } => file_type_icon(path),
                     CustomMainTabKind::RepoVersion { path, .. } => file_type_icon(path),
@@ -1897,17 +1896,20 @@ impl DesktopView {
                 .pr(px(4.))
                 .child(leading)
                 .child(elide(tab.title.clone()).max_w(px(190.)))
-                .child(
-                    workspace_tab_close(
-                        ("close-custom-tab", close_id as usize),
-                        tr!(CHANGE_CLOSE_TAB),
+                .map(|tab| {
+                    closable_tab(
+                        tab,
+                        workspace_tab_close(
+                            ("close-custom-tab", tab_id as usize),
+                            tr!(CHANGE_CLOSE_TAB),
+                        ),
+                        cx,
+                        move |view, _, cx| {
+                            view.custom_tabs.close(tab_id);
+                            cx.notify();
+                        },
                     )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
-                        view.custom_tabs.close(close_id);
-                        cx.notify();
-                    })),
-                )
+                })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.deactivate_other_main_panes(cx);
                     view.custom_tabs.active_id = Some(tab_id);

@@ -319,22 +319,23 @@ impl DesktopView {
                                             .child(elide(label).max_w(px(150.)).when(dirty, |t| {
                                                 t.text_color(rgb(theme().warning))
                                             }))
-                                            .child(
-                                                workspace_tab_close(
-                                                    ("close-project-file-tab", idx),
-                                                    tr!(LOG_CLOSE_FILE_TAB),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        cx.stop_propagation();
+                                            .map(|tab| {
+                                                closable_tab(
+                                                    tab,
+                                                    workspace_tab_close(
+                                                        ("close-project-file-tab", idx),
+                                                        tr!(LOG_CLOSE_FILE_TAB),
+                                                    ),
+                                                    cx,
+                                                    move |view, window, cx| {
                                                         view.request_close_project_file(
                                                             p_close.to_path_buf(),
                                                             window,
                                                             cx,
                                                         );
                                                     },
-                                                )),
-                                            )
+                                                )
+                                            })
                                             .on_aux_click(cx.listener(
                                                 move |view, event: &gpui::ClickEvent, window, cx| {
                                                     if event.is_right_click() {
@@ -380,6 +381,20 @@ impl DesktopView {
                                             },
                                         ))
                                         .child(elide(tab_label).max_w(px(180.)))
+                                        .pr(px(4.))
+                                        .map(|tab| {
+                                            closable_tab(
+                                                tab,
+                                                icon_button(
+                                                    "close-commit-diff-tab",
+                                                    Icon::Close,
+                                                    tr!(LOG_CLOSE_COMMIT_DIFF),
+                                                )
+                                                .size(px(22.)),
+                                                cx,
+                                                |view, _, cx| view.close_diff(cx),
+                                            )
+                                        })
                                         .when(
                                             !commit_diff,
                                             |tab| {
@@ -396,17 +411,6 @@ impl DesktopView {
                                                     view.expand_commit_diff(window, cx);
                                                 }))
                                             },
-                                        ),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            "close-commit-diff-tab",
-                                            Icon::Close,
-                                            tr!(LOG_CLOSE_COMMIT_DIFF),
-                                        )
-                                        .size(px(22.))
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| view.close_diff(cx)),
                                         ),
                                     )
                                 })

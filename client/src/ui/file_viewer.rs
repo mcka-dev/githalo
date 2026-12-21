@@ -40,6 +40,44 @@ pub(super) struct FileTabTarget {
     active: bool,
 }
 
+/// Snapshot the other documents on the same strip before an unsaved-files prompt.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RelatedTabs {
+    custom: Vec<u64>,
+    commit_diff: Option<(Option<String>, Option<String>, PathBuf)>,
+}
+
+impl RelatedTabs {
+    fn capture(view: &DesktopView) -> Self {
+        let workspace = &view.workspace;
+        Self {
+            custom: view.custom_tabs.tabs.iter().map(|tab| tab.id).collect(),
+            commit_diff: workspace.selected_file.as_ref().map(|path| {
+                (
+                    workspace.selected_commit.clone(),
+                    workspace.selected_file_parent.clone(),
+                    path.clone(),
+                )
+            }),
+        }
+    }
+
+    fn close(self, view: &mut DesktopView) {
+        for id in self.custom {
+            view.custom_tabs.close(id);
+        }
+        let workspace = &mut view.workspace;
+        if let Some((commit, parent, path)) = self.commit_diff
+            && workspace.selected_commit == commit
+            && workspace.selected_file_parent == parent
+            && workspace.selected_file.as_ref() == Some(&path)
+        {
+            view.commit_diff_expanded = false;
+            workspace.dispatch(Action::CloseDiff);
+        }
+    }
+}
+
 impl FileTabTarget {
     fn index(&self, view: &DesktopView) -> Option<usize> {
         if view.active_worktree() != Some(&self.worktree) {
@@ -1038,7 +1076,7 @@ impl DesktopView {
             return Vec::new();
         };
         let copy = Rc::clone(tab);
-        let mut items = Vec::with_capacity(6);
+        let mut items = Vec::with_capacity(7);
         items.extend([
             menu_item(
                 "copy-file-tab-path",
@@ -1085,7 +1123,12 @@ impl DesktopView {
                         .filter(|(index, _)| scope.includes(*index, anchor))
                         .map(|(_, file)| file.path.clone())
                         .collect();
-                    view.request_close_project_files(paths, window, cx);
+                    let related = if scope == CloseScope::All {
+                        RelatedTabs::capture(view)
+                    } else {
+                        RelatedTabs::default()
+                    };
+                    view.request_close_project_files(paths, related, window, cx);
                 },
             ));
         }
@@ -1098,12 +1141,13 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_close_project_files(vec![path], window, cx);
+        self.request_close_project_files(vec![path], RelatedTabs::default(), window, cx);
     }
 
     fn request_close_project_files(
         &mut self,
         paths: Vec<PathBuf>,
+        related: RelatedTabs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1121,16 +1165,23 @@ impl DesktopView {
                 Dialog::UnsavedChanges(PendingDirtyAction::CloseFiles {
                     target,
                     paths: paths.into(),
+                    related,
                 }),
                 window,
                 cx,
             );
             return;
         }
-        self.force_close_project_files(&paths, cx);
+        self.force_close_project_files(&paths, related, cx);
     }
 
-    pub(super) fn force_close_project_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(super) fn force_close_project_files(
+        &mut self,
+        paths: &[PathBuf],
+        related: RelatedTabs,
+        cx: &mut Context<Self>,
+    ) {
+        related.close(self);
         // Close the active file last so the workspace selects a single surviving tab.
         let mut active = None;
         for path in paths.iter().rev() {

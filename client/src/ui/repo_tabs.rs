@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(all(test, windows))]
-mod native_test;
+pub(super) mod native_test;
 use gpui::{
     Bounds, ScrollEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
@@ -143,6 +143,7 @@ impl PendingTabFile {
 pub(super) enum CloseScope {
     This,
     Others,
+    All,
     Left,
     Right,
 }
@@ -152,6 +153,7 @@ impl CloseScope {
         match self {
             Self::This => index == anchor,
             Self::Others => index != anchor,
+            Self::All => true,
             Self::Left => index < anchor,
             Self::Right => index > anchor,
         }
@@ -160,10 +162,11 @@ impl CloseScope {
     pub(super) fn menu(
         close_id: &'static str,
         close_label: &'static str,
-    ) -> [(&'static str, &'static str, Self); 4] {
+    ) -> [(&'static str, &'static str, Self); 5] {
         [
             (close_id, close_label, Self::This),
             ("close-others", tr!(NAV_CLOSE_OTHERS), Self::Others),
+            ("close-all", tr!(NAV_CLOSE_ALL), Self::All),
             ("close-left", tr!(NAV_CLOSE_LEFT), Self::Left),
             ("close-right", tr!(NAV_CLOSE_RIGHT), Self::Right),
         ]
@@ -238,6 +241,15 @@ impl Rail {
         self.ids.retain(|id| self.positions.contains_key(id));
         self.rebuild();
     }
+
+    fn close_anchor(&self, id: WorktreeId, scope: CloseScope) -> Option<WorktreeId> {
+        match scope {
+            CloseScope::This => self.last_other(id),
+            CloseScope::All => None,
+            CloseScope::Others | CloseScope::Left | CloseScope::Right => Some(id),
+        }
+    }
+
     fn last_other(&self, id: WorktreeId) -> Option<WorktreeId> {
         self.recency
             .iter()
@@ -685,7 +697,7 @@ impl DesktopView {
         if tabs.is_empty() {
             return;
         }
-        let anchor = (scope != CloseScope::This).then_some(id);
+        let anchor = rail.close_anchor(id, scope);
         if tabs
             .iter()
             .any(|t| rail.needs_close_confirmation(t.id, self.has_repo_draft(t, cx)))
@@ -713,18 +725,17 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        let Some(active) = self
+        if !self
             .workspace
             .selected
-            .filter(|id| tabs.iter().any(|t| t.id == *id))
-        else {
+            .is_some_and(|id| tabs.iter().any(|t| t.id == id))
+        {
             self.repo_tabs.remove(&tabs);
             self.save_preferences();
             cx.notify();
             return;
-        };
+        }
         let next = anchor
-            .or_else(|| self.repo_tabs.rail.last_other(active))
             .and_then(|v| self.workspace.repo(v))
             .map(|r| r.target.clone());
         // Keep the entire batch intact until the editor's unsaved-changes guard succeeds.
@@ -1101,21 +1112,19 @@ impl DesktopView {
                     .when(pinned, |row| {
                         row.child(icon(Icon::Lock, if active { t.brand } else { t.muted }))
                     })
-                    .child(
-                        icon_button(
-                            ("close-repo-tab", id.get() as usize),
-                            Icon::Close,
-                            tr!(NAV_CLOSE),
+                    .map(|tab| {
+                        closable_tab(
+                            tab,
+                            icon_button(
+                                ("close-repo-tab", id.get() as usize),
+                                Icon::Close,
+                                tr!(NAV_CLOSE),
+                            )
+                            .size(rems(1.25)),
+                            cx,
+                            move |view, window, cx| view.close_repo_tab(id, window, cx),
                         )
-                        .size(rems(1.25))
-                        .block_mouse_except_scroll()
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.close_repo_tab(id, window, cx)
-                            },
-                        )),
-                    )
+                    })
                     .on_click(
                         cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
                             view.request_tab(id, None, event.click_count() >= 2, None, window, cx);
@@ -1126,9 +1135,7 @@ impl DesktopView {
                     )
                     .on_aux_click(cx.listener(
                         move |view, event: &gpui::ClickEvent, window, cx| {
-                            if event.is_middle_click() {
-                                view.close_repo_tab(id, window, cx)
-                            } else if event.is_right_click() {
+                            if event.is_right_click() {
                                 view.open_menu(MenuKind::RepoTab(id), event.position(), window, cx)
                             }
                         },
@@ -1383,6 +1390,8 @@ mod tests {
         let close = |n, scope| rail.close_ids(id(n), scope).collect::<Vec<_>>();
         assert_eq!(close(4, CloseScope::This), [id(4)]);
         assert_eq!(close(4, CloseScope::Others), [id(5), id(2), id(1), id(3)]);
+        assert_eq!(close(4, CloseScope::All), rail.ids);
+        assert!(close(9, CloseScope::All).is_empty());
         assert_eq!(close(4, CloseScope::Left), [id(5), id(2)]);
         assert_eq!(close(4, CloseScope::Right), [id(1), id(3)]);
         assert!(close(5, CloseScope::Left).is_empty());
@@ -1391,6 +1400,44 @@ mod tests {
         // Opening and canceling a menu leaves both order and preview unchanged.
         assert_eq!(rail.ids, [id(5), id(2), id(4), id(1), id(3)]);
         assert_eq!(rail.preview, Some(id(1)));
+    }
+
+    #[test]
+    fn close_all_includes_the_clicked_tab_and_never_reopens_a_recent_tab() {
+        for count in [1, 3] {
+            let mut rail = Rail::default();
+            for n in 1..=count {
+                rail.open(id(n), n != count);
+            }
+            assert_eq!(rail.close_anchor(id(1), CloseScope::All), None);
+            let tabs: Vec<_> = rail.close_ids(id(1), CloseScope::All).collect();
+            assert_eq!(tabs.len(), count as usize);
+            assert_eq!(
+                tabs.iter()
+                    .any(|&t| rail.needs_close_confirmation(t, false)),
+                count > 1
+            );
+            rail.remove(tabs);
+            assert!(rail.ids.is_empty() && rail.positions.is_empty() && rail.recency.is_empty());
+            assert_eq!(rail.preview, None);
+        }
+    }
+
+    #[test]
+    fn both_tab_menus_offer_close_all_even_for_a_single_document() {
+        for (key, title) in [
+            ("close-file", tr!(LOG_CLOSE_FILE_TAB)),
+            ("close-repo", tr!(NAV_CLOSE)),
+        ] {
+            let menu = CloseScope::menu(key, title);
+            let mut all = menu
+                .iter()
+                .filter(|(_, _, scope)| *scope == CloseScope::All);
+            let (_, label, scope) = all.next().unwrap();
+            assert_eq!(*label, "Close all tabs");
+            assert!(scope.includes(0, 0));
+            assert!(all.next().is_none());
+        }
     }
 
     #[test]

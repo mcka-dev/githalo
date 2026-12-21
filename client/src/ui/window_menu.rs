@@ -81,9 +81,10 @@ pub(super) fn shortcut_row(
     shortcut: &'static str,
     checked: bool,
 ) -> gpui::Stateful<Div> {
-    overlay::menu_row(checked)
-        .id(id)
-        .role(Role::MenuItem)
+    let row = overlay::menu_row(checked).id(id);
+    #[cfg(all(test, windows))]
+    let row = super::repo_tabs::native_test::track(row);
+    row.role(Role::MenuItem)
         .when(checked, |row| row.aria_toggled(gpui::Toggled::True))
         .aria_label(label.clone())
         .tab_index(0)

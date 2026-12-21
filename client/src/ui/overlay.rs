@@ -167,6 +167,7 @@ pub(super) enum PendingDirtyAction {
     CloseFiles {
         target: WorktreeTarget,
         paths: Arc<[PathBuf]>,
+        related: super::file_viewer::RelatedTabs,
     },
     ReloadFile(PathBuf),
     SwitchRepo(super::repo_tabs::Switch),

@@ -4140,6 +4140,7 @@ nav-pinned-tip = Pinned tab
 nav-keep = Keep tab open
 nav-close = Close repository tab
 nav-close-others = Close other tabs
+nav-close-all = Close all tabs
 nav-close-left = Close tabs to the left
 nav-close-right = Close tabs to the right
 nav-close-many = Close { $count } repository tabs, including pinned tabs?

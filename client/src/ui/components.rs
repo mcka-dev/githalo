@@ -1597,13 +1597,40 @@ pub(super) fn workspace_tab(
         .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
 }
 
+pub(super) fn closable_tab<V: 'static>(
+    tab: Stateful<Div>,
+    button: Stateful<Div>,
+    cx: &Context<V>,
+    close: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> Stateful<Div> {
+    // The close button blocks the parent hitbox, so both need the middle-click handler.
+    #[cfg(all(test, windows))]
+    let button = super::repo_tabs::native_test::track(button);
+    let middle_close = close.clone();
+    let middle =
+        move |view: &mut V, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<V>| {
+            if event.is_middle_click() {
+                cx.stop_propagation();
+                middle_close(view, window, cx);
+            }
+        };
+    tab.on_aux_click(cx.listener(middle.clone())).child(
+        button
+            .block_mouse_except_scroll()
+            .on_aux_click(cx.listener(middle))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                close(view, window, cx);
+            })),
+    )
+}
+
 pub(super) fn workspace_tab_close(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .block_mouse_except_scroll()
         .role(Role::Button)
         .aria_label(label.into())
         .size(px(16.))
