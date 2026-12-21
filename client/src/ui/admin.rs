@@ -3466,6 +3466,8 @@ impl DesktopView {
         if self.git_access.applying {
             return;
         }
+        #[cfg(windows)]
+        self.refresh_git_path_preview(cx);
         self.git_probe_seq = self.git_probe_seq.wrapping_add(1);
         let seq = self.git_probe_seq;
         self.git_probing = true;
@@ -3555,6 +3557,8 @@ impl DesktopView {
 
     pub(super) fn clear_global_git_path(&mut self, cx: &mut Context<Self>) {
         if !self.git_path.is_empty() {
+            #[cfg(windows)]
+            self.git_update.target_changed();
             self.git_path.clear();
             self.apply_and_save_git_paths(
                 tr!(SETTINGS_RESTORED_DEFAULT_GIT_SYSTEM_PATH).to_owned(),
@@ -3607,6 +3611,19 @@ impl DesktopView {
         );
         self.schedule_git_path_dialog_probe(0, cx);
         path_input.focus_handle(cx).focus(window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn refresh_git_path_preview(&mut self, cx: &mut Context<Self>) {
+        // Setup may have run while the path editor was still open. Recheck
+        // its own input, which can differ from the saved default.
+        if let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &self.overlay
+            && let Some(Ok(info)) = &dialog.probe_result
+            && info.executable.is_absolute()
+            && !githalo::wsl::is_wsl_path(&info.executable)
+        {
+            self.schedule_git_path_dialog_probe(0, cx);
+        }
     }
 
     fn schedule_git_path_dialog_probe(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
@@ -3820,6 +3837,40 @@ impl DesktopView {
             div()
         };
 
+        #[cfg(windows)]
+        let probe_banner = if !dialog.probing
+            && wsl_distro.is_none()
+            && let Some(Ok(info)) = &dialog.probe_result
+            && let Some(warning) = super::git_update::version_warning(info)
+        {
+            let check_default =
+                dialog.repo.is_none() && info.supports_windows_update && !self.git_update.busy();
+            probe_banner
+                .bg(rgb(theme().warn_bg))
+                .border_color(rgb(theme().warn_border))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().warning))
+                        .child(warning),
+                )
+                .child(div().flex().pt(px(4.)).child(if check_default {
+                    text_button("save-check-git", tr!(GFW_SAVE_CHECK), false).on_click(cx.listener(
+                        |view, _, window, cx| {
+                            if view.submit_git_path_config(window, cx) {
+                                view.check_saved_git(cx);
+                            }
+                        },
+                    ))
+                } else {
+                    text_button("download-selected-git", tr!(GFW_DOWNLOAD), false).on_click(
+                        |_, _, cx| cx.open_url(githalo::updater::git_windows::DOWNLOAD_PAGE),
+                    )
+                }))
+        } else {
+            probe_banner
+        };
+
         let return_to_settings = dialog.return_to_settings;
         let has_initial_override = match &dialog.repo {
             Some((_, _, root)) => self.lookup_repo_git_override(root).is_some(),
@@ -3831,11 +3882,9 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .on_action(
-                cx.listener(|view, _: &Confirm, window, cx| {
-                    view.submit_git_path_config(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                view.submit_git_path_config(window, cx);
+            }))
             .child(dialog_heading(title))
             .child(
                 div()
@@ -3979,13 +4028,13 @@ impl DesktopView {
         }
     }
 
-    fn submit_git_path_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_git_path_config(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &self.overlay else {
-            return;
+            return false;
         };
         let input = dialog.path_input.read(cx);
         if input.is_composing() {
-            return;
+            return false;
         }
         let raw = input.text().trim().to_owned();
         let repo = dialog.repo.clone();
@@ -4001,7 +4050,7 @@ impl DesktopView {
                     d.error = Some(error.into());
                     cx.notify();
                 }
-                return;
+                return false;
             }
         }
 
@@ -4017,6 +4066,10 @@ impl DesktopView {
                 }
             }
             None => {
+                #[cfg(windows)]
+                if self.git_path != raw {
+                    self.git_update.target_changed();
+                }
                 self.git_path = raw.clone();
                 if raw.is_empty() {
                     tr!(SETTINGS_RESTORED_DEFAULT_GIT_SYSTEM_PATH).to_owned()
@@ -4031,6 +4084,7 @@ impl DesktopView {
         } else {
             self.close_overlay(window, cx);
         }
+        true
     }
 
     pub(super) fn lookup_repo_proxy_override(

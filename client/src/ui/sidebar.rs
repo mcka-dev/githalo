@@ -2700,7 +2700,7 @@ impl DesktopView {
             return;
         }
         self.notice = None;
-        self.dispatch(Action::AddRepos { paths, group }, cx);
+        self.open_repository_paths(paths, group, cx);
     }
 
     fn drop_repo_to_group(

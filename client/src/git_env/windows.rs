@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -34,6 +34,27 @@ pub(super) fn installed_git() -> Option<PathBuf> {
     installed_git_with(read_string)
 }
 
+fn registered_roots(
+    read: impl Fn(HKEY, &str, &str) -> Option<OsString>,
+) -> impl Iterator<Item = PathBuf> {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(move |key| read(key, r"Software\GitForWindows", "InstallPath"))
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+}
+
+pub(crate) fn is_registered_git_root(root: &Path) -> bool {
+    matches_registration(root, read_string)
+}
+
+fn matches_registration(root: &Path, read: impl Fn(HKEY, &str, &str) -> Option<OsString>) -> bool {
+    let Ok(target) = root.canonicalize() else {
+        return false;
+    };
+    registered_roots(read).any(|path| path.canonicalize().is_ok_and(|path| path == target))
+}
+
 fn installed_git_with(read: impl Fn(HKEY, &str, &str) -> Option<OsString>) -> Option<PathBuf> {
     let machine = read(
         HKEY_LOCAL_MACHINE,
@@ -43,16 +64,29 @@ fn installed_git_with(read: impl Fn(HKEY, &str, &str) -> Option<OsString>) -> Op
     let user = read(HKEY_CURRENT_USER, "Environment", "Path");
     let paths = [machine, user];
     let directories = paths.iter().flatten().flat_map(std::env::split_paths);
-    let registered = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
-        .into_iter()
-        .filter_map(|key| read(key, r"Software\GitForWindows", "InstallPath"))
-        .map(|root| PathBuf::from(root).join("cmd"));
+    let registered = registered_roots(read).map(|root| root.join("cmd"));
     super::find_windows_git(directories.chain(registered))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_only_matches_the_selected_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Git");
+        let bundled = root.join("embedded");
+        std::fs::create_dir_all(&bundled).unwrap();
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let read = |key, subkey: &str, name: &str| {
+                (key == hive && subkey == r"Software\GitForWindows" && name == "InstallPath")
+                    .then(|| root.as_os_str().to_owned())
+            };
+            assert!(matches_registration(&root.canonicalize().unwrap(), read));
+            assert!(!matches_registration(&bundled, read));
+        }
+    }
 
     #[test]
     fn installation_becomes_visible_through_fresh_machine_or_user_settings() {

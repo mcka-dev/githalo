@@ -1,8 +1,11 @@
 use super::DesktopView;
 use githalo::git_env::{GitProbeResult, ScopedGit};
-use githalo::workspace::WorktreeId;
+use githalo::workspace::{Action, GroupId, WorktreeId};
 use gpui::{AppContext, Context};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 pub(super) struct GitAccessChanged;
 impl gpui::EventEmitter<GitAccessChanged> for DesktopView {}
@@ -11,15 +14,33 @@ impl gpui::EventEmitter<GitAccessChanged> for DesktopView {}
 const GIT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(windows)]
-fn missing_git_file(executable: &Path) -> Option<String> {
-    // WSL probes return Linux paths. Never start a distribution to poll Git.
-    if !executable.is_absolute() || executable.is_file() {
-        return None;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitFileState {
+    Missing,
+    Present {
+        created: u64,
+        modified: u64,
+        size: u64,
+    },
+}
+
+#[cfg(windows)]
+impl GitFileState {
+    fn changed_from(self, previous: Option<Self>) -> bool {
+        previous.map_or(self == Self::Missing, |old| old != self)
     }
-    Some(githalo::tr_format!(
-        GitPathPathDoesNotExistOrCannotBeAccessed,
-        path = executable.display()
-    ))
+
+    fn read(executable: &Path) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::metadata(executable) {
+            Ok(meta) if meta.is_file() => Self::Present {
+                created: meta.creation_time(),
+                modified: meta.last_write_time(),
+                size: meta.file_size(),
+            },
+            _ => Self::Missing,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +119,8 @@ pub(super) struct GitAccess {
     synced: Option<(u64, u64)>,
     // One background check per installation, even for inherited overrides.
     probes: HashMap<ScopedGit, (u64, GitStatus)>,
+    #[cfg(windows)]
+    version_warnings: HashMap<ScopedGit, String>,
 }
 
 impl GitAccess {
@@ -152,9 +175,33 @@ impl GitAccess {
         {
             let recovered = available.recovered(ok);
             *available = GitStatus::from_probe(Some(ok));
+            #[cfg(windows)]
+            if !ok {
+                self.version_warnings.remove(git);
+            }
             return recovered;
         }
         false
+    }
+
+    #[cfg(windows)]
+    fn record_version(&mut self, git: &ScopedGit, probe: &GitProbeResult) -> bool {
+        if let Some(warning) = super::git_update::version_warning(probe) {
+            self.version_warnings.insert(git.clone(), warning);
+            false
+        } else {
+            self.version_warnings.remove(git).is_some()
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn version_warning(&self, root: &Path) -> Option<&str> {
+        if self.version_warnings.is_empty() || githalo::wsl::is_wsl_path(root) {
+            return None;
+        }
+        self.version_warnings
+            .get(&ScopedGit::for_repo(root)?)
+            .map(String::as_str)
     }
 
     fn status(&self, git: Option<&ScopedGit>, default: GitStatus) -> GitStatus {
@@ -169,12 +216,105 @@ impl GitAccess {
     }
 }
 
+// A probe started before a path change or verified installation must not
+// overwrite the version now displayed in Preferences and the status bar.
+fn publish_git_probe(
+    cache: &mut Option<Result<GitProbeResult, String>>,
+    current: u64,
+    seq: u64,
+    result: Result<GitProbeResult, String>,
+) -> Option<bool> {
+    if seq != current {
+        return None;
+    }
+    // Both probes can succeed even when the previous Git could not read
+    // repositories. Refresh stale reads once, not on every window activation.
+    let changed = matches!((cache.as_ref(), &result), (Some(Ok(old)), Ok(new))
+        if old.version_line != new.version_line
+            || (old.executable != new.executable
+                && githalo::platform::display_path(&old.executable) != githalo::platform::display_path(&new.executable)));
+    *cache = Some(result);
+    Some(changed)
+}
+
+// The picker and a drop can arrive before the first probe finishes or before
+// the next retry sees a new installation. Keep the original paths and group.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct PendingRepoOpens(Vec<(Vec<PathBuf>, Option<GroupId>)>);
+
+#[cfg(windows)]
+impl PendingRepoOpens {
+    fn submit(
+        &mut self,
+        paths: Vec<PathBuf>,
+        group: Option<GroupId>,
+        status: GitStatus,
+        configured: &str,
+    ) -> Option<Action> {
+        if status != GitStatus::Available
+            && configured.trim().is_empty()
+            && paths.iter().any(|path| ScopedGit::for_repo(path).is_none())
+        {
+            self.0.push((paths, group));
+            return None;
+        }
+        Some(Action::AddRepos { paths, group })
+    }
+
+    fn finish(&mut self, available: bool) -> impl Iterator<Item = Action> + use<> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .filter_map(move |(mut paths, group)| {
+                if !available {
+                    // A missing Git must not turn a repository into a container scan.
+                    paths.retain(|path| ScopedGit::for_repo(path).is_some());
+                }
+                (!paths.is_empty()).then_some(Action::AddRepos { paths, group })
+            })
+    }
+}
+
 impl DesktopView {
+    pub(super) fn open_repository_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        group: Option<GroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        let Some(action) =
+            self.pending_repo_opens
+                .submit(paths, group, self.default_git_status(), &self.git_path)
+        else {
+            // An in-flight startup probe may predate the installation.
+            if self.pending_repo_opens.0.len() == 1 {
+                self.refresh_global_git_probe(cx);
+            }
+            return;
+        };
+        #[cfg(not(windows))]
+        let action = Action::AddRepos { paths, group };
+        self.dispatch(action, cx);
+    }
+
     pub(super) fn git_access_changed(&mut self, reload: bool, cx: &mut Context<Self>) {
         if reload {
             // A user-initiated Reload also requests a probe. Don't recursively probe here.
             self.workspace.dispatch(githalo::workspace::Action::Reload);
             self.sync_after_dispatch(cx);
+        }
+        #[cfg(windows)]
+        if !self.git_probing
+            && !self.pending_repo_opens.0.is_empty()
+            && let Some(result) = &self.git_probe_cache
+        {
+            if let Err(error) = result {
+                self.notice = Some(error.clone());
+            }
+            for action in self.pending_repo_opens.finish(result.is_ok()) {
+                self.dispatch(action, cx);
+            }
         }
         if self.popup_menu_visible
             && let Some(handle) = self.popup_menu
@@ -191,20 +331,26 @@ impl DesktopView {
         result: Result<GitProbeResult, String>,
         cx: &mut Context<Self>,
     ) {
-        if seq != self.git_probe_seq {
-            return;
-        }
         let recovered = self.default_git_status().recovered(result.is_ok());
+        let Some(changed) =
+            publish_git_probe(&mut self.git_probe_cache, self.git_probe_seq, seq, result)
+        else {
+            return;
+        };
         #[cfg(windows)]
-        let rerouted = result
+        let rerouted = self
+            .git_probe_cache
             .as_ref()
-            .is_ok_and(githalo::git_env::use_probed_default);
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(githalo::git_env::use_probed_default);
         #[cfg(not(windows))]
         let rerouted = false;
         self.git_probing = false;
-        self.git_probe_cache = Some(result);
         #[cfg(windows)]
         {
+            if changed {
+                self.git_update.target_changed();
+            }
             self.git_update_probe_ready(cx);
             if let Some(Ok(probe)) = &self.git_probe_cache {
                 self.watch_git_file(seq, None, &probe.executable, cx);
@@ -216,7 +362,7 @@ impl DesktopView {
                 self.retry_missing_git(seq, cx);
             }
         }
-        self.git_access_changed(recovered || rerouted, cx);
+        self.git_access_changed(recovered || rerouted || changed, cx);
     }
 
     #[cfg(windows)]
@@ -227,36 +373,55 @@ impl DesktopView {
         executable: &Path,
         cx: &mut Context<Self>,
     ) {
-        if !executable.is_absolute() {
+        // Never start a WSL distribution just to observe an executable.
+        if !executable.is_absolute() || githalo::wsl::is_wsl_path(executable) {
             return;
         }
         let mut path = executable.to_owned();
         cx.spawn(async move |view, cx| {
+            let mut previous = None;
             loop {
-                cx.background_executor().timer(GIT_CHECK_INTERVAL).await;
+                if previous.is_some() {
+                    cx.background_executor().timer(GIT_CHECK_INTERVAL).await;
+                }
                 if view.read_with(cx, |v, _| v.git_probe_seq).ok() != Some(seq) {
                     return;
                 }
                 // Only check metadata while Git is healthy. A newer probe owns its own watch.
-                let (file, error) = cx
+                let (file, state) = cx
                     .background_spawn(async move {
-                        let error = missing_git_file(&path);
-                        (path, error)
+                        let state = GitFileState::read(&path);
+                        (path, state)
                     })
                     .await;
                 path = file;
-                if let Some(error) = error {
-                    let _ = view.update(cx, |v, cx| {
-                        if v.git_probe_seq != seq {
-                            return;
-                        }
-                        if let Some(git) = scope.as_ref() {
-                            v.git_access.complete(git, seq, false);
-                            v.git_access_changed(false, cx);
-                        } else {
-                            v.finish_git_probe(seq, Err(error), cx);
-                        }
-                    });
+                if !state.changed_from(previous.replace(state)) {
+                    continue;
+                }
+                let keep_watching = view.update(cx, |v, cx| {
+                    if v.git_probe_seq != seq {
+                        return false;
+                    }
+                    if state != GitFileState::Missing {
+                        // A new generation also rechecks repository overrides.
+                        v.refresh_global_git_probe(cx);
+                        return false;
+                    }
+                    if let Some(git) = scope.as_ref() {
+                        v.git_access.complete(git, seq, false);
+                        v.git_access_changed(false, cx);
+                        true
+                    } else {
+                        let error = githalo::tr_format!(
+                            GitPathPathDoesNotExistOrCannotBeAccessed,
+                            path = path.display()
+                        );
+                        v.finish_git_probe(seq, Err(error), cx);
+                        // System Git already has a PATH/registry discovery loop.
+                        !v.git_path.trim().is_empty()
+                    }
+                });
+                if !matches!(keep_watching, Ok(true)) {
                     return;
                 }
             }
@@ -394,9 +559,13 @@ impl DesktopView {
                     }
                     let recovered = view.git_access.complete(&git, seq, probe.is_ok());
                     #[cfg(windows)]
-                    if let Ok(probe) = probe {
+                    let recovered = if let Ok(probe) = probe {
+                        let upgraded = view.git_access.record_version(&git, &probe);
                         view.watch_git_file(seq, Some(git), &probe.executable, cx);
-                    }
+                        recovered || upgraded
+                    } else {
+                        recovered
+                    };
                     view.git_access_changed(recovered, cx);
                 });
             })
@@ -422,6 +591,194 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn first_open_waits_for_current_git_and_is_dispatched_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("new git.cmd");
+        let probe = || githalo::git_env::probe_desktop_git(None, git.to_str().unwrap());
+        let mut cache = Some(probe());
+        assert!(cache.as_ref().unwrap().is_err());
+        let mut pending = PendingRepoOpens::default();
+        let folder = dir.path().join("first repo");
+        let file = folder.join("file.txt");
+        for (path, status) in [
+            (&folder, GitStatus::Unavailable),
+            (&file, GitStatus::Checking),
+        ] {
+            assert!(
+                pending
+                    .submit(vec![path.clone()], None, status, "")
+                    .is_none()
+            );
+        }
+        std::fs::write(&git, "@echo git version 2.43.0.windows.1\r\n").unwrap();
+        assert_eq!(
+            publish_git_probe(&mut cache, 2, 1, Err("stale".into())),
+            None
+        );
+        assert_eq!(publish_git_probe(&mut cache, 2, 2, probe()), Some(false));
+        let ready = cache.as_ref().unwrap().is_ok();
+        assert!(ready);
+        let mut opens = pending.finish(ready);
+        for path in [folder, file] {
+            assert!(
+                matches!(opens.next(), Some(Action::AddRepos { paths, group: None }) if paths == [path])
+            );
+        }
+        assert!(opens.next().is_none());
+        assert!(pending.finish(true).next().is_none());
+        assert!(
+            pending
+                .submit(vec![dir.path().to_owned()], None, GitStatus::Available, "")
+                .is_some()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_first_open_does_not_scan_or_replay_and_preserves_independent_git_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("default");
+        let custom = dir.path().join("custom");
+        let wsl = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\repo");
+        githalo::git_env::set_test_repo_override(&custom, Some(&dir.path().join("git.exe")));
+        let mut pending = PendingRepoOpens::default();
+        let missing = GitStatus::Unavailable;
+        assert!(
+            pending
+                .submit(vec![native.clone()], None, missing, "")
+                .is_none()
+        );
+        assert!(pending.finish(false).next().is_none());
+        assert!(pending.finish(true).next().is_none());
+        for path in [&custom, &wsl] {
+            assert!(
+                pending
+                    .submit(vec![path.clone()], None, missing, "")
+                    .is_some()
+            );
+        }
+        assert!(
+            pending
+                .submit(vec![native.clone()], None, missing, "custom.exe")
+                .is_some()
+        );
+        assert!(
+            pending
+                .submit(vec![native, wsl.clone(), custom.clone()], None, missing, "")
+                .is_none()
+        );
+        assert!(
+            matches!(pending.finish(false).next(), Some(Action::AddRepos { paths, .. }) if paths == [wsl, custom.clone()])
+        );
+        githalo::git_env::set_test_repo_override(&custom, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_git_in_place_refreshes_the_warning_without_polling_unchanged_versions() {
+        use super::super::git_update::version_warning;
+        use githalo::git_env::probe_desktop_git;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock-git.cmd");
+        let probe = || probe_desktop_git(None, path.to_str().unwrap()).unwrap();
+        std::fs::write(&path, "@echo git version 2.30.2.windows.1\r\n").unwrap();
+        let old = GitFileState::read(&path);
+        assert!(!old.changed_from(None));
+        assert!(!GitFileState::read(&path).changed_from(Some(old)));
+        assert!(version_warning(&probe()).is_some());
+
+        // Change the length too, independent of filesystem timestamp resolution.
+        std::fs::write(&path, "@echo off\r\necho git version 2.43.0.windows.1\r\n").unwrap();
+        let updated = GitFileState::read(&path);
+        assert!(updated.changed_from(Some(old)));
+        assert!(updated.changed_from(Some(GitFileState::Missing)));
+        assert!(version_warning(&probe()).is_none());
+        assert!(!GitFileState::read(&path).changed_from(Some(updated)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn returning_from_setup_to_the_same_path_does_not_reload_or_clear_success() {
+        let mut git = GitProbeResult {
+            executable: r"\\?\C:\Program Files\Git\cmd\git.exe".into(),
+            version_line: "git version 2.56.1.windows.2".into(),
+            is_system_default: true,
+            supports_windows_update: true,
+        };
+        let mut cache = Some(Ok(git.clone()));
+        git.executable = r"C:\Program Files\Git\cmd\git.exe".into();
+        assert_eq!(publish_git_probe(&mut cache, 2, 2, Ok(git)), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_supported_git_with_an_older_build_restores_the_warning() {
+        use super::super::git_update::version_warning;
+        use githalo::git_env::probe_desktop_git;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock-git.cmd");
+        let read = || probe_desktop_git(None, path.to_str().unwrap()).unwrap();
+        std::fs::write(&path, "@echo git version 2.43.0.windows.1\r\n").unwrap();
+        let original = GitFileState::read(&path);
+        let supported = read();
+        assert!(version_warning(&supported).is_none());
+        let mut cache = Some(Ok(supported.clone()));
+
+        // Same path and size. Set a distinct timestamp even on coarse filesystems.
+        std::fs::write(&path, "@echo git version 2.42.9.windows.1\r\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        assert!(GitFileState::read(&path).changed_from(Some(original)));
+        assert_eq!(publish_git_probe(&mut cache, 2, 2, Ok(read())), Some(true));
+        assert_eq!(publish_git_probe(&mut cache, 2, 1, Ok(supported)), None);
+        let warning = version_warning(cache.as_ref().unwrap().as_ref().unwrap()).unwrap();
+        assert!(warning.contains("2.42.9") && warning.contains("2.43.0"));
+        assert_eq!(publish_git_probe(&mut cache, 3, 3, Ok(read())), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changing_the_default_executable_clears_the_warning_and_ignores_late_results() {
+        use super::super::git_update::version_warning;
+        use githalo::git_env::probe_desktop_git;
+        let dir = tempfile::tempdir().unwrap();
+        let select = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("@echo git version {version}.windows.1\r\n")).unwrap();
+            probe_desktop_git(None, path.to_str().unwrap()).unwrap()
+        };
+        let old = select("old.cmd", "2.42.9");
+        for version in ["2.43.0", "2.56.1"] {
+            let mut cache = Some(Ok(old.clone()));
+            let selected = select("new.cmd", version);
+            assert!(version_warning(&old).is_some());
+            assert!(version_warning(&selected).is_none());
+            assert_eq!(
+                publish_git_probe(&mut cache, 2, 2, Ok(selected.clone())),
+                Some(true)
+            );
+            assert!(publish_git_probe(&mut cache, 2, 1, Ok(old.clone())).is_none());
+            let current = cache.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(current, &selected);
+            assert!(version_warning(current).is_none());
+
+            assert_eq!(
+                publish_git_probe(&mut cache, 3, 3, Ok(old.clone())),
+                Some(true)
+            );
+            assert!(publish_git_probe(&mut cache, 3, 2, Ok(selected)).is_none());
+            let current = cache.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(current.executable, old.executable);
+            assert!(version_warning(current).is_some());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn removing_the_watched_file_blocks_git_commands_and_preserves_local_actions() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("git.exe");
@@ -433,11 +790,11 @@ mod tests {
             if !expected {
                 std::fs::remove_file(&file).unwrap();
             }
-            let failure = missing_git_file(&file);
+            let missing = GitFileState::read(&file) == GitFileState::Missing;
             if !expected {
-                assert!(failure.as_ref().unwrap().contains("git.exe"));
+                assert!(missing);
             }
-            let status = GitStatus::from_probe(Some(failure.is_none()));
+            let status = GitStatus::from_probe(Some(!missing));
             for requirement in [
                 GitRequirement::Create,
                 GitRequirement::SelectedRepo,
@@ -451,7 +808,43 @@ mod tests {
             );
             assert!(access.allows(GitRequirement::None, status, root, None));
         }
-        assert!(missing_git_file(Path::new("/usr/bin/git")).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn old_repository_git_warns_only_for_its_scope_until_corrected() {
+        use githalo::git_env::set_test_repo_override;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let executable = dir.path().join("git.exe");
+        set_test_repo_override(&root, Some(&executable));
+        let scope = ScopedGit::for_repo(&root).unwrap();
+        let mut access = GitAccess::default();
+        let mut probe = GitProbeResult {
+            executable,
+            version_line: "git version 2.30.2.windows.1".into(),
+            is_system_default: false,
+            supports_windows_update: false,
+        };
+        access.request(&scope, 1);
+        access.complete(&scope, 1, true);
+        assert!(!access.record_version(&scope, &probe));
+        assert!(
+            access
+                .version_warning(&root.join("nested"))
+                .unwrap()
+                .contains("2.43.0")
+        );
+        assert!(access.version_warning(dir.path()).is_none());
+        probe.version_line = "git version 2.43.0.windows.1".into();
+        assert!(access.record_version(&scope, &probe));
+        assert!(access.version_warning(&root).is_none());
+        assert!(!access.record_version(&scope, &probe));
+        probe.version_line = "git version 2.42.9.windows.1".into();
+        assert!(!access.record_version(&scope, &probe));
+        assert!(access.version_warning(&root).unwrap().contains("2.42.9"));
+        assert!(access.version_warning(dir.path()).is_none());
+        set_test_repo_override(&root, None);
     }
 
     #[test]
@@ -479,7 +872,7 @@ mod tests {
         access.complete(&scope, 1, true);
         assert!(allowed(&access));
         std::fs::remove_file(&file).unwrap();
-        assert!(missing_git_file(&probe.executable).is_some());
+        assert_eq!(GitFileState::read(&probe.executable), GitFileState::Missing);
         assert!(scope.probe().is_err());
         access.complete(&scope, 1, false);
         assert!(!allowed(&access));

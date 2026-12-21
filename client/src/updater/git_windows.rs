@@ -16,6 +16,7 @@ mod setup;
 
 const API: &str = "https://api.github.com/repos/git-for-windows/git/releases";
 pub const RELEASES: &str = "https://github.com/git-for-windows/git/releases";
+pub const DOWNLOAD_PAGE: &str = "https://git-scm.com/install/windows";
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -84,24 +85,46 @@ fn stable_version(root: &JsonValue) -> Result<Version, String> {
         .ok_or_else(|| invalid.to_owned())
 }
 
-// Bundled and portable Git can contain the updater too. An installer would
-// update a different copy, so only offer it for a standalone installation.
 pub(crate) fn install_root(exe: &Path) -> Option<&Path> {
+    install_root_with(exe, crate::git_env::is_registered_git_root)
+}
+
+fn install_root_with(exe: &Path, registered: impl FnOnce(&Path) -> bool) -> Option<&Path> {
+    const PREFIXES: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
     if !exe.is_absolute() || !exe.file_name()?.to_str()?.eq_ignore_ascii_case("git.exe") {
         return None;
     }
-    let root = exe
-        .parent()?
-        .ancestors()
-        .take(3)
-        .find(|dir| dir.join("git-bash.exe").is_file() && dir.join("unins000.exe").is_file())?;
-    let supported = ["ucrt64", "mingw64", "clangarm64", "mingw32"]
-        .iter()
-        .any(|prefix| {
-            let script = root.join(prefix).join("bin/git-update-git-for-windows");
-            script.is_file() && !script.with_extension("config").exists()
-        });
-    supported.then_some(root)
+    let bin = exe.parent()?;
+    let name = bin.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("cmd") && !name.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let mut root = bin.parent()?;
+    if name.eq_ignore_ascii_case("bin")
+        && root.file_name()?.to_str().is_some_and(|dir| {
+            PREFIXES
+                .iter()
+                .any(|prefix| dir.eq_ignore_ascii_case(prefix))
+        })
+    {
+        root = root.parent()?;
+    }
+    // GitHalo runs the official Setup directly. Older installations need not
+    // ship Git's own update script. Never target a portable or managed copy.
+    let standalone = root.join("git-bash.exe").is_file() && root.join("unins000.exe").is_file();
+    if !(standalone || root.join("cmd").join("git.exe").is_file() && registered(root)) {
+        return None;
+    }
+    for prefix in PREFIXES {
+        let config = root
+            .join(prefix)
+            .join("bin")
+            .join("git-update-git-for-windows.config");
+        if config.try_exists().unwrap_or(true) {
+            return None;
+        }
+    }
+    Some(root)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,7 +216,8 @@ fn install_update(
 
 fn can_update(path: &str, info: &GitProbeResult, latest: Version) -> Result<bool, String> {
     let current = crate::git_env::probe_git_executable(path)?;
-    Ok(current.version_line == info.version_line
+    Ok(current.supports_windows_update
+        && current.version_line == info.version_line
         && Version::installed(&current).is_some_and(|v| v < latest))
 }
 
@@ -348,6 +372,32 @@ mod tests {
         asset.size -= 1;
         asset.sha256 = "0".repeat(64);
         assert!(verify_package(&path, &file, &asset).is_err());
+    }
+
+    #[test]
+    fn standalone_git_without_its_own_update_script_can_use_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cmd = root.join("cmd/git.exe");
+        let bin = root.join("mingw64/bin/git.exe");
+        for exe in [&cmd, &bin] {
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, []).unwrap();
+        }
+        std::fs::write(root.join("git-bash.exe"), []).unwrap();
+        for exe in [&cmd, &bin] {
+            assert_eq!(install_root_with(exe, |_| false), None);
+            assert_eq!(install_root_with(exe, |path| path == root), Some(root));
+        }
+        std::fs::write(root.join("unins000.exe"), []).unwrap();
+        assert_eq!(install_root_with(&cmd, |_| false), Some(root));
+        assert_eq!(install_root_with(&bin, |_| false), Some(root));
+        let nested = root.join("portable/cmd/git.exe");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, []).unwrap();
+        assert_eq!(install_root_with(&nested, |path| path == root), None);
+        std::fs::write(bin.with_file_name("git-update-git-for-windows.config"), []).unwrap();
+        assert_eq!(install_root_with(&cmd, |_| true), None);
     }
 
     #[test]

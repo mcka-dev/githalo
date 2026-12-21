@@ -1069,6 +1069,138 @@ fn completed_fetch_from_an_old_branch_only_updates_its_original_upstream() {
     assert_eq!(original.counts, behind(2));
 }
 
+#[cfg(windows)]
+#[test]
+fn first_repository_opens_after_git_appears_outside_the_startup_path() {
+    use githalo::git_env::{probe_git_executable, use_probed_default};
+
+    // Keep both the inherited PATH and the process-wide routing isolated from other tests.
+    const CHILD: &str = "GITHALO_FIRST_OPEN_TEST_GIT";
+    let Some(executable) = std::env::var_os(CHILD) else {
+        let dir = tempdir().unwrap();
+        clone_worktree(dir.path(), Path::new(BUNDLE), "first repo", "local");
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let output = isolate_git_environment(&mut command)
+            .current_dir(dir.path())
+            .env(CHILD, probe_git_executable("").unwrap().executable)
+            .env(
+                "PATH",
+                std::env::join_paths([windows.join("System32"), windows]).unwrap(),
+            )
+            .args([
+                "--exact",
+                "workspace_flow::first_repository_opens_after_git_appears_outside_the_startup_path",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let repo = root.join("first repo");
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    assert!(harness.workspace.repos.is_empty());
+    assert!(harness.workspace.selected.is_none());
+    assert!(probe_git_executable("").is_err());
+    assert!(githalo::git::discover(&repo).is_err());
+
+    // Simulate discovery via the refreshed Windows registration. PATH stays stale.
+    let mut installed = probe_git_executable(executable.to_str().unwrap()).unwrap();
+    installed.is_system_default = true;
+    assert!(use_probed_default(&installed));
+    harness.workspace.dispatch(Action::Reload);
+    harness.workspace.dispatch(Action::AddRepos {
+        paths: vec![repo.clone()],
+        group: None,
+    });
+    harness.wait("open the first repository without a second drop", |ws| {
+        ws.repos.len() == 1 && ws.selected.is_some() && !ws.commits.is_empty() && settled(ws)
+    });
+    let row = &harness.workspace.repos[0];
+    assert_eq!(row.target.root, repo);
+    assert_eq!(row.branch, "local");
+    assert_eq!(harness.workspace.selected, Some(row.target.id));
+    harness.open_main_diff(row.target.id, LOCAL);
+}
+
+#[cfg(windows)]
+#[test]
+fn git_recovery_reloads_open_repos_and_accepts_dropped_folders_and_files() {
+    use githalo::git_env::{probe_desktop_git, set_test_repo_override};
+    use githalo::workspace::ComparisonIssue;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let first = clone_worktree(&root, Path::new(BUNDLE), "already open", "base");
+    let folder = clone_worktree(&root, Path::new(BUNDLE), "dropped folder", "local");
+    let other = clone_worktree(&root, Path::new(BUNDLE), "file owner", "upstream");
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let group = harness.create_group("Recovered");
+    let first_id = harness.add_repo(&first, None);
+    harness.wait("finish initial reads", settled);
+
+    // Restrict the simulated failure to this test's repositories.
+    let old = root.join("old-git.cmd");
+    fs::write(&old, "@echo off\r\nif \"%~1\"==\"--version\" (echo git version 2.42.9.windows.1 & exit /b 0)\r\nexit /b 1\r\n").unwrap();
+    set_test_repo_override(&root, Some(&old));
+    assert!(githalo::git::discover(&folder).is_err());
+    harness.workspace.dispatch(Action::Reload);
+    harness.wait("record failed repository reads", |ws| {
+        ws.repo(first_id).unwrap().comparison_issue() == Some(ComparisonIssue::Unavailable)
+            && settled(ws)
+    });
+
+    let working = probe_desktop_git(None, "").unwrap();
+    set_test_repo_override(&root, Some(&working.executable));
+    harness.workspace.dispatch(Action::Reload);
+    harness.wait("recover the open worktree", |ws| {
+        ws.repo(first_id).unwrap().branch == "base"
+            && ws.repo(first_id).unwrap().comparison_issue() != Some(ComparisonIssue::Unavailable)
+            && !ws.commits.is_empty()
+            && settled(ws)
+    });
+
+    // External drops and the directory picker both dispatch AddRepos.
+    harness.workspace.dispatch(Action::AddRepos {
+        paths: vec![folder.clone(), other.join("Cargo.toml"), folder.clone()],
+        group: Some(group),
+    });
+    harness.wait("register dropped worktrees", |ws| {
+        ws.repos.len() == 3 && settled(ws)
+    });
+    let members = &harness.group(Some(group)).members;
+    assert_eq!(members.len(), 2);
+    for path in [&folder, &other] {
+        assert!(
+            members
+                .iter()
+                .any(|&id| harness.workspace.repo(id).unwrap().target.root == *path)
+        );
+    }
+    let id = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|row| row.target.root == folder)
+        .unwrap()
+        .target
+        .id;
+    harness.workspace.dispatch(Action::Select(id));
+    harness.wait("load history after the drop", |ws| {
+        !ws.commits.is_empty() && settled(ws)
+    });
+    harness.open_main_diff(id, LOCAL);
+    set_test_repo_override(&root, None);
+}
+
 #[test]
 fn dropping_multiple_folders_registers_repos_into_target_group_and_skips_non_git() {
     let directory = tempdir().unwrap();

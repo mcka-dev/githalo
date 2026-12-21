@@ -19,6 +19,8 @@ use crate::i18n::AppPreferences;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::is_registered_git_root;
 
 /// 全局默认与按仓库根路径覆写的 Git 配置输入。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

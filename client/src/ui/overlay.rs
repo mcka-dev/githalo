@@ -1581,7 +1581,7 @@ impl DesktopView {
                 match result {
                     Ok(Ok(Some(paths))) => match operation {
                         PathOperation::Add(group) if !paths.is_empty() => {
-                            view.dispatch(Action::AddRepos { paths, group }, cx);
+                            view.open_repository_paths(paths, group, cx);
                         }
                         PathOperation::Repair(id) => {
                             if let Some(path) = paths.into_iter().next() {

@@ -39,8 +39,13 @@ pub(super) fn run(installer: &Path, root: &Path) -> Outcome {
     let mut args = OsString::from("/SILENT /NORESTART /DIR=\"");
     args.push(root.as_os_str());
     args.push("\"");
-    match launch_and_wait(installer, &args, SW_SHOWNORMAL) {
+    launch_outcome(launch_and_wait(installer, &args, SW_SHOWNORMAL))
+}
+
+fn launch_outcome(result: io::Result<u32>) -> Outcome {
+    match result {
         Ok(code) => setup_outcome(code),
+        // UAC can be dismissed before Setup creates a process or returns an exit code.
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => Outcome::Cancelled,
         Err(error) => Outcome::Failed(tr_format!(GfwSetupLaunchFailed, error)),
     }
@@ -118,6 +123,17 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    #[test]
+    fn declining_uac_before_setup_starts_is_cancellation_but_access_denied_is_an_error() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let declined = io::Error::from_raw_os_error(ERROR_CANCELLED as i32);
+        assert_eq!(launch_outcome(Err(declined)), Outcome::Cancelled);
+        // Win32 error 5 and Setup exit code 5 have different meanings.
+        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(matches!(launch_outcome(Err(denied)), Outcome::Failed(_)));
+        assert_eq!(launch_outcome(Ok(5)), Outcome::Cancelled);
+    }
 
     #[test]
     fn windows_runner_returns_the_child_exit_code_without_starting_setup() {

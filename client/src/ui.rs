@@ -573,6 +573,8 @@ pub struct DesktopView {
     pub(super) default_clone_dir: String,
     git_settings_generation: u64,
     git_access: git_access::GitAccess,
+    #[cfg(windows)]
+    pending_repo_opens: git_access::PendingRepoOpens,
     proxy_settings_generation: u64,
     proxy_settings_applying: bool,
     pub(super) git_probe_seq: u64,
@@ -1074,6 +1076,8 @@ impl DesktopView {
             default_clone_dir: prefs.default_clone_dir,
             git_settings_generation: 0,
             git_access: git_access::GitAccess::default(),
+            #[cfg(windows)]
+            pending_repo_opens: git_access::PendingRepoOpens::default(),
             proxy_settings_generation: 0,
             proxy_settings_applying: false,
             git_probe_seq: 0,
