@@ -58,11 +58,11 @@
 Your frontend, order service, and payment service each have their own Git history. Drag the parent repository `commerce-suite` into GitHalo once. You can start working while GitHalo scans for nested repositories in the background. **No Git submodule setup is required.**
 
 <p align="center">
-  <a href="docs/screenshots/en-nested-found.png"><img src="docs/screenshots/en-nested-found.png" width="370" alt="GitHalo finds three nested repositories inside commerce-suite and offers to adopt them" /></a>
+  <a href="docs/screenshots/en-nested-found.png"><img src="docs/screenshots/en-nested-found.png" width="370" alt="GitHalo finds three nested repositories inside commerce-suite and offers to add them" /></a>
   <a href="docs/screenshots/en-nested-tree.png"><img src="docs/screenshots/en-nested-tree.png" width="370" alt="After confirmation, the parent lists order-api, payment-core and web-app with separate branches and sync counts" /></a>
 </p>
 
-1. **Choose what to track.** Select **Adopt…**, review the paths, and confirm your selection. Keep the repositories under their parent or place them in a separate group.
+1. **Choose what to track.** Select **Add Repos…**, review the paths, and choose **Add Selected**. Keep the repositories under their parent or place them in a separate group. This only changes your GitHalo workspace. Your files and Git configuration stay unchanged.
 2. **Spot the work that needs attention.** The parent badge `3 sub · 2/1` means three nested repos, two out of sync with their upstreams, and one with local changes. Expand the tree to see that `order-api` is one commit behind and two ahead. Use **Fetch Repo & All Nested** to fetch updates for the whole tree.
 3. **Trace a fix across services.** Search the group for `checkout` to include nested repos even when the tree is collapsed. Preview each diff and jump to the matching commit without switching branches. Each repo keeps its own staging area and commit history.
 

@@ -49,6 +49,18 @@ pub(super) struct AdoptNestedDialog {
     pub(super) error: Option<SharedString>,
 }
 
+impl AdoptNestedDialog {
+    pub(super) fn heading(&self) -> String {
+        let total = self.repos.len();
+        match &self.source {
+            NestedDialogSource::Parent { .. } => tr_format!(DialogAddNestedRepositories, total),
+            NestedDialogSource::Container { folder_name, .. } => {
+                tr_format!(UiNestedGitRepositoriesFound, folder_name, total)
+            }
+        }
+    }
+}
+
 impl DesktopView {
     pub(super) fn open_adopt_nested_dialog(
         &mut self,
@@ -171,23 +183,9 @@ impl DesktopView {
         let selected_count = form.selected.len();
         let is_parent_mode = matches!(form.source, NestedDialogSource::Parent { .. });
 
-        let (heading, subtitle) = match &form.source {
-            NestedDialogSource::Parent {
-                parent_name,
-                parent_root,
-                ..
-            } => {
-                let title = tr_format!(UiNestedNestedRepositoriesFound, parent_name, total);
-                (title, parent_root.display().to_string())
-            }
-            NestedDialogSource::Container {
-                folder_name,
-                container_root,
-                ..
-            } => {
-                let title = tr_format!(UiNestedGitRepositoriesFound, folder_name, total);
-                (title, container_root.display().to_string())
-            }
+        let subtitle = match &form.source {
+            NestedDialogSource::Parent { parent_root, .. } => parent_root,
+            NestedDialogSource::Container { container_root, .. } => container_root,
         };
 
         let (primary_title, primary_desc, secondary_title, secondary_desc) = match &form.source {
@@ -511,7 +509,7 @@ impl DesktopView {
             });
 
         let confirm_label = if is_parent_mode {
-            tr_format!(UiNestedAdoptSelected, selected_count)
+            tr_format!(UiNestedAddSelected, selected_count)
         } else {
             tr_format!(UiNestedImportSelected, selected_count)
         };
@@ -532,9 +530,9 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(dialog_heading(heading))
+                    .child(dialog_heading(form.heading()))
                     .child(
-                        elide(subtitle)
+                        elide(subtitle.display().to_string())
                             .text_size(px(11.5))
                             .text_color(rgb(theme().subtle)),
                     ),
@@ -581,9 +579,14 @@ impl DesktopView {
                     .child(div().when_some(parent_for_dismiss, |left, parent_id| {
                         let dismiss_paths = all_paths_for_dismiss.clone();
                         left.child(
-                            text_button("nested-dismiss-all", tr!(UI_NESTED_IGNORE_THESE), false)
-                                .text_color(rgb(theme().subtle))
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                            text_button(
+                                "nested-dismiss-all",
+                                tr_format!(UiNestedIgnoreDetected, count = total),
+                                false,
+                            )
+                            .text_color(rgb(theme().subtle))
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
                                     view.dispatch(
                                         Action::DismissNested {
@@ -592,7 +595,8 @@ impl DesktopView {
                                         },
                                         cx,
                                     );
-                                })),
+                                },
+                            )),
                         )
                     }))
                     .child(

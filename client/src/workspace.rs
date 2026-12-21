@@ -1504,9 +1504,7 @@ impl Workspace {
                 self.runtime.status.execute(move || {
                     let roots = discover_unique_roots(paths);
                     if roots.is_empty() {
-                        store.run(|_| {
-                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_ADOPT).to_owned())
-                        });
+                        store.run(|_| Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_ADD).to_owned()));
                         return;
                     }
                     store.run(move |db| {

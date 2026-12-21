@@ -1188,7 +1188,11 @@ conflict-worktree-current-branch-or-head-changed-refresh = The worktree, current
 
 ## Dialog
 dialog-3-way-conflict-resolution = 3-Way Conflict Resolution
-dialog-adopt-nested-repositories = Adopt Nested Repositories
+dialog-add-nested-repositories =
+    { $total ->
+        [1] Add Nested Repository
+       *[other] Add Nested Repositories
+    }
 dialog-all-repositories-group-also-belong-other-groups = All { $member-count } repositories in this group also belong to other groups and will stay there.
 dialog-also-remove-exclusive-nested-repositories = Also remove { $exclusive-nested } exclusive nested repositories
 dialog-batch-cherry-pick = Batch Cherry-pick
@@ -3042,7 +3046,12 @@ shelf-worktree-changed-refresh-shelf-list = The worktree changed. Refresh the Sh
 
 ## Sidebar
 sidebar-add-local-repo-clone-init-new-group = Add Local Repo / Clone / Init / New Group
-sidebar-adopt-action = Adopt…
+sidebar-add-repos-action = Add Repos…
+sidebar-add-repos-tooltip =
+    { $count ->
+        [1] Add the detected repository to GitHalo for independent management. No files or Git configuration will be modified.
+       *[other] Add detected repositories to GitHalo for independent management. No files or Git configuration will be modified.
+    }
 sidebar-all = All
 sidebar-all-total-children = All ({ $total-children })
 sidebar-cached = Cached
@@ -3055,8 +3064,11 @@ sidebar-clear-filter = Clear Filter
 sidebar-collapse-all-folders = Collapse all folders
 sidebar-committing-action = Committing…
 sidebar-count-text = { $count-text }!
-sidebar-detected-git-repositories-under-click-adopt-manage-them = Detected { $count } Git repositories under { $name }. Click Adopt to manage them.
-sidebar-dismiss-nested-repos = Dismiss nested repos
+sidebar-nested-detection-hint =
+    { $count ->
+        [1] { $count } nested repository detected in “{ $name }”. Click “{ $action }” to review it.
+       *[other] { $count } nested repositories detected in “{ $name }”. Click “{ $action }” to review them.
+    }
 sidebar-diverged = { $nested-diverged } diverged
 sidebar-failed = { $failed } failed
 sidebar-failed-load-repositories = Failed to load repositories
@@ -3078,7 +3090,6 @@ sidebar-file-changed-conflicts =
 sidebar-filter-repositories-local-changes = Filter repositories with local changes
 sidebar-filter-repositories-push-or-pull = Filter repositories to push or pull
 sidebar-group-actions = Group actions
-sidebar-ignore-these = Ignore these
 sidebar-less = Less
 sidebar-linked-worktrees-click-open-worktree-panel =
     { $wt-count ->
@@ -3130,7 +3141,11 @@ sidebar-modified-sub-repo =
         [1] · { $filtered-child-matches } modified sub-repo
        *[other] · { $filtered-child-matches } modified sub-repos
     }
-sidebar-nested-repos-found = { $count } nested repos found
+sidebar-nested-repos-detected =
+    { $count ->
+        [1] { $count } nested repository detected
+       *[other] { $count } nested repositories detected
+    }
 sidebar-no-files-display-repository = No files to display in repository
 file-tree-options = Filter, sort and group files
 file-tree-all = All files
@@ -3480,19 +3495,26 @@ ui-linux-window-maximize = Maximize
 ui-linux-window-restore = Restore
 ui-nested-add-directly = Add Directly to “{ $target-group-label }”
 ui-nested-add-ungrouped = Add to Ungrouped
-ui-nested-adopt-selected = Adopt Selected ({ $selected-count })
+ui-nested-add-selected = Add Selected ({ $selected-count })
 ui-nested-clear = Clear
 ui-nested-collapsible-sub-tree-under-aggregated-sync-badges = Collapsible sub-tree under “{ $parent-name }” with aggregated sync badges and full Git controls
 ui-nested-create-dedicated-group-monitor-fetch-all-imported = Create a dedicated group to monitor and fetch all imported repos together
 ui-nested-create-group-folder-recommended = Create Group from Folder (Recommended)
 ui-nested-create-separate-group = Create a Separate Group
 ui-nested-enter-new-group-name = Enter new group name
-ui-nested-git-repositories-found = { $total } Git Repositories Found in “{ $folder-name }”
-ui-nested-ignore-these = Ignore These
+ui-nested-git-repositories-found =
+    { $total ->
+        [1] { $total } Git Repository Found in “{ $folder-name }”
+       *[other] { $total } Git Repositories Found in “{ $folder-name }”
+    }
+ui-nested-ignore-detected =
+    { $count ->
+        [1] Ignore Detected Repository
+       *[other] Ignore Detected Repositories
+    }
 ui-nested-import-selected = Import Selected ({ $selected-count })
 ui-nested-import-selected-repositories-without-creating-new-group = Import selected repositories without creating a new group
 ui-nested-nest-under-parent-repo-recommended = Nest Under Parent Repo (Recommended)
-ui-nested-nested-repositories-found = { $total } Nested Repositories Found in “{ $parent-name }”
 ui-nested-new-group-name = New group name
 ui-nested-place-selected-repositories-into-dedicated-business-group = Place selected repositories into a dedicated business group
 ui-nested-scan-reached-directory-safety-limit-deeper-directories = Scan reached the directory safety limit; deeper directories were skipped.
@@ -3880,7 +3902,7 @@ workspace-details-saved-file = Saved file: { $path }
 workspace-dropped-path-not-valid-git-repository = Dropped path is not a valid Git repository
 workspace-no-git-repositories-found-dropped-folder = No Git repositories found in the dropped folder
 workspace-no-new-nested-git-repositories-found = No new nested Git repositories found
-workspace-no-valid-git-repositories-adopt = No valid Git repositories to adopt
+workspace-no-valid-git-repositories-add = No valid Git repositories to add
 workspace-no-valid-git-repositories-import = No valid Git repositories to import
 workspace-repository-group-running-git-operation-try-again = A repository in this group is running a Git operation; try again once finished
 workspace-repository-or-one-its-nested-repositories-running = This repository or one of its nested repositories is running a Git operation

@@ -1,4 +1,6 @@
 mod group_status;
+#[cfg(all(test, windows))]
+mod native_test;
 mod order;
 
 use order::{Edge, apply_group_repo_order, ordered_groups, sort_nested_children};
@@ -2394,39 +2396,22 @@ impl DesktopView {
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
-        let banner_label = tr_format!(SidebarNestedReposFound, count);
+        let banner_label = tr_format!(SidebarNestedReposDetected, count);
+        let action = tr!(SIDEBAR_ADD_REPOS_ACTION);
+        let ignore = tr_format!(UiNestedIgnoreDetected, count);
         let parent_key = scoped_repo_element_key(group, parent_id, false);
         let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
-        let banner_card = div()
-            .id(("nested-banner", parent_key))
-            .w_full()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .bg(rgb(theme().brand_bg))
-            .border_1()
-            .border_color(rgb(theme().brand_border))
+        let label = div()
             .flex()
-            .items_center()
-            .gap(px(6.))
             .min_w_0()
-            .on_hover(
-                window.listener_for(entity, move |view, hovered: &bool, _, cx| {
-                    let tip = hovered.then(|| {
-                        let name = view
-                            .workspace
-                            .repo(parent_id)
-                            .map(|r| r.name.as_str())
-                            .unwrap_or_default();
-                        tr_format!(
-                            SidebarDetectedGitRepositoriesUnderClickAdoptManageThem,
-                            name,
-                            count
-                        )
-                    });
-                    view.set_hovered_hint(tip, cx);
-                }),
-            )
+            .max_w_full()
+            .items_center()
+            .gap(px(4.));
+        #[cfg(all(test, windows))]
+        let label = label.on_children_prepainted(move |bounds, _, _| {
+            native_test::record_label(count, bounds);
+        });
+        let label = label
             .child(
                 div()
                     .size(px(5.5))
@@ -2435,16 +2420,41 @@ impl DesktopView {
                     .bg(rgb(theme().brand)),
             )
             .child(
-                elide(banner_label)
-                    .flex_1()
+                div()
+                    .id(("nested-detection-label", parent_key))
+                    .tooltip(nested_banner_tooltip(
+                        &self.sidebar_list_state,
+                        banner_label.clone(),
+                    ))
+                    .min_w_0()
+                    .whitespace_normal()
+                    .line_height(px(14.))
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme().brand_text)),
-            )
+                    .text_color(rgb(theme().brand_text))
+                    .child(banner_label),
+            );
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .flex_grow(1.)
+            .justify_end()
+            .items_center()
+            .gap(px(4.));
+        #[cfg(all(test, windows))]
+        let actions = actions.on_children_prepainted(move |bounds, _, _| {
+            native_test::record_actions(count, bounds);
+        });
+        let actions = actions
             .child(
                 div()
                     .id(("nested-adopt-btn", parent_key))
                     .role(Role::Button)
+                    .aria_label(action)
+                    .tooltip(nested_banner_tooltip(
+                        &self.sidebar_list_state,
+                        tr_format!(SidebarAddReposTooltip, count),
+                    ))
                     .tab_index(0)
                     .flex_shrink_0()
                     .px(px(7.))
@@ -2459,7 +2469,7 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().primary_text))
                     .button_feedback_for(ButtonTone::Primary)
-                    .child(tr!(SIDEBAR_ADOPT_ACTION))
+                    .child(action)
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.open_adopt_nested_dialog(parent_id, window, cx);
@@ -2469,7 +2479,7 @@ impl DesktopView {
                 div()
                     .id(("nested-dismiss-btn", parent_key))
                     .role(Role::Button)
-                    .aria_label(tr!(SIDEBAR_DISMISS_NESTED_REPOS))
+                    .aria_label(ignore.clone())
                     .tab_index(0)
                     .flex_shrink_0()
                     .size(px(18.))
@@ -2478,7 +2488,7 @@ impl DesktopView {
                     .items_center()
                     .justify_center()
                     .button_feedback()
-                    .tooltip(tooltip(tr!(SIDEBAR_IGNORE_THESE).to_owned()))
+                    .tooltip(nested_banner_tooltip(&self.sidebar_list_state, ignore))
                     .child(icon(Icon::Close, theme().subtle))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
                         cx.stop_propagation();
@@ -2497,6 +2507,36 @@ impl DesktopView {
                         );
                     })),
             );
+
+        let banner_card = div()
+            .id(("nested-banner", parent_key))
+            .w_full()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(theme().brand_bg))
+            .border_1()
+            .border_color(rgb(theme().brand_border))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .min_w_0()
+            .on_hover(
+                window.listener_for(entity, move |view, hovered: &bool, _, cx| {
+                    let tip = hovered.then(|| {
+                        let name = view
+                            .workspace
+                            .repo(parent_id)
+                            .map(|r| r.name.as_str())
+                            .unwrap_or_default();
+                        tr_format!(SidebarNestedDetectionHint, name, count, action)
+                    });
+                    view.set_hovered_hint(tip, cx);
+                }),
+            )
+            .child(label)
+            .child(actions);
 
         nested_tree_row_shell(
             metrics,
@@ -4271,6 +4311,43 @@ fn sidebar_repo_uses_two_lines(
                     || (!matched_self && filtered_child_matches > 0))))
 }
 
+struct NestedBannerTooltip {
+    text: gpui::SharedString,
+    inset: Pixels,
+}
+
+impl Render for NestedBannerTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let container = div().pl(self.inset);
+        #[cfg(all(test, windows))]
+        let container = {
+            let text = self.text.clone();
+            container.on_children_prepainted(move |bounds, _, _| {
+                native_test::record_tooltip(text.clone(), bounds[0]);
+            })
+        };
+        container.child(tooltip_body(self.text.clone()))
+    }
+}
+
+fn nested_banner_tooltip(
+    list: &gpui::ListState,
+    text: String,
+) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + use<> {
+    let list = list.clone();
+    let text = gpui::SharedString::from(text);
+    move |window, cx| {
+        // GPUI anchors tooltips at the pointer. Leave the entire banner unobstructed.
+        let inset =
+            (list.viewport_bounds().right() + px(8.) - window.mouse_position().x).max(px(0.));
+        cx.new(|_| NestedBannerTooltip {
+            text: text.clone(),
+            inset,
+        })
+        .into()
+    }
+}
+
 fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
     match (a, b) {
         (
@@ -4324,14 +4401,14 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             SidebarRow::DiscoveredNested {
                 parent_id: pa,
                 group: ga,
-                ..
+                count: ca,
             },
             SidebarRow::DiscoveredNested {
                 parent_id: pb,
                 group: gb,
-                ..
+                count: cb,
             },
-        ) => pa == pb && ga == gb,
+        ) => pa == pb && ga == gb && ca == cb,
         (
             SidebarRow::NestedControls {
                 parent_id: pa,
@@ -4768,6 +4845,18 @@ mod tests {
         assert!(diverged_mode.matches(&live_diverged));
         assert!(!diverged_mode.matches(&historical_diverged));
         assert!(!diverged_mode.matches(&both_historical_and_dirty));
+    }
+
+    #[test]
+    fn nested_banner_remeasures_when_the_count_changes() {
+        let banner = |count| SidebarRow::DiscoveredNested {
+            parent_id: WorktreeId::new(1).unwrap(),
+            group: None,
+            count,
+        };
+        assert!(sidebar_row_same_slot(&banner(1), &banner(1)));
+        assert!(!sidebar_row_same_slot(&banner(1), &banner(2)));
+        assert!(!sidebar_row_same_slot(&banner(9), &banner(10)));
     }
 
     #[test]

@@ -3610,7 +3610,7 @@ impl DesktopView {
             Dialog::AdoptNested(form) => {
                 container = container
                     .key_context("GroupNameDialog")
-                    .aria_label(tr!(DIALOG_ADOPT_NESTED_REPOSITORIES))
+                    .aria_label(form.heading())
                     .w(px(580.))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         view.submit_adopt_nested(window, cx);

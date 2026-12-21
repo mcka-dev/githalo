@@ -1751,20 +1751,24 @@ struct Tooltip(SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
-        div()
-            .bg(rgb(t.popup))
-            .border_1()
-            .border_color(rgb(t.border_strong))
-            .rounded(px(5.))
-            .px(px(7.))
-            .py(px(3.5))
-            .max_w(px(320.))
-            .text_size(rems(0.72))
-            .line_height(rems(1.05))
-            .text_color(rgb(t.muted))
-            .child(self.0.clone())
+        tooltip_body(self.0.clone())
     }
+}
+
+pub(super) fn tooltip_body(content: SharedString) -> Div {
+    let t = theme();
+    div()
+        .bg(rgb(t.popup))
+        .border_1()
+        .border_color(rgb(t.border_strong))
+        .rounded(px(5.))
+        .px(px(7.))
+        .py(px(3.5))
+        .max_w(px(320.))
+        .text_size(rems(0.72))
+        .line_height(rems(1.05))
+        .text_color(rgb(t.muted))
+        .child(content)
 }
 
 pub(super) fn tooltip(content: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {

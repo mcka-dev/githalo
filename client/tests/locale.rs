@@ -6,7 +6,57 @@ use githalo::merge_ops::MergeMode;
 use githalo::registry::Registry;
 use githalo::workspace::{GroupView, RepoRow, Workspace};
 use githalo::worktree::{SyncStatus, WorktreeId, WorktreeTarget};
-use githalo::{cherry_pick, diff_apply, git, rebase_ops, tr_format};
+use githalo::{cherry_pick, diff_apply, git, rebase_ops, tr, tr_format};
+
+#[test]
+fn nested_discovery_uses_the_same_action_in_the_banner_and_status_hint() {
+    let locale = Locale::EnUs;
+    let action = tr!(SIDEBAR_ADD_REPOS_ACTION, locale);
+    assert_eq!(action, "Add Repos…");
+    let name = "Проект A";
+    for (count, noun, pronoun, tooltip_start) in [
+        (1, "repository", "it", "Add the detected repository"),
+        (3, "repositories", "them", "Add detected repositories"),
+    ] {
+        let banner = tr_format!(in locale, SidebarNestedReposDetected, count);
+        assert_eq!(banner, format!("{count} nested {noun} detected"));
+        assert_eq!(
+            tr_format!(in locale, SidebarNestedDetectionHint, count, name, action),
+            format!("{banner} in “{name}”. Click “{action}” to review {pronoun}.")
+        );
+        assert_eq!(
+            tr_format!(in locale, SidebarAddReposTooltip, count),
+            format!(
+                "{tooltip_start} to GitHalo for independent management. No files or Git configuration will be modified."
+            )
+        );
+    }
+}
+
+#[test]
+fn nested_dialog_distinguishes_detected_and_selected_counts() {
+    let locale = Locale::EnUs;
+    for (total, noun) in [(1, "Repository"), (2, "Repositories")] {
+        assert_eq!(
+            tr_format!(in locale, DialogAddNestedRepositories, total),
+            format!("Add Nested {noun}")
+        );
+        assert_eq!(
+            tr_format!(in locale, UiNestedIgnoreDetected, count = total),
+            format!("Ignore Detected {noun}")
+        );
+        assert_eq!(
+            tr_format!(in locale, UiNestedGitRepositoriesFound, total, folder_name = "Folder"),
+            format!("{total} Git {noun} Found in “Folder”")
+        );
+        for selected_count in 0..=total {
+            assert_eq!(
+                tr_format!(in locale, UiNestedAddSelected, selected_count),
+                format!("Add Selected ({selected_count})")
+            );
+        }
+    }
+}
 
 #[test]
 fn legacy_languages_fall_back_to_english_for_commit_previews_groups_and_access_errors() {
@@ -60,6 +110,11 @@ fn legacy_languages_fall_back_to_english_for_commit_previews_groups_and_access_e
     ] {
         apply_preference(language);
         assert_eq!(current_locale(), Locale::EnUs);
+        assert_eq!(tr!(SIDEBAR_ADD_REPOS_ACTION), "Add Repos…");
+        assert_eq!(
+            tr_format!(SidebarNestedReposDetected, count = 1),
+            "1 nested repository detected"
+        );
         workspace.message = Some("Old message".into());
         workspace.daily.error = Some("pre-commit: 代码检查".into());
         workspace.on_language_changed();
