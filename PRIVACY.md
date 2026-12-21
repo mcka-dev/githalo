@@ -12,6 +12,8 @@ GitHalo is an open-source desktop Git client and does not require a GitHalo acco
 
 GitHalo stores repository registrations, groups, recent repository references, preferences, and synchronization state locally. On Windows, the default application data directory is `%LOCALAPPDATA%\githalo`. Repositories, commits, and Shelf patches remain in their respective local repository locations. Downloaded updates are stored in a local cache. The Windows installer also creates local installation logs.
 
+Searches you explicitly add to Filters are saved per file in local preferences, including the search text, options, colors and enabled state. Removing a filter removes its saved entry. Large result indexes use temporary storage for line numbers and offsets.
+
 If you configure a custom proxy, its address, bypass rules, and repository-specific settings are saved in the local preferences file. Any username or password included in a proxy URL is saved with that URL; the preferences file is not encrypted. These settings are not uploaded to the project maintainers.
 
 ### 3. Network connections

@@ -3754,6 +3754,9 @@ pub(super) fn menu_panel(
     div()
         .id(id)
         .role(Role::Menu)
+        // A popup can be nested inside a code editor with its own font and zoom.
+        .font_family(gpui::TextStyle::default().font_family)
+        .text_size(rems(0.8125))
         .tab_group()
         .occlude()
         .w(width)
@@ -4014,6 +4017,28 @@ pub(super) fn dialog_heading(title: impl Into<SharedString>) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_menu_uses_the_same_ui_font_in_code_and_search_fields() {
+        use gpui::{Refineable, TextStyle};
+
+        let search = TextStyle {
+            font_size: rems(0.8125).into(),
+            ..Default::default()
+        };
+        let editor = TextStyle {
+            font_family: "Consolas".into(),
+            font_size: px(24.).into(),
+            ..Default::default()
+        };
+        for mut style in [search.clone(), editor] {
+            let mut panel = menu_panel("edit-menu", px(244.), px(400.));
+            style.refine(panel.text_style());
+            style.refine(menu_row(false).text_style());
+            assert_eq!(style.font_family, search.font_family);
+            assert_eq!(style.font_size, search.font_size);
+        }
+    }
 
     /// Run alone on an interactive Windows desktop, with --ignored --test-threads=1.
     /// Real native windows are required: the test platform cannot model dialog ownership.

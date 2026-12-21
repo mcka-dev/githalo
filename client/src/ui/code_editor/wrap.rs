@@ -3,6 +3,27 @@ use gpui::{Pixels, px};
 use std::collections::VecDeque;
 use std::ops::Range;
 
+/// Keep the caret edge visible when the selection exceeds the viewport.
+pub(super) fn reveal_selection(
+    scroll: Pixels,
+    viewport: Pixels,
+    caret: Pixels,
+    anchor: Pixels,
+    extent: Pixels,
+    margin: Pixels,
+) -> Pixels {
+    let (start, end) = if (caret - anchor).abs() + extent <= viewport {
+        (caret.min(anchor), caret.max(anchor) + extent)
+    } else {
+        (caret, caret + extent)
+    };
+    let margin = margin.min(((viewport - (end - start)) * 0.5).max(px(0.)));
+    scroll
+        .max(end + margin - viewport)
+        .min(start - margin)
+        .max(px(0.))
+}
+
 /// Offscreen rows may be estimates. A Fenwick tree lets us correct each measured
 /// height without moving every later line in a large document.
 pub(super) struct WrapHeights {
@@ -37,10 +58,6 @@ impl WrapHeights {
         top
     }
 
-    pub(super) fn height(&self, index: usize) -> Pixels {
-        self.heights[index]
-    }
-
     pub(super) fn total(&self) -> Pixels {
         self.top(self.heights.len()) + self.line_h * 2.
     }
@@ -65,12 +82,27 @@ impl WrapHeights {
         &mut self,
         scroll: &mut Pixels,
         viewport: Pixels,
+        // Logical line and visual offsets of the caret and anchor after shaping.
+        reveal: Option<(usize, Pixels, Pixels)>,
         mut shape: impl FnMut(usize) -> (Pixels, T),
     ) -> (Range<usize>, VecDeque<T>) {
         let count = self.heights.len();
         let bottom = self.total() - viewport;
-        let pinned = bottom > px(0.) && *scroll >= bottom;
-        let anchor = if pinned {
+        let pinned = reveal.is_none() && bottom > px(0.) && *scroll >= bottom;
+        let anchor = if let Some((index, caret, selection_end)) = reveal {
+            // A wrapped record can be taller than the viewport. Anchor on the
+            // actual glyph row before correcting estimated heights above it.
+            let top = self.top(index);
+            *scroll = reveal_selection(
+                *scroll,
+                viewport,
+                top + caret,
+                top + selection_end,
+                self.line_h,
+                self.line_h,
+            );
+            index
+        } else if pinned {
             count - 1
         } else {
             let mut low = 0;
@@ -111,7 +143,17 @@ impl WrapHeights {
             *scroll += self.set_height(start, height);
             lines.push_front(line);
         }
-        *scroll = (*scroll).max(px(0.));
+        if *scroll < px(0.) {
+            // Correcting a tall estimate above the anchor can move us past
+            // the start. Clamping exposes more rows at the bottom.
+            *scroll = px(0.);
+            while end < count && self.top(end) < viewport + padding {
+                let (height, line) = shape(end);
+                self.set_height(end, height);
+                lines.push_back(line);
+                end += 1;
+            }
+        }
         (start..end, lines)
     }
 }

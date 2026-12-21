@@ -44,3 +44,10 @@ Third-Party & Reference Notices
 6. Other Rust Dependencies
    All Cargo dependencies are listed in `client/Cargo.toml` and pinned in
    `client/Cargo.lock`, subject to their respective open-source licenses.
+
+7. Chipmunk (File Filters)
+   The search filter model and pattern construction in
+   `client/src/project_files/filters.rs` are adapted from
+   esrlabs/chipmunk, crates/core/processor/src/search/filter.rs
+   (https://github.com/esrlabs/chipmunk), Apache License, Version 2.0.
+   GitHalo uses regex-automata, its own file index and native GPUI panels.

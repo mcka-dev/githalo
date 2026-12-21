@@ -25,6 +25,8 @@ use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
 use super::scrollbar::{compute_vscroll_thumb_geometry, thumb_rgba, track_click_offset};
 
 mod edit_menu;
+pub(super) mod filters;
+use githalo::project_files::filters::{Flags, SearchFilter};
 mod wrap;
 
 actions!(
@@ -215,6 +217,8 @@ enum ScrollDrag {
 }
 
 struct RenderedLine {
+    display_number: usize,
+    filter_bg: Option<u32>,
     line_idx: usize,
     byte_start: usize,
     byte_len: usize,
@@ -356,7 +360,9 @@ pub(super) struct CodeEditor {
     show_inline_blame: bool,
     bookmarks: BTreeSet<usize>,
     find_query: String,
-    find_case_sensitive: bool,
+    pub(super) filters: filters::FileFilters,
+    find_flags: Flags,
+    pub(super) find_error: Option<String>,
     find_matches: Vec<Range<usize>>,
     find_task: Option<gpui::Task<()>>,
     find_generation: u64,
@@ -425,7 +431,9 @@ impl CodeEditor {
             show_inline_blame: code_style::editor_show_inline_blame(),
             bookmarks: BTreeSet::new(),
             find_query: String::new(),
-            find_case_sensitive: false,
+            filters: Default::default(),
+            find_flags: Flags::default(),
+            find_error: None,
             find_matches: Vec::new(),
             find_task: None,
             find_generation: 0,
@@ -475,6 +483,8 @@ impl CodeEditor {
         self.original_text = normalized.clone();
         // The user may have continued typing or undone edits during the write.
         if !from_save {
+            self.filters.base = 0;
+            self.filters.paged = false;
             if self.text != normalized {
                 self.text = normalized;
                 self.anchor = self.anchor.min(self.text.len());
@@ -490,6 +500,7 @@ impl CodeEditor {
                 self.redo_bytes = 0;
                 self.last_typing_undo = None;
             }
+            self.refresh_filters(cx);
         }
         self.refresh_dirty();
         cx.notify();
@@ -658,15 +669,17 @@ impl CodeEditor {
     }
 
     pub(super) fn has_bookmark(&self, line_idx: usize) -> bool {
-        self.bookmarks.contains(&line_idx)
+        self.bookmarks.contains(&(self.filters.base + line_idx))
     }
 
     pub(super) fn bookmark_count(&self) -> usize {
-        self.bookmarks.len()
+        self.bookmarks
+            .range(self.filters.base..self.filters.base + self.line_starts.len())
+            .count()
     }
 
     pub(super) fn toggle_bookmark(&mut self, line_idx: usize, cx: &mut Context<Self>) -> bool {
-        let clamped = line_idx.min(self.line_starts.len().saturating_sub(1));
+        let clamped = self.filters.base + line_idx.min(self.line_starts.len().saturating_sub(1));
         let added = if self.bookmarks.contains(&clamped) {
             self.bookmarks.remove(&clamped);
             false
@@ -682,15 +695,17 @@ impl CodeEditor {
         if self.bookmarks.is_empty() {
             return;
         }
-        let cur_line = self.line_index_at(self.caret);
+        let base = self.filters.base;
+        let end = base + self.line_starts.len();
+        let cur_line = base + self.line_index_at(self.caret);
         let next = self
             .bookmarks
-            .range((cur_line + 1)..)
+            .range((cur_line + 1)..end)
             .next()
-            .or_else(|| self.bookmarks.iter().next())
+            .or_else(|| self.bookmarks.range(base..end).next())
             .copied();
         if let Some(line_idx) = next {
-            self.goto_line(line_idx + 1, window, cx);
+            self.goto_line(line_idx - base + 1, window, cx);
         }
     }
 
@@ -722,7 +737,17 @@ impl CodeEditor {
     }
 
     pub(super) fn matches_query(&self, query: &str, case: bool) -> bool {
-        self.find_query == query && self.find_case_sensitive == case
+        self.matches_file_query(
+            query,
+            Flags {
+                case,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(super) fn matches_file_query(&self, query: &str, flags: Flags) -> bool {
+        self.find_query == query && self.find_flags == flags
     }
 
     pub(super) fn set_find_query(
@@ -742,9 +767,27 @@ impl CodeEditor {
         jump: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
-        let changed = !self.matches_query(&query, case_sensitive);
+        self.update_file_find(
+            query,
+            Flags {
+                case: case_sensitive,
+                ..Default::default()
+            },
+            jump,
+            cx,
+        );
+    }
+
+    pub(super) fn update_file_find(
+        &mut self,
+        query: String,
+        flags: Flags,
+        jump: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.find_query != query || self.find_flags != flags;
+        self.find_flags = flags;
         self.find_query = query;
-        self.find_case_sensitive = case_sensitive;
         if changed {
             self.recompute_find_matches(jump, cx);
         }
@@ -976,8 +1019,13 @@ impl CodeEditor {
         }
         self.wrap_cache = None;
         self.recompute_find_matches(None, cx);
+        if debounce_highlight {
+            self.refresh_filters(cx);
+        }
         let max_line = self.line_starts.len().saturating_sub(1);
-        self.bookmarks.retain(|&idx| idx <= max_line);
+        if !self.read_only {
+            self.bookmarks.retain(|&idx| idx <= max_line);
+        }
         self.schedule_highlight(debounce_highlight, cx);
     }
 
@@ -1011,6 +1059,7 @@ impl CodeEditor {
     }
 
     fn recompute_find_matches(&mut self, jump: Option<&Window>, cx: &mut Context<Self>) {
+        self.find_error = None;
         self.find_task = None;
         self.find_generation = self.find_generation.wrapping_add(1);
         self.search_pending = false;
@@ -1019,8 +1068,9 @@ impl CodeEditor {
             self.active_match = 0;
             return;
         }
-        if self.text.len() <= INLINE_SEARCH_BYTES {
-            let matches = find_all_ranges(&self.text, &self.find_query, self.find_case_sensitive);
+        if self.text.len() <= INLINE_SEARCH_BYTES && !self.find_flags.regex && !self.find_flags.word
+        {
+            let matches = find_all_ranges(&self.text, &self.find_query, self.find_flags.case);
             self.install_matches(matches, jump, cx);
             return;
         }
@@ -1034,21 +1084,38 @@ impl CodeEditor {
             cx.background_executor()
                 .timer(Duration::from_millis(45))
                 .await;
-            let Ok(Some((text, query, case))) = editor.read_with(cx, |ed, _| {
-                ((ed.text_version, ed.find_generation) == token).then(|| {
-                    (
-                        ed.text.clone(),
-                        ed.find_query.clone(),
-                        ed.find_case_sensitive,
-                    )
-                })
+            let Ok(Some((text, query, flags))) = editor.read_with(cx, |ed, _| {
+                ((ed.text_version, ed.find_generation) == token)
+                    .then(|| (ed.text.clone(), ed.find_query.clone(), ed.find_flags))
             }) else {
                 return;
             };
             let result = cx
                 .background_executor()
-                .spawn(async move { find_all_ranges(&text, &query, case) })
+                .spawn(async move {
+                    if flags.word || flags.regex {
+                        SearchFilter {
+                            value: query,
+                            flags,
+                        }
+                        .ranges(&text, MAX_FIND_RESULTS)
+                    } else {
+                        Ok(find_all_ranges(&text, &query, flags.case))
+                    }
+                })
                 .await;
+            let result = match result {
+                Ok(m) => m,
+                Err(error) => {
+                    let _ = editor.update(cx, |ed, cx| {
+                        if (ed.text_version, ed.find_generation) == token {
+                            ed.find_error = Some(error);
+                            ed.install_matches(Vec::new(), None, cx);
+                        }
+                    });
+                    return;
+                }
+            };
             if let Some(handle) = window {
                 let _ = handle.update(cx, |_, window, cx| {
                     let _ = editor.update(cx, |ed, cx| {
@@ -1651,7 +1718,10 @@ impl CodeEditor {
         if !self.show_line_numbers {
             return px(0.);
         }
-        let digits = self.line_starts.len().max(1).to_string().len().max(3);
+        let digits = (self.filters.base + self.line_starts.len())
+            .to_string()
+            .len()
+            .max(3);
         px(code_style::editor_gutter_width_px(digits))
     }
 
@@ -1730,6 +1800,7 @@ impl CodeEditor {
         byte_start: usize,
         focused: bool,
         base_font: &Font,
+        filter: Option<(usize, githalo::project_files::filters::Colors)>,
     ) -> Vec<TextRun> {
         if line_str.is_empty() {
             return Vec::new();
@@ -1751,9 +1822,32 @@ impl CodeEditor {
             }
         });
 
-        let syntax_spans = self
-            .highlights
-            .line(line_idx, line_str, githalo::theme::is_light());
+        let syntax_spans = if let Some((index, colors)) = filter
+            && let Some(result) = &self.filters.result
+        {
+            let offset = byte_start - self.line_starts[line_idx];
+            Cow::Owned(
+                result
+                    .matcher
+                    .visible_marks(
+                        index,
+                        &self.text[self.line_byte_range(line_idx)],
+                        offset..offset + line_len,
+                    )
+                    .into_iter()
+                    .map(|r| SyntaxSpan {
+                        start: r.start,
+                        end: r.end,
+                        color: colors.foreground,
+                        bold: true,
+                        italic: false,
+                    })
+                    .collect(),
+            )
+        } else {
+            self.highlights
+                .line(line_idx, line_str, githalo::theme::is_light())
+        };
 
         // Collect find matches intersecting this line via binary search
         let first_match = self.find_matches.partition_point(|r| r.end <= byte_start);
@@ -1813,7 +1907,7 @@ impl CodeEditor {
             if a >= b {
                 continue;
             }
-            let mut color = theme().text;
+            let mut color = filter.map_or(theme().text, |(_, c)| c.foreground);
             let mut bold = false;
             let mut italic = false;
             while span_cursor < syntax_spans.len() && syntax_spans[span_cursor].end <= a {
@@ -1844,7 +1938,15 @@ impl CodeEditor {
             let background_color = if in_sel {
                 color = theme().editor_selection_fg;
                 Some(rgb(theme().editor_selection_bg).into())
+            } else if let Some((_, colors)) = filter
+                && match_hit.is_none()
+                && bold
+            {
+                Some(rgba((colors.foreground << 8) | 0x28).into())
             } else {
+                if match_hit.is_some() && filter.is_some() {
+                    color = theme().text;
+                }
                 match_hit.map(|active| {
                     rgb(if active {
                         theme().editor_match_active_bg
@@ -1879,6 +1981,25 @@ impl CodeEditor {
         runs
     }
 
+    // Keep both edges of an in-line match in view whenever it fits.
+    fn selection_positions(
+        &self,
+        line: &WrappedLine,
+        start: usize,
+        line_h: Pixels,
+    ) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let caret = line.position_for_index(self.caret.saturating_sub(start), line_h)?;
+        let anchor = if self.anchor != self.caret
+            && (start..=start + line.text.len()).contains(&self.anchor)
+        {
+            line.position_for_index(self.anchor - start, line_h)
+                .unwrap_or(caret)
+        } else {
+            caret
+        };
+        Some((caret, anchor))
+    }
+
     fn compute_layout(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -1886,13 +2007,13 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> EditorLayout {
-        let blame_width = if self.show_inline_blame {
+        let blame_width = if self.show_inline_blame && !self.filters.paged {
             px(BLAME_COL_WIDTH)
         } else {
             px(0.)
         };
         let gutter_width = self.gutter_width_px();
-        let marker_width = if self.show_git_markers {
+        let marker_width = if self.show_git_markers && !self.filters.paged {
             px(MARKER_COL_WIDTH)
         } else {
             px(0.)
@@ -1904,6 +2025,16 @@ impl CodeEditor {
         );
         let code_width = (bounds.size.width - left_chrome - px(CODE_LEFT_PADDING)).max(px(40.));
         let code_bounds = Bounds::new(code_origin, size(code_width, bounds.size.height));
+        // Reflow invalidates pixel offsets. Only follow a previously visible
+        // caret so resizing does not undo a manual scroll away from a match.
+        if let Some(previous) = &self.layout
+            && previous.code_bounds.size != code_bounds.size
+            && previous
+                .position_for_byte(self.caret)
+                .is_some_and(|p| previous.code_bounds.contains(&p))
+        {
+            self.follow_caret = true;
+        }
         let wrap_width = self
             .soft_wrap
             .then_some((code_width - px(CODE_RIGHT_PADDING)).max(px(80.)));
@@ -1923,22 +2054,17 @@ impl CodeEditor {
         };
 
         let mut max_scroll_y = (total_height - bounds.size.height).max(px(0.));
-        if self.follow_caret {
-            let caret_line = self.line_index_at(self.caret);
+        let caret_line = self.line_index_at(self.caret);
+        if self.follow_caret && !self.soft_wrap {
             let caret_top = self.line_top(caret_line);
-            let caret_h = if self.soft_wrap
-                && let Some(cache) = &self.wrap_cache
-            {
-                cache.rows.height(caret_line)
-            } else {
-                line_h
-            };
-            let margin = line_h;
-            if caret_top < self.scroll_y + margin {
-                self.scroll_y = (caret_top - margin).max(px(0.));
-            } else if caret_top + caret_h > self.scroll_y + bounds.size.height - margin {
-                self.scroll_y = (caret_top + caret_h - bounds.size.height + margin).max(px(0.));
-            }
+            self.scroll_y = wrap::reveal_selection(
+                self.scroll_y,
+                bounds.size.height,
+                caret_top,
+                caret_top,
+                line_h,
+                line_h,
+            );
         }
         self.scroll_y = self.scroll_y.clamp(px(0.), max_scroll_y);
 
@@ -1947,13 +2073,27 @@ impl CodeEditor {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let shape_line = |editor: &Self, index| {
             let range = editor.line_byte_range(index);
-            let text = clamp_shaped_line(&editor.text[range.clone()]);
-            let runs = editor.build_line_runs(index, text, range.start, focused, &base_font);
-            window
+            let line = &editor.text[range.clone()];
+            let (start, filter) = editor.filters.line_style(line);
+            let text = clamp_shaped_line(&line[start..]);
+            let runs = editor.build_line_runs(
+                index,
+                text,
+                range.start + start,
+                focused,
+                &base_font,
+                filter,
+            );
+            let shaped = window
                 .text_system()
                 .shape_text(SharedString::new(text), font_size, &runs, wrap_width, None)
                 .ok()?
-                .pop()
+                .pop()?;
+            Some((
+                shaped,
+                range.start + start,
+                filter.map(|(_, c)| c.background),
+            ))
         };
 
         // Measure with the same styled lines we paint, including any font changes.
@@ -1962,14 +2102,27 @@ impl CodeEditor {
             && let Some(mut cache) = self.wrap_cache.take()
         {
             let mut scroll = self.scroll_y;
+            let mut target = None;
+            let reveal = self.follow_caret.then(|| {
+                target = shape_line(self, caret_line);
+                let (caret, anchor) = target
+                    .as_ref()
+                    .and_then(|(line, start, _)| self.selection_positions(line, *start, line_h))
+                    .map_or((px(0.), px(0.)), |(caret, anchor)| (caret.y, anchor.y));
+                (caret_line, caret, anchor)
+            });
             let (visible, lines) =
                 cache
                     .rows
-                    .measure_visible(&mut scroll, bounds.size.height, |index| {
-                        let shaped = shape_line(self, index);
+                    .measure_visible(&mut scroll, bounds.size.height, reveal, |index| {
+                        let shaped = if index == caret_line && reveal.is_some() {
+                            target.take()
+                        } else {
+                            shape_line(self, index)
+                        };
                         let height = shaped
                             .as_ref()
-                            .map_or(line_h, |line| line.size(line_h).height.max(line_h));
+                            .map_or(line_h, |(line, _, _)| line.size(line_h).height.max(line_h));
                         (height, shaped)
                     });
             self.scroll_y = scroll;
@@ -1997,7 +2150,6 @@ impl CodeEditor {
         {
             self.start_highlight(false, cx);
         }
-        let caret_line = self.line_index_at(self.caret);
         let mut prev_blame_oid: Option<&str> = None;
         let mut visible_lines = Vec::with_capacity(last_line.saturating_sub(first_line));
         let mut max_line_width = px(0.);
@@ -2007,12 +2159,13 @@ impl CodeEditor {
                 Some(lines) => lines.pop_front().flatten(),
                 None => shape_line(self, line_idx),
             };
-            if let Some(shaped) = line {
+            if let Some((shaped, byte_start, filter_bg)) = line {
                 let h = shaped.size(line_h).height.max(line_h);
                 if !self.soft_wrap {
                     max_line_width = max_line_width.max(shaped.width());
                 }
                 let (blame_bar_color, blame_label) = if self.show_inline_blame
+                    && !self.filters.paged
                     && let Some(blame_lines) = &self.inline_blame
                     && let Some(blame) = blame_lines.get(line_idx)
                 {
@@ -2031,16 +2184,22 @@ impl CodeEditor {
                     (None, None)
                 };
                 visible_lines.push(RenderedLine {
+                    display_number: self.filters.base + line_idx + 1,
+                    filter_bg,
                     line_idx,
-                    byte_start: self.line_starts[line_idx],
+                    byte_start,
                     byte_len: shaped.text.len(),
                     text: shaped.text.clone(),
                     top,
                     height: h,
                     shaped,
                     is_current: line_idx == caret_line,
-                    is_bookmarked: self.bookmarks.contains(&line_idx),
-                    git_marker: self.gutter_diff.line_kinds.get(&line_idx).copied(),
+                    is_bookmarked: self.has_bookmark(line_idx),
+                    git_marker: if self.filters.paged {
+                        None
+                    } else {
+                        self.gutter_diff.line_kinds.get(&line_idx).copied()
+                    },
                     blame_bar_color,
                     blame_label,
                 });
@@ -2053,24 +2212,23 @@ impl CodeEditor {
         } else {
             let max_scroll_x =
                 (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
-            if self.follow_caret {
-                let caret_line = self.line_index_at(self.caret);
-                if let Some(rl) = visible_lines.iter().find(|l| l.line_idx == caret_line)
-                    && let Some(pos) = rl
-                        .shaped
-                        .position_for_index(self.caret.saturating_sub(rl.byte_start), line_h)
-                {
-                    let pad = px(28.);
-                    if pos.x < self.scroll_x + pad {
-                        self.scroll_x = (pos.x - pad).max(px(0.));
-                    } else if pos.x > self.scroll_x + code_bounds.size.width - pad {
-                        self.scroll_x = (pos.x - code_bounds.size.width + pad).max(px(0.));
-                    }
-                }
+            if self.follow_caret
+                && let Some(rl) = visible_lines.iter().find(|l| l.line_idx == caret_line)
+                && let Some((caret, anchor)) =
+                    self.selection_positions(&rl.shaped, rl.byte_start, line_h)
+            {
+                self.scroll_x = wrap::reveal_selection(
+                    self.scroll_x,
+                    code_bounds.size.width,
+                    caret.x,
+                    anchor.x,
+                    px(0.),
+                    px(CODE_RIGHT_PADDING),
+                );
             }
             self.scroll_x = self.scroll_x.clamp(px(0.), max_scroll_x);
         }
-        self.follow_caret = false;
+        self.follow_caret &= bounds.size.height < line_h;
 
         // Compute scrollbar thumbs
         let height = f32::from(bounds.size.height);
@@ -2682,14 +2840,18 @@ impl Render for CodeEditor {
                     }
 
                     // 2. Current line highlight across code area
-                    if let Some(rl) = layout.visible_lines.iter().find(|l| l.is_current) {
+                    for rl in layout
+                        .visible_lines
+                        .iter()
+                        .filter(|l| l.is_current || l.filter_bg.is_some())
+                    {
                         let top = bounds.origin.y - layout.scroll_y + rl.top;
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(bounds.origin.x + left_chrome_w, top),
                                 size(bounds.size.width - left_chrome_w, rl.height),
                             ),
-                            rgb(t.editor_current_line_bg),
+                            rgb(rl.filter_bg.unwrap_or(t.editor_current_line_bg)),
                         ));
                     }
 
@@ -2804,7 +2966,7 @@ impl Render for CodeEditor {
                                     rgb(t.editor_bookmark_color),
                                 ));
                             }
-                            let num_str = (rl.line_idx + 1).to_string();
+                            let num_str = rl.display_number.to_string();
                             let num_color = if is_bookmarked {
                                 t.editor_bookmark_color
                             } else if is_current {
@@ -3524,14 +3686,15 @@ mod tests {
                     } else {
                         geometry.top(target) + line_h * offset
                     };
-                    let (visible, lines) = geometry.measure_visible(&mut scroll, viewport, |i| {
-                        let height = if records[i] == long {
-                            line_h * actual_rows
-                        } else {
-                            line_h
-                        };
-                        (height, (i, cache.line(i, records[i], light).into_owned()))
-                    });
+                    let (visible, lines) =
+                        geometry.measure_visible(&mut scroll, viewport, None, |i| {
+                            let height = if records[i] == long {
+                                line_h * actual_rows
+                            } else {
+                                line_h
+                            };
+                            (height, (i, cache.line(i, records[i], light).into_owned()))
+                        });
                     assert!(visible.contains(&target), "{target} outside {visible:?}");
                     assert_eq!(lines.len(), visible.len());
                     if at_end {
@@ -3566,7 +3729,7 @@ mod tests {
         for index in [40_003, 40_000, 12, 0, 62_693, 31_001] {
             let mut scroll = rows.top(index) + px(5.);
             let (visible, lines) =
-                rows.measure_visible(&mut scroll, viewport, |i| (measured(i), i));
+                rows.measure_visible(&mut scroll, viewport, None, |i| (measured(i), i));
             assert_eq!(rows.top(index) - scroll, px(-5.));
             assert!(visible.start == 0 || rows.top(visible.start) <= scroll);
             assert!(rows.top(visible.end) >= scroll + viewport);
@@ -3585,7 +3748,7 @@ mod tests {
         estimates[9000] = line_h * 40.;
         let mut rows = wrap::WrapHeights::new(estimates, line_h);
         let mut scroll = rows.top(9000) + line_h * 32.;
-        let (visible, _) = rows.measure_visible(&mut scroll, viewport, |i| {
+        let (visible, _) = rows.measure_visible(&mut scroll, viewport, None, |i| {
             (if i == 9000 { line_h * 8. } else { line_h }, ())
         });
         assert_eq!(scroll, rows.top(9001) - line_h);

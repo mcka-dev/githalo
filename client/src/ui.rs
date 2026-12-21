@@ -880,6 +880,7 @@ impl DesktopView {
         daily_ui.draft_height = px(f32::from(prefs.commit_draft_height));
         let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
         let mut file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
+        file_viewer_ui.saved_filters = prefs.file_filters.clone();
         file_viewer_ui.markdown_editor_width = prefs
             .markdown_editor_width
             .map(|width| px(f32::from(width)));
@@ -1239,6 +1240,7 @@ impl DesktopView {
             commit_show_conventional: self.commit_show_conventional,
             show_changes_to_parents: self.workspace.show_changes_to_parents,
             markdown_view_mode: self.markdown_view_mode,
+            file_filters: self.file_viewer_ui.saved_filters.clone(),
             markdown_editor_width: self
                 .file_viewer_ui
                 .markdown_editor_width
@@ -3753,6 +3755,7 @@ impl DesktopView {
     }
 
     fn finish_panel_resizes(&mut self, cx: &mut Context<Self>) {
+        self.file_viewer_ui.filter_drag = None;
         let resized = [
             self.sidebar_drag.take().is_some(),
             self.files_sidebar_drag.take().is_some(),
@@ -4390,6 +4393,15 @@ impl Render for DesktopView {
                     } else if view.commit_details_right_drag.is_some() {
                         view.move_commit_details_split(event, window, cx);
                     } else if view.history_details.preview.move_sash(event) {
+                        cx.notify();
+                    } else if let Some((side, origin, start)) = view.file_viewer_ui.filter_drag {
+                        if side {
+                            view.file_viewer_ui.filter_width =
+                                (start + origin - event.position.x).clamp(px(260.), px(640.));
+                        } else {
+                            view.file_viewer_ui.filter_height =
+                                (start + origin - event.position.y).clamp(px(90.), px(750.));
+                        }
                         cx.notify();
                     } else if let Some((origin, start_w, limits)) =
                         &view.file_viewer_ui.markdown_split_drag

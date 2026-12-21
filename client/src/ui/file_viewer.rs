@@ -32,6 +32,8 @@ use super::overlay::{
 };
 use super::repo_tabs::CloseScope;
 use super::{Confirm, DesktopView, TextField, text_field};
+use githalo::project_files::filters::{Flags, Rule, file_key};
+mod filters;
 
 pub(super) struct FileTabTarget {
     worktree: WorktreeTarget,
@@ -100,7 +102,13 @@ pub(super) struct FileViewerUi {
     pub(super) goto_input: Entity<TextField>,
     pub(super) find_bar_open: bool,
     pub(super) replace_bar_open: bool,
-    pub(super) find_case_sensitive: bool,
+    find_flags: Flags,
+    pub(super) saved_filters: BTreeMap<String, Vec<Rule>>,
+    pub(super) filter_drag: Option<(bool, Pixels, Pixels)>,
+    pub(super) filter_width: Pixels,
+    pub(super) filter_height: Pixels,
+    filter_draft: Option<filters::Draft>,
+    filter_scrollbar: super::scrollbar::ListScrollbar,
     pub(super) goto_bar_open: bool,
     pub(super) selected_tree_path: Option<PathBuf>,
     pub(super) pending_focus_path: Option<PathBuf>,
@@ -166,7 +174,13 @@ impl FileViewerUi {
             goto_input,
             find_bar_open: false,
             replace_bar_open: false,
-            find_case_sensitive: false,
+            find_flags: Default::default(),
+            saved_filters: Default::default(),
+            filter_drag: None,
+            filter_width: px(300.),
+            filter_height: px(205.),
+            filter_draft: None,
+            filter_scrollbar: Default::default(),
             goto_bar_open: false,
             selected_tree_path: None,
             pending_focus_path: None,
@@ -399,6 +413,8 @@ impl DesktopView {
             self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
             self.file_viewer_ui.markdown_split_drag = None;
+            self.file_viewer_ui.filter_draft = None;
+            self.file_viewer_ui.find_flags = Flags::default();
             self.file_viewer_ui.editors.clear();
             self.file_viewer_ui.markdown_previews.clear();
             self.file_viewer_ui.pending_markdown_anchors.clear();
@@ -540,10 +556,21 @@ impl DesktopView {
             blame_loading,
         } in pending
         {
+            let root = self.active_worktree().map(|t| t.root.clone());
             let editor = cx.new(|cx| {
                 let mut ed =
                     CodeEditor::new(path.clone(), content, revision, version, read_only, cx)
                         .with_file_edit_menu();
+                if let Some(root) = root {
+                    let key = file_key(&root, &path);
+                    let rules = self
+                        .file_viewer_ui
+                        .saved_filters
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    ed.init_filters(root, key, rules, cx);
+                }
                 ed.set_gutter_diff(gutter, cx);
                 ed.set_inline_blame(blame, blame_loading, cx);
                 ed
@@ -647,6 +674,22 @@ impl DesktopView {
             }
         }
 
+        // The find bar is shared across tabs. Keep its options and the active
+        // editor in sync even when a file finishes loading after a tab switch.
+        if let Some(editor) = self.active_editor() {
+            let (query, flags) = if self.file_viewer_ui.find_bar_open {
+                (
+                    self.file_viewer_ui.find_input.read(cx).text(),
+                    self.file_viewer_ui.find_flags,
+                )
+            } else {
+                ("", Flags::default())
+            };
+            if !editor.read(cx).matches_file_query(query, flags) {
+                let query = query.to_owned();
+                editor.update(cx, |ed, cx| ed.update_file_find(query, flags, None, cx));
+            }
+        }
         if self.markdown_view_mode != MarkdownViewMode::Source
             && let Some(active_path) = self.workspace.active_project_file.clone()
             && markdown::is_markdown_path(&active_path)
@@ -907,9 +950,9 @@ impl DesktopView {
 
     pub(super) fn open_editor_goto_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_viewer_ui.goto_bar_open = true;
-        let cur_line = self
-            .active_editor()
-            .map_or(1, |ed| ed.read(cx).cursor_line_col().0);
+        let cur_line = self.active_editor().map_or(1, |ed| {
+            ed.read(cx).filters.base + ed.read(cx).cursor_line_col().0
+        });
         self.file_viewer_ui
             .goto_input
             .update(cx, |f, cx| f.set_text(cur_line.to_string(), cx));
@@ -933,10 +976,10 @@ impl DesktopView {
 
     fn sync_active_editor_find(&mut self, window: &Window, cx: &mut Context<Self>) {
         let query = self.file_viewer_ui.find_input.read(cx).text().to_owned();
-        let case_sensitive = self.file_viewer_ui.find_case_sensitive;
+        let flags = self.file_viewer_ui.find_flags;
         if let Some(editor) = self.active_editor() {
             editor.update(cx, |ed, cx| {
-                ed.set_find_query(query, case_sensitive, window, cx);
+                ed.update_file_find(query, flags, Some(window), cx);
             });
         }
     }
@@ -953,7 +996,9 @@ impl DesktopView {
             && line >= 1
             && let Some(editor) = self.active_editor()
         {
-            editor.update(cx, |ed, cx| ed.goto_line(line, window, cx));
+            editor.update(cx, |ed, cx| {
+                ed.goto_line(line.saturating_sub(ed.filters.base), window, cx)
+            });
             self.file_viewer_ui.goto_bar_open = false;
             editor.focus_handle(cx).focus(window, cx);
             cx.notify();
@@ -1233,9 +1278,18 @@ impl DesktopView {
             .flatten();
         let has_toc = preview.as_ref().is_some_and(|p| p.read(cx).has_toc());
         let show_toc = has_toc && self.markdown_show_toc;
+        let filter_width = self
+            .file_viewer_ui
+            .filter_width
+            .min((available - px(150.)).max(px(235.)));
+        let side = editor.as_ref().is_some_and(|e| e.read(cx).filters.side);
         let layout = markdown_layout(
             self.markdown_view_mode,
-            available,
+            if side {
+                (available - filter_width - px(5.)).max(px(0.))
+            } else {
+                available
+            },
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
             show_toc,
@@ -1464,6 +1518,9 @@ impl DesktopView {
                         }),
                 )
             })
+            .when_some(editor.as_ref(), |bar, ed| {
+                bar.child(self.filters_button(ed, cx))
+            })
             .when(editor.is_some() && show_editor, |bar| {
                 bar.child(
                     icon_button(
@@ -1528,7 +1585,7 @@ impl DesktopView {
                             super::search_nav::Status::editor(ed.read(cx))
                         })
                 };
-                let case_on = self.file_viewer_ui.find_case_sensitive;
+                let case_on = self.file_viewer_ui.find_flags.case;
                 let replace_open = self.file_viewer_ui.replace_bar_open;
                 let can_replace = !is_read_only
                     && matches!(status, super::search_nav::Status::Matches(_, total) if total > 0);
@@ -1611,13 +1668,14 @@ impl DesktopView {
                             .child(
                                 super::search_nav::case_button(case_on).on_click(cx.listener(
                                     |view, _, window, cx| {
-                                        view.file_viewer_ui.find_case_sensitive =
-                                            !view.file_viewer_ui.find_case_sensitive;
+                                        view.file_viewer_ui.find_flags.case =
+                                            !view.file_viewer_ui.find_flags.case;
                                         view.sync_active_editor_find(window, cx);
                                         cx.notify();
                                     },
                                 )),
                             )
+                            .child(self.filter_find_controls(cx))
                             .child(super::search_nav::controls(
                                 "file-find-nav",
                                 status,
@@ -1729,7 +1787,8 @@ impl DesktopView {
         // Collapsible Go to Line bar
         let goto_bar: Option<Div> =
             (self.file_viewer_ui.goto_bar_open && editor.is_some() && show_editor).then(|| {
-                let max_lines = editor.as_ref().map_or(1, |e| e.read(cx).line_count());
+                let base = editor.as_ref().map_or(0, |e| e.read(cx).filters.base);
+                let max_lines = base + editor.as_ref().map_or(1, |e| e.read(cx).line_count());
                 div()
                     .key_context("GroupNameDialog")
                     .px(px(10.))
@@ -1748,7 +1807,15 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(tr_format!(EditorGoLine1, max_lines)),
+                            .child(if base == 0 {
+                                tr_format!(EditorGoLine1, max_lines)
+                            } else {
+                                tr_format!(
+                                    EditorFilterLineRange,
+                                    first = base + 1,
+                                    last = max_lines
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1991,10 +2058,20 @@ impl DesktopView {
         };
 
         // Rebased-inspired bottom editor status bar
+        let body = if let Some(ed) = editor.as_ref().filter(|_| show_editor) {
+            self.with_filter_panels(body, ed, filter_width, cx)
+        } else {
+            body
+        };
+        let find_error = editor
+            .as_ref()
+            .filter(|_| find_bar.is_some())
+            .and_then(|e| e.read(cx).find_error.clone());
         let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
             let ed = ed_entity.read(cx);
             let lang_label = syntax::language_label_for_text(&path, ed.text());
             let (ln, col) = ed.cursor_line_col();
+            let ln = ln + ed.filters.base;
             let sel_len = ed.selection_char_len();
             let eol_label = if ed.uses_crlf() { "CRLF" } else { "LF" };
             let indent_label = format!("{} spaces", ed.indent_spaces());
@@ -2107,6 +2184,13 @@ impl DesktopView {
             .child(page_heading)
             .child(header)
             .children(find_bar)
+            .when_some(find_error, |bar, error| {
+                bar.child(
+                    elide(error.replace('\n', " "))
+                        .px(px(10.))
+                        .text_color(rgb(theme().error)),
+                )
+            })
             .children(goto_bar)
             .child(body)
             .children(status_bar)

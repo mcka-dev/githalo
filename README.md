@@ -70,6 +70,7 @@ Your frontend, order service, and payment service each have their own Git histor
 
 ### Keep your place across projects
 
+- **File filters** work in the Files editor for logs, Markdown and other text. Open Find, choose case, whole-word or regex matching and click the disk icon to save a filter for this file. The funnel opens the filter list. Select a filter to edit its expression, text and background colors, or priority. The first enabled match colors each line. Click a result below the editor to jump to the match. Filters scan beyond the large-file preview, with results in pages of 1,000 lines. A single line over 16 MiB stops the scan with an error.
 - **Workspace tabs** remember each repository’s filters, selected commit, scroll position, and draft. Open a second branch in a linked worktree while you keep the first one intact.
 - **Native performance** comes from Rust and GPUI. With 100 tabs open, returning to a recent tab showed cached history in [7.1 ms on our test Mac](#performance). Git continues checking that worktree in the background.
 - **Code and image review** share one workspace. Stage individual hunks, swipe between image revisions, and resolve conflicts in the three-way editor. GitHalo runs your local Git CLI with your SSH, GPG, and hook configuration.

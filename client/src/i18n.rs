@@ -530,6 +530,7 @@ pub struct AppPreferences {
     /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
     pub markdown_view_mode: MarkdownViewMode,
     pub markdown_editor_width: Option<u16>,
+    pub file_filters: BTreeMap<String, Vec<crate::project_files::filters::Rule>>,
     /// Markdown 预览右侧目录大纲（TOC）展开状态。
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
@@ -645,6 +646,7 @@ impl Default for AppPreferences {
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_editor_width: None,
+            file_filters: BTreeMap::new(),
             markdown_show_toc: true,
             start_working_tree: false,
             workflow_keys: cfg!(windows),
@@ -852,6 +854,19 @@ impl AppPreferences {
                 "show_changes_to_parents" => prefs.show_changes_to_parents = parse_bool(value),
                 "markdown_view_mode" => {
                     prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
+                }
+                "file_filter" => {
+                    if let Some((id, raw)) = value.split_once(':')
+                        && id.len() == 64
+                        && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        && let Some(rule) = crate::project_files::filters::Rule::decode(raw)
+                    {
+                        prefs
+                            .file_filters
+                            .entry(id.to_owned())
+                            .or_default()
+                            .push(rule);
+                    }
                 }
                 "markdown_editor_width" => {
                     prefs.markdown_editor_width = value.parse().ok().filter(|&width| width > 0);
@@ -1144,6 +1159,11 @@ impl AppPreferences {
         if let Some(split) = self.compare_window_diff_side_by_side {
             content.push_str(&format!("compare_window_diff_side_by_side={split}\n"));
         }
+        for (id, rules) in &self.file_filters {
+            for rule in rules {
+                content.push_str(&format!("file_filter={id}:{}\n", rule.encode()));
+            }
+        }
         if let Some(width) = self.markdown_editor_width {
             content.push_str(&format!("markdown_editor_width={width}\n"));
         }
@@ -1424,6 +1444,7 @@ mod tests {
             crate::proxy::RepoProxyRule::Direct,
         );
         let saved = AppPreferences {
+            file_filters: BTreeMap::new(),
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
             ui_scale: 110,
