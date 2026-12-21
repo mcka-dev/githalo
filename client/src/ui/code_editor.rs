@@ -363,6 +363,13 @@ impl EditorHighlights {
     }
 }
 
+/// Logical line at the viewport top, including progress through a wrapped line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SourceScroll {
+    Line(f32),
+    End,
+}
+
 pub(super) struct CodeEditor {
     pager: paging::Pager,
     focus: FocusHandle,
@@ -410,6 +417,7 @@ pub(super) struct CodeEditor {
     scroll_x: Pixels,
     scroll_y: Pixels,
     follow_caret: bool,
+    reveal_byte: Option<usize>,
     dragging: bool,
     scroll_drag: Option<ScrollDrag>,
     v_scroll_hovered: bool,
@@ -482,6 +490,7 @@ impl CodeEditor {
             scroll_x: px(0.),
             scroll_y: px(0.),
             follow_caret: false,
+            reveal_byte: None,
             dragging: false,
             scroll_drag: None,
             v_scroll_hovered: false,
@@ -759,6 +768,60 @@ impl CodeEditor {
             });
             self.goto_line(local + 1, window, cx);
         }
+    }
+
+    pub(super) fn clicked_text_byte(&self, position: Point<Pixels>) -> Option<usize> {
+        if self.layout.is_some()
+            && self.selection().is_empty()
+            && let HitZone::Code { byte_offset, .. } = self.hit_test_zone(position)
+            && byte_offset == self.caret
+        {
+            return Some(byte_offset);
+        }
+        None
+    }
+
+    pub(super) fn source_scroll(&self) -> Option<SourceScroll> {
+        let layout = self.layout.as_ref()?;
+        if self.filters.paged || layout.text_version != self.text_version {
+            return None;
+        }
+        let max = layout.total_height - layout.bounds.size.height;
+        if max > px(0.) && layout.scroll_y >= max {
+            return Some(SourceScroll::End);
+        }
+        let index = layout
+            .visible_lines
+            .partition_point(|line| line.top <= layout.scroll_y);
+        let Some(line) = layout.visible_lines.get(index.saturating_sub(1)) else {
+            return Some(SourceScroll::Line(0.));
+        };
+        let fraction = ((layout.scroll_y - line.top) / line.height).clamp(0., 1.);
+        Some(SourceScroll::Line(line.line_idx as f32 + fraction))
+    }
+
+    pub(super) fn scroll_to_source(&mut self, top: SourceScroll, cx: &mut Context<Self>) {
+        let Some(layout) = &self.layout else { return };
+        let max = (layout.total_height - layout.bounds.size.height).max(px(0.));
+        let y = match top {
+            SourceScroll::End => max,
+            SourceScroll::Line(line) if line <= 0. => px(0.),
+            SourceScroll::Line(line) => {
+                let index = (line as usize).min(self.line_starts.len().saturating_sub(1));
+                let start = self.line_top(index);
+                start + (self.line_top(index + 1) - start) * line.fract()
+            }
+        };
+        self.follow_caret = false;
+        self.scroll_y = y.clamp(px(0.), max);
+        cx.notify();
+    }
+
+    // Reveal a preview click without moving the editor's caret, focus or selection.
+    pub(super) fn reveal_byte(&mut self, byte: usize, cx: &mut Context<Self>) {
+        self.reveal_byte = Some(self.text.floor_char_boundary(byte));
+        self.follow_caret = false;
+        cx.notify();
     }
 
     pub(super) fn goto_line(
@@ -2199,7 +2262,13 @@ impl CodeEditor {
         line: &WrappedLine,
         start: usize,
         line_h: Pixels,
+        reveal_byte: Option<usize>,
     ) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        if let Some(byte) = reveal_byte {
+            let pos =
+                line.position_for_index(byte.saturating_sub(start).min(line.text.len()), line_h)?;
+            return Some((pos, pos));
+        }
         let caret = line.position_for_index(self.caret.saturating_sub(start), line_h)?;
         let anchor = if self.anchor != self.caret
             && (start..=start + line.text.len()).contains(&self.anchor)
@@ -2304,7 +2373,11 @@ impl CodeEditor {
 
         let mut max_scroll_y = (total_height - bounds.size.height).max(px(0.));
         let caret_line = self.line_index_at(self.caret);
-        if self.follow_caret && !self.soft_wrap {
+        let reveal_byte = self.reveal_byte.take();
+        let reveal_line = reveal_byte.map_or(caret_line, |byte| self.line_index_at(byte));
+        if reveal_byte.is_some() && !self.soft_wrap {
+            self.scroll_y = self.line_top(reveal_line) - bounds.size.height * 0.35;
+        } else if self.follow_caret && !self.soft_wrap {
             let caret_top = self.line_top(caret_line);
             self.scroll_y = wrap::reveal_selection(
                 self.scroll_y,
@@ -2333,19 +2406,25 @@ impl CodeEditor {
         {
             let mut scroll = self.scroll_y;
             let mut target = None;
-            let reveal = self.follow_caret.then(|| {
-                target = shape_line(self, caret_line);
+            let reveal = (self.follow_caret || reveal_byte.is_some()).then(|| {
+                target = shape_line(self, reveal_line);
                 let (caret, anchor) = target
                     .as_ref()
-                    .and_then(|(line, start, _)| self.selection_positions(line, *start, line_h))
+                    .and_then(|(line, start, _)| {
+                        self.selection_positions(line, *start, line_h, reveal_byte)
+                    })
                     .map_or((px(0.), px(0.)), |(caret, anchor)| (caret.y, anchor.y));
-                (caret_line, caret, anchor)
+                if reveal_byte.is_some() {
+                    scroll = (cache.rows.top(reveal_line) + caret - bounds.size.height * 0.35)
+                        .max(px(0.));
+                }
+                (reveal_line, caret, anchor)
             });
             let (visible, lines) =
                 cache
                     .rows
                     .measure_visible(&mut scroll, bounds.size.height, reveal, |index| {
-                        let shaped = if index == caret_line && reveal.is_some() {
+                        let shaped = if index == reveal_line && reveal.is_some() {
                             target.take()
                         } else {
                             shape_line(self, index)
@@ -2442,10 +2521,10 @@ impl CodeEditor {
         } else {
             let max_scroll_x =
                 (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
-            if self.follow_caret
-                && let Some(rl) = visible_lines.iter().find(|l| l.line_idx == caret_line)
+            if (self.follow_caret || reveal_byte.is_some())
+                && let Some(rl) = visible_lines.iter().find(|l| l.line_idx == reveal_line)
                 && let Some((caret, anchor)) =
-                    self.selection_positions(&rl.shaped, rl.byte_start, line_h)
+                    self.selection_positions(&rl.shaped, rl.byte_start, line_h, reveal_byte)
             {
                 self.scroll_x = wrap::reveal_selection(
                     self.scroll_x,

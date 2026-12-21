@@ -1448,6 +1448,8 @@ editor-soft-wrap = ✓ Soft-Wrap
 editor-soft-wrap-editor = Soft-Wrap
 editor-source = Source
 editor-split = Split
+editor-enable-scroll-sync = Enable synchronized scrolling
+editor-disable-scroll-sync = Disable synchronized scrolling
 editor-wrap = Wrap: On
 editor-wrap-off = Wrap: Off
 

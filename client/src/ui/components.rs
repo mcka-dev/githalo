@@ -519,6 +519,7 @@ pub(super) enum Icon {
     HeadTag,
     HistoryClock,
     ListTree,
+    Chain,
     Lock,
     Maximize,
     Minus,
@@ -839,6 +840,18 @@ fn icon_canvas(
                     stroke.move_to(at(13., 8.));
                     stroke.arc_to(rad(5.), px(0.), false, true, at(3., 8.));
                     stroke.arc_to(rad(5.), px(0.), false, true, at(13., 8.));
+                    &[]
+                }
+                Icon::Chain => {
+                    draw(&[(5.8, 10.2), (10.2, 5.8)]);
+                    stroke.move_to(at(7.5, 4.5));
+                    stroke.line_to(at(9., 3.));
+                    stroke.arc_to(rad(2.83), px(0.), false, true, at(13., 7.));
+                    stroke.line_to(at(11.5, 8.5));
+                    stroke.move_to(at(8.5, 11.5));
+                    stroke.line_to(at(7., 13.));
+                    stroke.arc_to(rad(2.83), px(0.), false, true, at(3., 9.));
+                    stroke.line_to(at(4.5, 7.5));
                     &[]
                 }
                 Icon::ListTree => {

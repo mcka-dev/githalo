@@ -72,12 +72,41 @@ pub struct MarkdownLink {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RichText {
     pub text: String,
+    // UTF-8 byte offsets, before and after removing Markdown syntax.
+    source_runs: Vec<(usize, usize)>,
     /// 保证严格按 `start` 递增、互不重叠、全部落在 UTF-8 字符边界。
     pub spans: Vec<InlineSpan>,
     pub links: Vec<MarkdownLink>,
 }
 
 impl RichText {
+    pub fn source_start(&self) -> Option<usize> {
+        self.source_runs.first().map(|&(source, _)| source)
+    }
+
+    pub fn source_byte(&self, rendered: usize) -> Option<usize> {
+        let i = self
+            .source_runs
+            .partition_point(|&(_, byte)| byte <= rendered);
+        let &(source, byte) = self.source_runs.get(i.saturating_sub(1))?;
+        Some(source + rendered.saturating_sub(byte))
+    }
+
+    pub fn rendered_byte(&self, source: usize) -> usize {
+        let i = self
+            .source_runs
+            .partition_point(|&(offset, _)| offset <= source);
+        let Some(&(offset, byte)) = self.source_runs.get(i.saturating_sub(1)) else {
+            return 0;
+        };
+        let limit = self
+            .source_runs
+            .get(i)
+            .map_or(self.text.len(), |&(_, next)| next);
+        self.text
+            .floor_char_boundary((byte + source.saturating_sub(offset)).min(limit))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
     }
@@ -90,6 +119,7 @@ impl RichText {
 #[derive(Default)]
 struct RichTextBuilder {
     text: String,
+    source_runs: Vec<(usize, usize)>,
     spans: Vec<InlineSpan>,
     links: Vec<MarkdownLink>,
     bold_depth: usize,
@@ -155,6 +185,7 @@ impl RichTextBuilder {
     fn finish(self) -> RichText {
         RichText {
             text: self.text,
+            source_runs: self.source_runs,
             spans: self.spans,
             links: self.links,
         }
@@ -197,6 +228,7 @@ pub struct TocEntry {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HighlightedCodeLine {
+    pub source_start: usize,
     pub text: String,
     pub spans: Vec<SyntaxSpan>,
 }
@@ -248,6 +280,7 @@ pub enum MarkdownBlock {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MarkdownDocument {
     pub blocks: Vec<MarkdownBlock>,
+    pub block_starts: Vec<usize>,
     pub toc: Vec<TocEntry>,
     pub anchor_to_block: BTreeMap<String, usize>,
     pub light_theme: bool,
@@ -320,6 +353,7 @@ struct ActiveHeading {
 struct ActiveCodeBlock {
     language: String,
     raw: String,
+    line_starts: Vec<usize>,
 }
 
 struct ActiveQuote {
@@ -333,6 +367,7 @@ struct ActiveListLevel {
 }
 
 struct ActiveListItem {
+    source_start: usize,
     depth: usize,
     ordered_number: Option<u64>,
     task: Option<bool>,
@@ -379,6 +414,7 @@ struct ActiveFootnote {
 
 struct ParseState {
     doc: MarkdownDocument,
+    event_start: usize,
     anchor_counts: HashMap<String, usize>,
     heading: Option<ActiveHeading>,
     code_block: Option<ActiveCodeBlock>,
@@ -398,8 +434,10 @@ struct ParseState {
 impl ParseState {
     fn new(light_theme: bool) -> Self {
         Self {
+            event_start: 0,
             doc: MarkdownDocument {
                 blocks: Vec::new(),
+                block_starts: Vec::new(),
                 toc: Vec::new(),
                 anchor_to_block: BTreeMap::new(),
                 light_theme,
@@ -430,6 +468,7 @@ impl ParseState {
             return None;
         }
         let idx = self.doc.blocks.len();
+        self.doc.block_starts.push(self.event_start);
         self.doc.blocks.push(block);
         Some(idx)
     }
@@ -475,6 +514,7 @@ impl ParseState {
             let ordered_number = item.ordered_number;
             let task = item.task;
             if should_emit && can_push {
+                self.doc.block_starts.push(item.source_start);
                 self.doc.blocks.push(MarkdownBlock::ListItem {
                     depth,
                     ordered_number,
@@ -488,6 +528,9 @@ impl ParseState {
             let depth = item.depth;
             for p in extra_paragraphs {
                 if !p.is_empty() && can_push && self.doc.blocks.len() < MAX_BLOCKS {
+                    self.doc
+                        .block_starts
+                        .push(p.source_start().unwrap_or(item.source_start));
                     self.doc.blocks.push(MarkdownBlock::ListItem {
                         depth,
                         ordered_number: None,
@@ -524,7 +567,9 @@ impl ParseState {
         None
     }
 
-    fn build_code_lines(&mut self, language: &str, raw_code: &str) -> Vec<HighlightedCodeLine> {
+    fn build_code_lines(&mut self, code: &ActiveCodeBlock) -> Vec<HighlightedCodeLine> {
+        let language = code.language.as_str();
+        let raw_code = code.raw.as_str();
         let trimmed_code = raw_code.strip_suffix('\n').unwrap_or(raw_code);
         let raw_lines: Vec<&str> = trimmed_code.split('\n').collect();
         let line_count = raw_lines.len();
@@ -560,12 +605,42 @@ impl ParseState {
             .map(|(idx, line)| {
                 let text = line.trim_end_matches('\r').to_owned();
                 let spans = spans_per_line.get(idx).cloned().unwrap_or_default();
-                HighlightedCodeLine { text, spans }
+                let source_start = code
+                    .line_starts
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(self.event_start);
+                HighlightedCodeLine {
+                    source_start,
+                    text,
+                    spans,
+                }
             })
             .collect()
     }
 
-    fn handle_event(&mut self, event: Event<'_>) {
+    fn handle_event(&mut self, event: Event<'_>, source_start: usize, source: &str) {
+        self.event_start = source_start;
+        if self.image.is_none()
+            && self.code_block.is_none()
+            && !self.html_block
+            && !self.metadata_block
+        {
+            let run = match &event {
+                Event::Text(_) | Event::SoftBreak | Event::HardBreak => Some((0, 0)),
+                Event::Code(code) | Event::InlineMath(code) | Event::DisplayMath(code) => {
+                    Some((source.find(code.as_ref()).unwrap_or(0), '\u{a0}'.len_utf8()))
+                }
+                _ => None,
+            };
+            if let Some((skip, padding)) = run
+                && let Some(builder) = self.active_inline_builder()
+            {
+                builder
+                    .source_runs
+                    .push((source_start + skip, builder.text.len() + padding));
+            }
+        }
         match event {
             Event::Start(tag) => self.handle_start(tag),
             Event::End(end) => self.handle_end(end),
@@ -644,6 +719,7 @@ impl ParseState {
                 self.code_block = Some(ActiveCodeBlock {
                     language,
                     raw: String::new(),
+                    line_starts: Vec::new(),
                 });
             }
             Tag::HtmlBlock => {
@@ -668,6 +744,7 @@ impl ParseState {
                 });
                 let depth = self.list_stack.len().saturating_sub(1).min(MAX_LIST_DEPTH);
                 self.item_stack.push(ActiveListItem {
+                    source_start: self.event_start,
                     depth,
                     ordered_number,
                     task: None,
@@ -820,7 +897,7 @@ impl ParseState {
             }
             TagEnd::CodeBlock => {
                 if let Some(cb) = self.code_block.take() {
-                    let lines = self.build_code_lines(&cb.language, &cb.raw);
+                    let lines = self.build_code_lines(&cb);
                     let raw_code = cb.raw.strip_suffix('\n').unwrap_or(&cb.raw).to_owned();
                     self.push_block(MarkdownBlock::CodeBlock {
                         language: cb.language,
@@ -1041,7 +1118,14 @@ impl ParseState {
             return;
         }
         if let Some(cb) = &mut self.code_block {
-            cb.raw.push_str(text);
+            let mut offset = self.event_start;
+            for segment in text.split_inclusive('\n') {
+                if cb.raw.is_empty() || cb.raw.ends_with('\n') {
+                    cb.line_starts.push(offset);
+                }
+                cb.raw.push_str(segment);
+                offset += segment.len();
+            }
             return;
         }
         // 非普通段落上下文先路由到对应 builder。
@@ -1122,14 +1206,15 @@ pub fn parse_markdown(input: &str, light_theme: bool) -> MarkdownDocument {
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
     let mut state = ParseState::new(light_theme);
-    for event in Parser::new_ext(source, options) {
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         if !state.can_push_block() {
             break;
         }
-        state.handle_event(event);
+        state.handle_event(event, range.start, &source[range]);
     }
 
     if truncated || !state.can_push_block() {
+        state.doc.block_starts.push(source.len());
         state
             .doc
             .blocks

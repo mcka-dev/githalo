@@ -792,6 +792,15 @@ impl DesktopView {
             &preview,
             window,
             move |view, _, event: &MarkdownPreviewEvent, window, cx| match event {
+                MarkdownPreviewEvent::SourceClicked { byte } => {
+                    if view.markdown_view_mode == MarkdownViewMode::Split
+                        && !view.markdown_scroll_sync
+                        && view.workspace.active_project_file.as_ref() == Some(&link_path)
+                        && let Some(editor) = view.file_viewer_ui.editors.get(&link_path)
+                    {
+                        editor.update(cx, |ed, cx| ed.reveal_byte(*byte, cx));
+                    }
+                }
                 MarkdownPreviewEvent::OpenLink { raw_url } => {
                     view.handle_markdown_link(&link_path, raw_url, window, cx);
                 }
@@ -1351,6 +1360,13 @@ impl DesktopView {
             show_toc,
         );
         let md_mode = layout.mode;
+        let split = is_markdown && md_mode == MarkdownViewMode::Split;
+        let linked = split && self.markdown_scroll_sync;
+        if !linked && let Some(preview) = &preview {
+            preview.read(cx).reset_scroll_sync(
+                self.markdown_scroll_sync && md_mode == MarkdownViewMode::Preview,
+            );
+        }
         let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
         let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
@@ -1530,6 +1546,29 @@ impl DesktopView {
                                         }))
                                 }),
                         ),
+                )
+            })
+            .when(split && editor.is_some(), |bar| {
+                let label = if linked {
+                    tr!(EDITOR_DISABLE_SCROLL_SYNC)
+                } else {
+                    tr!(EDITOR_ENABLE_SCROLL_SYNC)
+                };
+                bar.child(
+                    command_icon_button("md-scroll-sync", Icon::Chain, label, true)
+                        .size(px(24.))
+                        .aria_selected(linked)
+                        .when(linked, |button| {
+                            button
+                                .bg(rgb(theme().active))
+                                .border_1()
+                                .border_color(rgb(theme().active_border))
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.markdown_scroll_sync = !view.markdown_scroll_sync;
+                            view.save_preferences();
+                            cx.notify();
+                        })),
                 )
             })
             .child(image_tools.unwrap_or_else(|| div().flex_1()))
@@ -1935,7 +1974,13 @@ impl DesktopView {
                 } else {
                     empty(tr!(EDITOR_INITIALIZING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
                 }
-            } else if is_markdown && md_mode == MarkdownViewMode::Split {
+            } else if split {
+                let sync = preview
+                    .as_ref()
+                    .filter(|_| linked)
+                    .map(|p| MarkdownPreview::scroll_observer(editor.clone(), p.clone()));
+                let source = editor.clone();
+                let target = preview.as_ref().filter(|_| !linked).cloned();
                 let left_pane = div()
                     .min_h_0()
                     .w(layout.editor_width)
@@ -1943,6 +1988,13 @@ impl DesktopView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
+                    .on_mouse_up(MouseButton::Left, move |event, _, cx| {
+                        if let Some(preview) = &target
+                            && let Some(byte) = source.read(cx).clicked_text_byte(event.position)
+                        {
+                            preview.update(cx, |preview, cx| preview.reveal_source(byte, cx));
+                        }
+                    })
                     .child(editor);
 
                 let splitter =
@@ -1996,6 +2048,7 @@ impl DesktopView {
                     .child(left_pane)
                     .child(splitter)
                     .child(right_pane)
+                    .children(sync)
                     .into_any_element()
             } else {
                 div()

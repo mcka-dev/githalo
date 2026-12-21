@@ -533,6 +533,7 @@ pub struct AppPreferences {
     pub file_filters: BTreeMap<String, Vec<crate::project_files::filters::Rule>>,
     /// Markdown 预览右侧目录大纲（TOC）展开状态。
     pub markdown_show_toc: bool,
+    pub markdown_scroll_sync: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
     pub auto_check_updates: bool,
     /// 后台静默自动获取远端更新的间隔（默认每 10 分钟）。
@@ -648,6 +649,7 @@ impl Default for AppPreferences {
             markdown_editor_width: None,
             file_filters: BTreeMap::new(),
             markdown_show_toc: true,
+            markdown_scroll_sync: true,
             start_working_tree: false,
             workflow_keys: cfg!(windows),
             spelling: SpellSettings::default(),
@@ -872,6 +874,7 @@ impl AppPreferences {
                     prefs.markdown_editor_width = value.parse().ok().filter(|&width| width > 0);
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
+                "markdown_scroll_sync" => prefs.markdown_scroll_sync = parse_bool(value),
                 "start_working_tree" => prefs.start_working_tree = parse_bool(value),
                 // Earlier Windows releases saved false even when no profile was chosen.
                 // Migrate those settings once, then honor an explicit profile on every platform.
@@ -1069,7 +1072,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -1107,6 +1110,7 @@ impl AppPreferences {
             self.show_changes_to_parents,
             self.markdown_view_mode.as_key(),
             self.markdown_show_toc,
+            self.markdown_scroll_sync,
             self.auto_check_updates,
             self.auto_fetch_interval.as_key(),
             self.auto_fetch_scope.as_key(),
@@ -1496,6 +1500,7 @@ mod tests {
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_editor_width: Some(540),
             markdown_show_toc: false,
+            markdown_scroll_sync: false,
             start_working_tree: true,
             workflow_keys: true,
             show_workflow_toolbar: false,
@@ -1588,6 +1593,7 @@ mod tests {
 
     #[test]
     fn markdown_view_mode_parses_and_defaults_to_split() {
+        assert!(AppPreferences::default().markdown_scroll_sync);
         assert_eq!(MarkdownViewMode::default(), MarkdownViewMode::Split);
         assert_eq!(
             MarkdownViewMode::from_key("source"),

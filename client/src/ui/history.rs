@@ -5892,7 +5892,7 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 /// 在给定字节位置附近按标识符/空白/标点类别扩展词边界，供双击选词使用。
-fn diff_word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
+pub(super) fn diff_word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
     if text.is_empty() {
         return (0, 0);
     }

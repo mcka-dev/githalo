@@ -33,13 +33,14 @@ pub(super) fn bind_keys(cx: &mut App) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn insert_bindings() -> [KeyBinding; 4] {
+fn insert_bindings() -> [KeyBinding; 5] {
     use super::{code_editor, text_field};
     [
         KeyBinding::new("ctrl-insert", text_field::Copy, Some("TextField")),
         KeyBinding::new("shift-insert", text_field::Paste, Some("TextField")),
         KeyBinding::new("ctrl-insert", code_editor::Copy, Some("CodeEditor")),
         KeyBinding::new("shift-insert", code_editor::Paste, Some("CodeEditor")),
+        KeyBinding::new("ctrl-insert", super::DiffCopy, Some("MarkdownPreview")),
     ]
 }
 
@@ -53,6 +54,8 @@ fn insert_shortcuts_follow_the_focused_editor() {
         "TextField",
         "TextField multiline",
         "CodeEditor",
+        "MarkdownPreview EditMenuTarget",
+        "MarkdownPreview EditMenuTarget EditMenuOpen",
         "WorkingFiles",
     ] {
         for key in ["ctrl-insert", "shift-insert", "insert", "alt-shift-insert"] {
@@ -65,6 +68,15 @@ fn insert_shortcuts_follow_the_focused_editor() {
                     ],
                 )
                 .0;
+            if focus.starts_with("MarkdownPreview") {
+                if key == "ctrl-insert" {
+                    assert_eq!(matched.len(), 1);
+                    assert!(matched[0].action().as_any().is::<super::DiffCopy>());
+                } else {
+                    assert!(matched.is_empty());
+                }
+                continue;
+            }
             if focus == "WorkingFiles" || matches!(key, "insert" | "alt-shift-insert") {
                 assert!(matched.is_empty());
                 continue;
@@ -142,10 +154,11 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let can_paste = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some_and(|text| !text.is_empty());
+        let can_paste = self.edit_command_enabled(EditCommand::Paste)
+            && cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| !text.is_empty());
         let focus = self.focus_handle(cx);
         *self.edit_menu_slot() = Some(EditMenu {
             position,

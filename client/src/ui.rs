@@ -592,6 +592,7 @@ pub struct DesktopView {
     pub(super) commit_show_conventional: bool,
     pub(super) markdown_view_mode: MarkdownViewMode,
     pub(super) markdown_show_toc: bool,
+    pub(super) markdown_scroll_sync: bool,
     pub(super) commit_diff_expanded: bool,
     pub(super) commit_diff_block_idx: usize,
     pub(super) fullscreen_diff: Option<FullscreenDiffSource>,
@@ -1098,6 +1099,7 @@ impl DesktopView {
             commit_show_conventional: prefs.commit_show_conventional,
             markdown_view_mode: prefs.markdown_view_mode,
             markdown_show_toc: prefs.markdown_show_toc,
+            markdown_scroll_sync: prefs.markdown_scroll_sync,
             commit_diff_expanded: false,
             commit_diff_block_idx: 0,
             fullscreen_diff: None,
@@ -1301,6 +1303,7 @@ impl DesktopView {
                 .markdown_editor_width
                 .map(|width| f32::from(width).round() as u16),
             markdown_show_toc: self.markdown_show_toc,
+            markdown_scroll_sync: self.markdown_scroll_sync,
             auto_check_updates: self.auto_check_updates,
             start_working_tree: self.start_working_tree,
             workflow_keys: self.workflow_keys,
