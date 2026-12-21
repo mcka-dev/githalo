@@ -771,6 +771,10 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn worktree_at(&self, root: &Path) -> Result<Option<WorktreeId>> {
+        Ok(worktree_id_at(&self.connection, &encode_root(root)?)?)
+    }
+
     /// Changes the normalized root and invalidates prior requests and cached results for this ID.
     pub fn repair_path(&mut self, worktree: WorktreeId, root: &Path) -> Result<WorktreeTarget> {
         let encoded_root = encode_root(root)?;

@@ -157,10 +157,13 @@ struct PendingSubmenu {
     _timer: gpui::Task<()>,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum PathOperation {
     Add(Option<GroupId>),
     Repair(WorktreeId),
+    RepairWorktree {
+        target: WorktreeTarget,
+        old_path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1564,13 +1567,14 @@ impl DesktopView {
             directories: true,
             multiple: matches!(operation, PathOperation::Add(_)),
             prompt: Some(
-                match operation {
+                match &operation {
                     PathOperation::Add(_) => {
                         tr!(DIALOG_SELECT_LOCAL_REPOSITORY_DIRECTORY)
                     }
                     PathOperation::Repair(_) => {
                         tr!(DIALOG_SELECT_NEW_REPOSITORY_DIRECTORY)
                     }
+                    PathOperation::RepairWorktree { .. } => tr!(WORKTREE_SELECT_NEW_FOLDER),
                 }
                 .into(),
             ),
@@ -1588,6 +1592,18 @@ impl DesktopView {
                         PathOperation::Repair(id) => {
                             if let Some(path) = paths.into_iter().next() {
                                 view.dispatch(Action::RepairRepo { id, path }, cx);
+                            }
+                        }
+                        PathOperation::RepairWorktree { target, old_path } => {
+                            if let Some(new_path) = paths.into_iter().next() {
+                                view.dispatch_repo_op(
+                                    RepoOpAction::RepairLinkedWorktree {
+                                        target,
+                                        old_path,
+                                        new_path,
+                                    },
+                                    cx,
+                                );
                             }
                         }
                         PathOperation::Add(_) => {}

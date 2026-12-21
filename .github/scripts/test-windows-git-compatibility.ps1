@@ -46,6 +46,10 @@ $tests = @(
     'staging_ops::selected_unstaged_hunks_compose_with_disjoint_staged_changes_and_reject_overlap'
     'staging_ops::embedded_worktree_diff_identifies_the_gitlink_instead_of_its_metadata'
     'staging_ops::batch_stage_keeps_a_nested_gitlink_distinct_from_its_siblings'
+    'repo_admin_ops::worktree_repair_reconnects_locked_linked_worktree_after_move'
+    'repo_admin_ops::worktree_repair_reconnects_linked_worktree_after_main_moves'
+    'repo_admin_ops::worktree_repair_leaves_unrelated_and_mismatched_paths_untouched'
+    'worktree_workspace::worktree_repair_rebinds_registered_and_active_worktree'
 )
 
 $savedPath = $env:Path

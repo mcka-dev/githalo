@@ -132,7 +132,7 @@ impl StoreHandle {
         }
     }
 
-    /// Runs a fast read-only query on the single dedicated SQLite worker thread so worker pools
+    /// Runs a fast query or transaction on the single dedicated SQLite worker thread so worker pools
     /// never open competing SQLite connections or contend on WAL locks.
     pub(super) fn query<T: Send + 'static>(
         &self,

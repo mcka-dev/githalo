@@ -3,6 +3,8 @@
 use crate::i18n::WORKTREE_CHANGED;
 use crate::tr;
 use crate::tr_format;
+
+mod worktree_repair;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -11,6 +13,8 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
+pub(crate) use worktree_repair::worktree_repair_destination;
+pub use worktree_repair::{repair_linked_worktree, repair_worktree_links};
 
 use crate::{
     git::{

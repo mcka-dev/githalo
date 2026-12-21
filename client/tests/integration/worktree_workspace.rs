@@ -120,6 +120,129 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn worktree_repair_rebinds_registered_and_active_worktree() {
+    let mut harness = Harness::new();
+    let (owner_id, _) = harness.init_main_repo("main");
+    let owner = harness.workspace.repo(owner_id).unwrap().target.clone();
+    let original = repo_admin::add_worktree(
+        &owner,
+        &harness.directory.path().join("linked"),
+        Some("feature"),
+        "HEAD",
+    )
+    .unwrap();
+    harness.workspace.dispatch(Action::AddRepo {
+        path: original.clone(),
+        group: None,
+    });
+    harness.wait("register linked worktree", |ws| {
+        ws.repos
+            .iter()
+            .any(|r| r.target.root == original && !r.loading)
+    });
+    let registered = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root == original)
+        .unwrap()
+        .target
+        .clone();
+    let saved = harness
+        .workspace
+        .save_repository_note(registered.clone(), "Keep this note".into());
+    harness.wait("save linked worktree note", |ws| {
+        ws.repository_note(registered.id).is_some()
+    });
+    assert_eq!(saved.try_recv().unwrap(), Ok(()));
+    harness.workspace.dispatch(Action::Select(owner_id));
+    harness
+        .workspace
+        .dispatch(Action::ShowPanel(Panel::Worktrees));
+    harness.wait("load worktree list", |ws| {
+        ws.repo_ops
+            .worktrees
+            .as_ref()
+            .is_some_and(|(_, entries)| entries.len() == 2)
+    });
+    harness
+        .workspace
+        .dispatch(Action::SelectLinkedWorktree(Some(original.clone())));
+    harness.wait("select linked worktree", |ws| {
+        ws.active_linked
+            .as_ref()
+            .is_some_and(|linked| !linked.loading)
+            && !ws.history_loading
+            && !ws.daily.changes_loading
+            && !ws.repo_ops.worktree_metrics_loading
+    });
+    let old_active = harness.workspace.active_target().unwrap().clone();
+    let moved = harness.directory.path().join("moved linked");
+    // On Windows a background Git reader can briefly hold the directory open.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::rename(&original, &moved) {
+            Ok(()) => break,
+            Err(error)
+                if cfg!(windows)
+                    && error.raw_os_error() == Some(32)
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("could not move {}: {error}", original.display()),
+        }
+    }
+    let repaired = moved.canonicalize().unwrap();
+
+    harness.workspace.dispatch(Action::RepoOp(Box::new(
+        RepoOpAction::RepairLinkedWorktree {
+            target: owner,
+            old_path: original,
+            new_path: moved,
+        },
+    )));
+    harness.wait("repair and reload linked worktree", |ws| {
+        !ws.writing(owner_id)
+            && ws
+                .repo(registered.id)
+                .is_some_and(|repo| repo.target.root == repaired)
+            && ws
+                .active_linked
+                .as_ref()
+                .is_some_and(|linked| linked.target.root == repaired && !linked.loading)
+            && ws.repo_ops.worktrees.as_ref().is_some_and(|(_, entries)| {
+                entries
+                    .iter()
+                    .any(|entry| entry.path == repaired && entry.prunable.is_none())
+            })
+    });
+    assert_eq!(harness.workspace.repos.len(), 2);
+    assert_eq!(harness.workspace.selected, Some(owner_id));
+    assert_eq!(
+        harness
+            .workspace
+            .repository_note(registered.id)
+            .map(|note| note.as_ref()),
+        Some("Keep this note"),
+    );
+    assert_eq!(
+        harness
+            .workspace
+            .repo(registered.id)
+            .unwrap()
+            .target
+            .path_revision,
+        registered.path_revision + 1,
+    );
+    assert_ne!(
+        harness.workspace.active_target().unwrap().path_revision,
+        old_active.path_revision
+    );
+    assert_eq!(harness.workspace.active_branch(), Some("feature"));
+}
+
+#[test]
 fn seamless_linked_worktree_switch_commit_and_fallback_without_polluting_board() {
     let mut harness = Harness::new();
     let (owner_id, main_root) = harness.init_main_repo("main-app");

@@ -25,7 +25,8 @@ use super::daily::check_indicator;
 use super::file_viewer::reveal_in_file_manager;
 use super::operations::review_detail;
 use super::overlay::{
-    Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading, menu_item, menu_rule,
+    Dialog, MenuKind, Overlay, PathOperation, PendingDirtyAction, dialog_heading, menu_item,
+    menu_rule,
 };
 use super::{Confirm, DesktopView, TextField, abbreviate_home_path, text_field};
 
@@ -506,6 +507,9 @@ impl DesktopView {
         let is_prunable = wt.prunable.is_some();
         let is_locked = wt.locked.is_some();
         let writable = self.daily_can_write() && !self.workspace.repo_ops.admin_busy;
+        let can_repair = self.repo_git_ready(owner.id)
+            && !self.workspace.writing(owner.id)
+            && !self.workspace.repo_ops.admin_busy;
         let registered = self
             .workspace
             .repos
@@ -700,6 +704,26 @@ impl DesktopView {
 
         if !wt.is_main {
             items.push(menu_rule());
+            if can_repair {
+                let target = owner.clone();
+                let old_path = wt.path.clone();
+                items.push(menu_item(
+                    "wt-menu-repair",
+                    tr!(WORKTREE_REPAIR_MOVED),
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        view.select_path(
+                            PathOperation::RepairWorktree {
+                                target: target.clone(),
+                                old_path: old_path.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
             if !is_prunable {
                 let lock_target = owner.clone();
                 let lock_path = wt.path.clone();
@@ -768,6 +792,23 @@ impl DesktopView {
                     },
                 ));
             }
+        } else if can_repair && owner.root == wt.path && !wt.bare {
+            items.push(menu_rule());
+            items.push(menu_item(
+                "wt-menu-repair-links",
+                tr!(WORKTREE_REPAIR_LINKS),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.dispatch_repo_op(
+                        RepoOpAction::RepairWorktreeLinks {
+                            target: owner.clone(),
+                        },
+                        cx,
+                    );
+                },
+            ));
         }
 
         items

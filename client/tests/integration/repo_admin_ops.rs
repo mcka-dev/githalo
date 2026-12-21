@@ -186,6 +186,129 @@ fn linked_worktree_add_lock_unlock_remove_and_prune() {
 }
 
 #[test]
+fn worktree_repair_reconnects_locked_linked_worktree_after_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = repair_fixture(dir.path(), "main");
+    let original =
+        repo_admin::add_worktree(&main, &dir.path().join("feature"), Some("feature"), "HEAD")
+            .unwrap();
+    repo_admin::lock_worktree(&main, &original, Some("keep")).unwrap();
+    fs::write(original.join("staged.txt"), "staged change\n").unwrap();
+    git(&original, &["add", "--", "staged.txt"]);
+    fs::write(original.join("staged.txt"), "unstaged change\n").unwrap();
+    let head = git(&original, &["rev-parse", "HEAD"]);
+    let moved = dir.path().join("moved feature");
+    fs::rename(&original, &moved).unwrap();
+    assert!(
+        repo_admin::list_worktrees(&main)
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                githalo::platform::git_path(&entry.path) == githalo::platform::git_path(&original)
+            })
+    );
+
+    let repaired = repo_admin::repair_linked_worktree(&main, &original, &moved).unwrap();
+
+    assert_eq!(repaired, moved.canonicalize().unwrap());
+    let entries = repo_admin::list_worktrees(&main).unwrap();
+    assert_eq!(entries.len(), 2);
+    let linked = &entries[1];
+    assert_eq!(linked.path, repaired);
+    assert_eq!(linked.head_oid.as_deref(), Some(head.as_str()));
+    assert_eq!(linked.branch.as_deref(), Some("feature"));
+    assert_eq!(linked.locked.as_deref(), Some("keep"));
+    assert_eq!(linked.prunable, None);
+    assert_eq!(git(&repaired, &["show", ":staged.txt"]), "staged change");
+    assert_eq!(
+        fs::read_to_string(repaired.join("staged.txt")).unwrap(),
+        "unstaged change\n"
+    );
+    assert_eq!(git(&repaired, &["status", "--porcelain"]), "AM staged.txt");
+}
+
+#[test]
+fn worktree_repair_reconnects_linked_worktree_after_main_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut main = repair_fixture(dir.path(), "old main");
+    let linked =
+        repo_admin::add_worktree(&main, &dir.path().join("linked"), Some("feature"), "HEAD")
+            .unwrap();
+    let head = git(&linked, &["rev-parse", "HEAD"]);
+    let moved = dir.path().join("new main");
+    fs::rename(&main.root, &moved).unwrap();
+    main.root = moved.canonicalize().unwrap();
+    assert!(githalo::git::discover(&linked).is_err());
+
+    repo_admin::repair_worktree_links(&main).unwrap();
+    repo_admin::repair_worktree_links(&main).unwrap();
+
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        githalo::git::common_dir(&linked).unwrap(),
+        main.root.join(".git")
+    );
+    assert_eq!(repo_admin::list_worktrees(&main).unwrap()[1].path, linked);
+}
+
+#[test]
+fn worktree_repair_leaves_unrelated_and_mismatched_paths_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = repair_fixture(dir.path(), "main");
+    let foreign = repair_fixture(dir.path(), "foreign");
+    let add = |owner: &WorktreeTarget, name: &str| {
+        repo_admin::add_worktree(owner, &dir.path().join(name), Some(name), "HEAD").unwrap()
+    };
+    let original = add(&main, "first");
+    let other = add(&main, "second");
+    let unrelated = add(&foreign, "unrelated");
+    let moved = dir.path().join("moved");
+    assert!(repo_admin::repair_linked_worktree(&main, &original, &other).is_err());
+    fs::rename(&original, &moved).unwrap();
+    let before = repo_admin::list_worktrees(&main).unwrap();
+    let foreign_before = repo_admin::list_worktrees(&foreign).unwrap();
+    for wrong in [&other, &unrelated, &foreign.root] {
+        assert!(repo_admin::repair_linked_worktree(&main, &original, wrong).is_err());
+    }
+
+    // Git sweeps this path even when repair is requested for a different entry.
+    let marker = other.join(".git");
+    let original_marker = fs::read(&marker).unwrap();
+    let foreign_marker = fs::read(unrelated.join(".git")).unwrap();
+    fs::write(&marker, &foreign_marker).unwrap();
+    let moved_marker = fs::read(moved.join(".git")).unwrap();
+    assert!(repo_admin::repair_linked_worktree(&main, &original, &moved).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), foreign_marker);
+    assert_eq!(fs::read(moved.join(".git")).unwrap(), moved_marker);
+    fs::write(&marker, original_marker).unwrap();
+    assert_eq!(repo_admin::list_worktrees(&main).unwrap(), before);
+    assert_eq!(
+        repo_admin::list_worktrees(&foreign).unwrap(),
+        foreign_before
+    );
+}
+
+fn repair_fixture(dir: &Path, name: &str) -> WorktreeTarget {
+    let root = repo_admin::init_repository(&dir.join(name), Some("main")).unwrap();
+    git(
+        &root,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root,
+        path_revision: 1,
+    }
+}
+
+#[test]
 fn fast_linked_worktree_count_and_state_stamp_detect_external_changes() {
     let dir = tempfile::tempdir().unwrap();
     let main_dir = dir.path().join("main-repo");

@@ -266,6 +266,14 @@ pub enum RepoOpAction {
     PruneLinkedWorktrees {
         target: WorktreeTarget,
     },
+    RepairLinkedWorktree {
+        target: WorktreeTarget,
+        old_path: PathBuf,
+        new_path: PathBuf,
+    },
+    RepairWorktreeLinks {
+        target: WorktreeTarget,
+    },
     PrepareWorktreeSync {
         target: WorktreeTarget,
         base_ref: Option<OsString>,
@@ -1785,6 +1793,72 @@ impl Workspace {
                     Ok(Effect::Changed(
                         tr!(OPERATION_PRUNED_STALE_WORKTREE_RECORDS).into(),
                     ))
+                });
+            }
+            RepoOpAction::RepairLinkedWorktree {
+                target,
+                old_path,
+                new_path,
+            } => {
+                let old_git_path = crate::platform::git_path(&old_path).into_owned();
+                let store = self.runtime.store_handle();
+                let events = self.runtime.events_sender();
+                self.write(target.clone(), move || {
+                    let new_path = repo_admin::worktree_repair_destination(&target, &new_path)?;
+                    let checked_path = new_path.clone();
+                    let registered = store.query(move |db| {
+                        let board = db.board().map_err(|error| error.to_string())?;
+                        let old = board.worktrees.into_iter().find(|worktree| {
+                            crate::platform::git_path(&worktree.root) == old_git_path
+                        });
+                        if old.is_some()
+                            && db
+                                .worktree_at(&checked_path)
+                                .map_err(|error| error.to_string())?
+                                .is_some()
+                        {
+                            return Err(tr!(WORKTREE_REPAIR_PATH_REGISTERED).into());
+                        }
+                        Ok(old)
+                    })?;
+                    let repaired =
+                        repo_admin::repair_linked_worktree(&target, &old_path, &new_path)?;
+                    if let Some(registered) = registered {
+                        let new_root = repaired.clone();
+                        store
+                            .query(move |db| {
+                                let id = registered.id;
+                                if db.worktree(id).map_err(|error| error.to_string())?
+                                    != Some(registered)
+                                {
+                                    return Err(tr!(
+                                        COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE
+                                    )
+                                    .into());
+                                }
+                                db.repair_path(id, &new_root)
+                                    .map_err(|error| error.to_string())?;
+                                let board = db.board().map_err(|error| error.to_string())?;
+                                // Publish the snapshot in registry order.
+                                let _ = events.try_send(super::Update(Event::Board {
+                                    board,
+                                    reload: false,
+                                    notice: None,
+                                }));
+                                Ok(())
+                            })
+                            .map_err(|error| tr_format!(WorktreeRepairRegistryFailed, error))?;
+                    }
+                    Ok(Effect::WorktreeRepaired {
+                        old_path,
+                        new_path: repaired,
+                    })
+                });
+            }
+            RepoOpAction::RepairWorktreeLinks { target } => {
+                self.write(target.clone(), move || {
+                    repo_admin::repair_worktree_links(&target)?;
+                    Ok(Effect::Changed(tr!(WORKTREE_REPAIR_DONE).into()))
                 });
             }
             RepoOpAction::LoadFileInspect {
