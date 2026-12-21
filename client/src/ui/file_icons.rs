@@ -279,10 +279,6 @@ pub(super) fn file_icon_spec(path: &Path) -> FileIconSpec {
             svg: SVG_VUE,
             color: c.vue,
         },
-        "html" | "htm" | "xml" | "plist" | "xhtml" => FileIconSpec {
-            svg: SVG_CODE_BRACKETS,
-            color: c.html,
-        },
         "css" | "scss" | "sass" | "less" => FileIconSpec {
             svg: SVG_HASH_CSS,
             color: c.css,
@@ -341,6 +337,14 @@ pub(super) fn file_icon_spec(path: &Path) -> FileIconSpec {
             svg: SVG_BINARY,
             color: c.binary,
         },
+        _ if matches!(ext.as_str(), "html" | "htm" | "xhtml")
+            || githalo::syntax::is_xml_path(path) =>
+        {
+            FileIconSpec {
+                svg: SVG_CODE_BRACKETS,
+                color: c.html,
+            }
+        }
         _ => FileIconSpec {
             svg: SVG_FILE_DEFAULT,
             color: theme().muted,
@@ -394,6 +398,10 @@ mod tests {
         assert_eq!(file_icon_spec(Path::new("Cargo.lock")).color, c.lock);
         assert_eq!(file_icon_spec(Path::new("AGENTS.md")).color, c.md);
         assert_eq!(file_icon_spec(Path::new("index.html")).color, c.html);
+        assert_eq!(
+            file_icon_spec(Path::new("BatteryScan.dll.config")).svg,
+            file_icon_spec(Path::new("app.xml")).svg
+        );
         assert_eq!(file_icon_spec(Path::new(".gitignore")).color, c.git);
         assert_eq!(file_icon_spec(Path::new("LICENSE")).color, c.license);
         assert_eq!(file_icon_spec(Path::new("package.json")).color, c.json);

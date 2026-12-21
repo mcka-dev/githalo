@@ -84,7 +84,68 @@ fn engine() -> &'static Engine {
     })
 }
 
-fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference {
+/// XML file names that can be recognized without reading a file from the tree.
+pub fn is_xml_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("config") {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        return ["app", "web", "machine", "nuget"]
+            .iter()
+            .any(|base| stem.eq_ignore_ascii_case(base))
+            || stem.rsplit_once('.').is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("exe")
+            });
+    }
+    [
+        "xml", "plist", "xsd", "xsl", "xslt", "xaml", "resx", "csproj", "vbproj", "fsproj",
+        "props", "targets",
+    ]
+    .iter()
+    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn uses_xml_syntax(path: &Path, text: &str) -> bool {
+    if is_xml_path(path) {
+        return true;
+    }
+    // The status bar also runs this on large buffers. Only inspect the start,
+    // without stripping bytes from the text passed to the highlighter.
+    let header = truncate_to_char_boundary(text, 1024)
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    if !header.starts_with('<') {
+        return false;
+    }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["svg", "html", "htm", "xhtml", "md", "markdown", "mdx"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+    {
+        return false;
+    }
+    header
+        .strip_prefix("<?xml")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        || header.strip_prefix("<configuration").is_some_and(|rest| {
+            rest.starts_with(['>', ' ', '\t', '\r', '\n']) || rest.starts_with("/>")
+        })
+}
+
+fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path, text: &str) -> &'a SyntaxReference {
+    if uses_xml_syntax(path, text)
+        && let Some(xml) = syntaxes.find_syntax_by_extension("xml")
+    {
+        return xml;
+    }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -131,7 +192,7 @@ fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference 
             "jsonc" | "jsonl" | "geojson" => Some("json"),
             "kt" | "kts" | "gradle" => Some("java"),
             "vue" | "svelte" | "xhtml" => Some("html"),
-            "plist" | "svg" => Some("xml"),
+            "svg" => Some("xml"),
             "scss" | "sass" | "less" => Some("css"),
             "mdx" | "markdown" => Some("md"),
             "zsh" | "fish" | "bash" => Some("sh"),
@@ -186,7 +247,7 @@ fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, token: &str) -> &'a
         _ => None,
     };
     if let Some(pseudo) = mapped_path {
-        let s = find_syntax(syntaxes, Path::new(pseudo));
+        let s = find_syntax(syntaxes, Path::new(pseudo), "");
         if s.name != syntaxes.find_syntax_plain_text().name {
             return s;
         }
@@ -198,8 +259,16 @@ fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, token: &str) -> &'a
 
 /// Human-readable display label for the detected language of `path`.
 pub fn language_label(path: &Path) -> &'static str {
+    language_label_for_text(path, "")
+}
+
+/// Use the live editor buffer so unsaved changes to an XML header are reflected too.
+pub fn language_label_for_text(path: &Path, text: &str) -> &'static str {
     if is_log_path(path) {
         return "Log";
+    }
+    if uses_xml_syntax(path, text) {
+        return "XML";
     }
     let name = path
         .file_name()
@@ -226,7 +295,6 @@ pub fn language_label(path: &Path) -> &'static str {
         "js" | "mjs" | "cjs" => "JavaScript",
         "jsx" => "JSX",
         "html" | "htm" => "HTML",
-        "xml" | "plist" => "XML",
         "svg" => "SVG",
         "css" => "CSS",
         "scss" | "sass" => "SCSS",
@@ -416,7 +484,7 @@ pub fn highlight_document_for_theme(path: &Path, text: &str, light: bool) -> Vec
         );
     }
     let eng = engine();
-    let syntax = find_syntax(&eng.syntaxes, path);
+    let syntax = find_syntax(&eng.syntaxes, path, text);
     let theme = if light {
         &eng.light_theme
     } else {
@@ -558,7 +626,11 @@ pub fn highlight_code_segments_for_theme(
         );
     }
     let eng = engine();
-    let syntax = find_syntax(&eng.syntaxes, path);
+    let syntax = find_syntax(
+        &eng.syntaxes,
+        path,
+        lines.first().map_or("", |&(line, _)| line),
+    );
     let theme = if light {
         &eng.light_theme
     } else {
@@ -599,6 +671,89 @@ pub fn highlight_code_segments_for_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_dotnet_configs_match_xml_even_in_partial_diffs_without_a_header() {
+        let line = r#"<assemblyIdentity name="System.IO.Ports" culture="neutral" />"#;
+        for light in [false, true] {
+            let xml = highlight_document_for_theme(Path::new("sample.xml"), line, light);
+            let color_at = |token: &str| {
+                let offset = line.find(token).unwrap();
+                xml[0]
+                    .iter()
+                    .find(|s| s.start <= offset && offset < s.end)
+                    .unwrap()
+                    .color
+            };
+            assert_ne!(color_at("assemblyIdentity"), color_at("name"));
+            assert_ne!(color_at("name"), color_at("System.IO.Ports"));
+            for name in [
+                "BatteryScan.dll.config",
+                "CLIENT.EXE.CONFIG",
+                "App.config",
+                "Web.config",
+                "project.csproj",
+                "Window.xaml",
+            ] {
+                let path = Path::new(name);
+                assert_eq!(language_label(path), "XML", "{name}");
+                assert_eq!(
+                    highlight_document_for_theme(path, line, light),
+                    xml,
+                    "{name}"
+                );
+                assert_eq!(
+                    highlight_code_segments_for_theme(path, &[(line, true)], light),
+                    xml,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xml_header_drives_the_label_and_highlighting_without_an_xml_extension() {
+        for header in [
+            "\u{feff}  <?xml version=\"1.0\" encoding=\"utf-8\"?>",
+            "<?xml version='1.0'?>",
+            "<configuration>",
+            "<configuration xmlns=\"urn:test\">",
+        ] {
+            let text = format!(
+                "{header}\r\n  <!-- Проверка -->\r\n  <add key=\"порт\" value=\"COM1\" />\r\n"
+            );
+            let lines = text.lines().collect::<Vec<_>>();
+            let xml = Path::new("sample.xml");
+            let expected = highlight_document_for_theme(xml, &text, false);
+            let diff = highlight_code_lines_for_theme(xml, &lines, true);
+            for name in ["settings.config", "data.txt", "manifest", "settings.custom"] {
+                let path = Path::new(name);
+                assert_eq!(language_label_for_text(path, &text), "XML");
+                assert_eq!(highlight_document_for_theme(path, &text, false), expected);
+                assert_eq!(highlight_code_lines_for_theme(path, &lines, true), diff);
+            }
+        }
+    }
+
+    #[test]
+    fn xml_detection_ignores_embedded_markup_and_preserves_specialized_formats() {
+        let path = Path::new("settings.config");
+        for text in [
+            "",
+            "[server]\nport=80",
+            "{\"value\":\"<configuration>\"}",
+            "Report\n<?xml version=\"1.0\"?>",
+            "<?xml-stylesheet type=\"text/css\"?>",
+            "<configurationErrors>",
+        ] {
+            assert_eq!(language_label_for_text(path, text), "Plain Text", "{text}");
+        }
+        let header = "<?xml version=\"1.0\"?>";
+        for name in ["icon.svg", "page.html", "notes.md", "events.log"] {
+            let path = Path::new(name);
+            assert_eq!(language_label_for_text(path, header), language_label(path));
+        }
+    }
 
     #[test]
     fn highlights_html_with_embedded_style_css_and_chinese() {

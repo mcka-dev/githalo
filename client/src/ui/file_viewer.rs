@@ -1226,7 +1226,6 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let path = open.path.clone();
-        let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
         let is_markdown = markdown::is_markdown_path(&path);
         let preview = is_markdown
@@ -1994,6 +1993,7 @@ impl DesktopView {
         // Rebased-inspired bottom editor status bar
         let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
             let ed = ed_entity.read(cx);
+            let lang_label = syntax::language_label_for_text(&path, ed.text());
             let (ln, col) = ed.cursor_line_col();
             let sel_len = ed.selection_char_len();
             let eol_label = if ed.uses_crlf() { "CRLF" } else { "LF" };
