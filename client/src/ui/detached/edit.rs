@@ -334,6 +334,17 @@ impl Inspector {
                     gpui::MouseButton::Left,
                     cx.listener(move |view, _, _, cx| view.set_search_side(side, cx)),
                 )
+                .on_action(cx.listener(move |view, _: &workflow::FilePopup, w, cx| {
+                    if view.menu.is_none()
+                        && let Some(editor) = view.edit.as_ref().and_then(|edit| edit.pane(side))
+                        && editor.focus_handle(cx).is_focused(w)
+                        && let Some(anchor) = editor.read(cx).caret_menu_anchor()
+                    {
+                        view.set_search_side(side, cx);
+                        view.menu = Some(window_menu::Popup::for_compare_editor(anchor));
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, w, cx| {

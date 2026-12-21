@@ -379,6 +379,17 @@ impl IndexWindow {
                 MouseButton::Left,
                 cx.listener(move |v, _, _, cx| v.set_search_pane(index, cx)),
             )
+            .on_action(cx.listener(move |v, _: &workflow::FilePopup, w, cx| {
+                let editor = &v.editors[index];
+                if v.menu.is_none()
+                    && editor.focus_handle(cx).is_focused(w)
+                    && let Some(anchor) = editor.read(cx).caret_menu_anchor()
+                {
+                    v.set_search_pane(index, cx);
+                    v.menu = Some(window_menu::Popup::for_editor(index, anchor));
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {

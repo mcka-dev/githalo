@@ -1896,6 +1896,18 @@ impl DesktopView {
                     .key_context("BranchesTree RowList RowTree")
                     .tab_index(0)
                     .on_action(cx.listener(Self::move_branch_tree))
+                    .on_action(cx.listener(|view, _: &super::workflow::FilePopup, w, cx| {
+                        if view.overlay.is_none()
+                            && let Some((index, kind)) = view.selected_branch_menu()
+                        {
+                            view.open_menu(
+                                kind,
+                                row_menu_anchor(&view.branches_ui.scroll, index),
+                                w,
+                                cx,
+                            );
+                        }
+                    }))
                     .track_focus(&self.branches_ui.focus)
                     .flex_1()
                     .min_h_0()
@@ -2404,7 +2416,7 @@ impl DesktopView {
     }
 
     /// Context menu for a node in the Branches tree (matching Figure 3).
-    pub(super) fn selected_branch_menu(&self) -> Option<MenuKind> {
+    pub(super) fn selected_branch_menu(&self) -> Option<(usize, MenuKind)> {
         let cache = self.branches_ui.tree_cache.borrow();
         let snapshot = cache.snapshot.as_ref()?;
         if !self
@@ -2413,7 +2425,13 @@ impl DesktopView {
         {
             return None;
         }
-        let target = match self.selected_branch_row(&cache.rows)? {
+        let key = self.branches_ui.selected_key.as_deref()?;
+        let (index, row) = cache
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.key() == key)?;
+        let target = match row {
             BranchTreeRow::LocalBranch {
                 reference,
                 ref_str,
@@ -2470,7 +2488,7 @@ impl DesktopView {
                 oid: oid.clone(),
             },
             BranchTreeRow::Section { key, .. } if key == "section:local" => {
-                return Some(MenuKind::Workflow(&[Command::NewBranch]));
+                return Some((index, MenuKind::Workflow(&[Command::NewBranch])));
             }
             BranchTreeRow::Section {
                 is_remote_section: true,
@@ -2488,7 +2506,7 @@ impl DesktopView {
             },
             _ => return None,
         };
-        Some(MenuKind::BranchTreeItem(target))
+        Some((index, MenuKind::BranchTreeItem(target)))
     }
 
     pub(super) fn branch_tree_item_menu(
@@ -4033,7 +4051,7 @@ fn render_branch_row(
                         move |view, event: &gpui::MouseDownEvent, window, cx| {
                             view.branches_ui.focus.focus(window, cx);
                             view.branches_ui.selected_key = Some(key.clone());
-                            if let Some(kind) = view.selected_branch_menu() {
+                            if let Some((_, kind)) = view.selected_branch_menu() {
                                 view.open_menu(kind, event.position, window, cx);
                             }
                             cx.stop_propagation();
@@ -4086,7 +4104,7 @@ fn render_branch_row(
                         entity,
                         move |view, event: &gpui::MouseDownEvent, window, cx| {
                             view.branches_ui.selected_key = Some(key.clone());
-                            if let Some(kind) = view.selected_branch_menu() {
+                            if let Some((_, kind)) = view.selected_branch_menu() {
                                 view.open_menu(kind, event.position, window, cx);
                             }
                             cx.stop_propagation();

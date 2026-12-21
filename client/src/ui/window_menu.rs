@@ -619,6 +619,7 @@ fn file_bindings() -> Vec<KeyBinding> {
     use commands::Command;
     let graph = Some("Inspector > (InspectorGraph && !MenuOpen)");
     let files = Some("Inspector > InspectorFiles");
+    let editor = Some("(Inspector || IndexWindow) > (CodeEditor && !EditMenuTarget)");
     let list = Some("Inspector > (InspectorFiles && !MenuOpen)");
     let mut keys = vec![
         KeyBinding::new("shift-f10", workflow::FilePopup, graph),
@@ -631,8 +632,10 @@ fn file_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", LogSelectNext, graph),
         KeyBinding::new("shift-down", LogExtendNext, graph),
         KeyBinding::new("shift-up", LogExtendPrev, graph),
-        KeyBinding::new("shift-f10", workflow::FilePopup, files),
-        KeyBinding::new("menu", workflow::FilePopup, files),
+        KeyBinding::new("shift-f10", workflow::FilePopup, list),
+        KeyBinding::new("menu", workflow::FilePopup, list),
+        KeyBinding::new("shift-f10", workflow::FilePopup, editor),
+        KeyBinding::new("menu", workflow::FilePopup, editor),
         KeyBinding::new("up", workflow::PreviousFile, list),
         KeyBinding::new("down", workflow::NextFile, list),
         KeyBinding::new("enter", Run(Changed(FileAction::Show)), list),
@@ -863,7 +866,12 @@ pub(super) fn with_menu<T: MenuHost>(
                 }
             }
             "escape" => *v.active_menu() = None,
-            "enter" => {
+            key if key == "enter"
+                || (menu.hidden.is_some()
+                    && ((key == "menu" && event.keystroke.modifiers == Default::default())
+                        || (key == "f10"
+                            && event.keystroke.modifiers == gpui::Modifiers::shift()))) =>
+            {
                 if let Some(i) = menu.selected {
                     let item = menu.items[i];
                     if item.enabled(availability) {
@@ -1001,6 +1009,37 @@ pub(super) fn with_menu<T: MenuHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_keys_follow_the_active_inspector_pane() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(file_bindings());
+        for (root, pane, enabled) in [
+            ("Inspector", "InspectorGraph", true),
+            ("Inspector", "InspectorFiles RowEdges", true),
+            ("Inspector", "CodeEditor", true),
+            ("IndexWindow", "CodeEditor", true),
+            ("IndexWindow", "TextField EditMenuTarget", false),
+            ("Inspector", "CodeEditor EditMenuTarget", false),
+            ("Inspector", "InspectorGraph MenuOpen", false),
+            ("Inspector", "InspectorFiles MenuOpen", false),
+            ("GitClient", "CodeEditor", false),
+        ] {
+            let contexts = [
+                KeyContext::parse(root).unwrap(),
+                KeyContext::parse(pane).unwrap(),
+            ];
+            for key in ["menu", "shift-f10"] {
+                let hits = map
+                    .bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts)
+                    .0;
+                assert_eq!(hits.len(), usize::from(enabled), "{root} {pane} {key}");
+                if enabled {
+                    assert!(hits[0].action().as_any().is::<workflow::FilePopup>());
+                }
+            }
+        }
+    }
+
     #[test]
     fn changed_file_shortcuts_require_the_detached_file_list() {
         use gpui::{KeyContext, Keymap, Keystroke};

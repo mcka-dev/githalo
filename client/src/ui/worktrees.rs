@@ -196,6 +196,7 @@ impl DesktopView {
         let list_view: AnyElement = match worktrees {
             Some(_) if !filtered.is_empty() => {
                 let items = filtered.clone();
+                let menu_items = filtered.clone();
                 let keyboard = self
                     .worktrees_ui
                     .keyboard_index
@@ -246,7 +247,33 @@ impl DesktopView {
                 )
                 .track_scroll(&self.worktrees_ui.scroll)
                 .tab_index(0)
-                .key_context("RowList RowOpen")
+                .key_context("RowList RowOpen ContextMenuTarget")
+                .on_action(
+                    cx.listener(move |v, _: &super::workflow::FilePopup, w, cx| {
+                        let state = &v.workspace.repo_ops;
+                        if v.overlay.is_some() || state.worktrees_version != version {
+                            return;
+                        }
+                        if let Some(i) = v
+                            .worktrees_ui
+                            .keyboard_index
+                            .and_then(|(v, i)| (v == version).then_some(i))
+                            .or(cursor)
+                            && let Some(&source) = menu_items.get(i)
+                            && let Some(wt) = state
+                                .worktrees
+                                .as_ref()
+                                .and_then(|(_, rows)| rows.get(source))
+                        {
+                            v.open_menu(
+                                MenuKind::WorktreeItem(wt.clone()),
+                                row_menu_anchor(&v.worktrees_ui.scroll, i),
+                                w,
+                                cx,
+                            );
+                        }
+                    }),
+                )
                 .on_action(cx.listener(move |v, key: &super::list_keys::Move, w, cx| {
                     let state = &v.workspace.repo_ops;
                     if state.worktrees_version != version {

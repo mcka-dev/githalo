@@ -144,10 +144,10 @@ impl<T: LogHost> LogRow<'_, T> {
         &self,
         source: usize,
         branch: Option<String>,
-    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        self.listener(move |view, event: &MouseDownEvent, window, cx| {
+    ) -> impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static {
+        self.listener(move |view, position: &Point<Pixels>, window, cx| {
             cx.stop_propagation();
-            view.log_menu(source, branch.clone(), event.position, window, cx);
+            view.log_menu(source, branch.clone(), *position, window, cx);
         })
     }
 
@@ -165,10 +165,10 @@ impl<T: LogHost> LogRow<'_, T> {
                 selected,
                 refs,
                 |badge, reference| {
-                    badge.on_mouse_down(
-                        MouseButton::Right,
-                        self.context_menu(source, Some(reference)),
-                    )
+                    badge
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_color(rgb(theme().brand)))
+                        .on_context_menu(self.context_menu(source, Some(reference)))
                 },
                 self.listener(T::show_hidden_refs),
             )
@@ -177,7 +177,7 @@ impl<T: LogHost> LogRow<'_, T> {
                     view.log_click(source, event, window, cx)
                 }),
             )
-            .on_mouse_down(MouseButton::Right, self.context_menu(source, None))
+            .on_context_menu(self.context_menu(source, None))
     }
 }
 

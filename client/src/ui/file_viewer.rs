@@ -348,6 +348,16 @@ pub(super) enum ProjectEntryMenuTarget {
     Root,
 }
 
+impl ProjectEntryMenuTarget {
+    pub(super) fn from_tree(path: PathBuf, folder: bool) -> Self {
+        if folder {
+            Self::Dir(path)
+        } else {
+            Self::File(path)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ProjectEntryFormKind {
     NewFile,
@@ -617,7 +627,8 @@ impl DesktopView {
             let editor = cx.new(|cx| {
                 let mut ed =
                     CodeEditor::new(path.clone(), content, revision, version, read_only, cx)
-                        .with_file_edit_menu();
+                        .with_file_edit_menu()
+                        .with_gutter_menu();
                 ed.set_file_page(page);
                 if let Some(root) = root {
                     let key = file_key(&root, &path);

@@ -1764,7 +1764,8 @@ impl DesktopView {
                     && let SidebarRow::Repo { id, group, nested_parent, .. } = view.sidebar_board_cache.rows[index] {
                     cx.stop_propagation();
                     view.open_menu(MenuKind::Repository { id, group, nested_parent, submenu: None },
-                        gpui::point(px(100.), px(164.)), window, cx);
+                        view.sidebar_list_state.bounds_for_item(index)
+                            .unwrap_or_else(|| view.sidebar_list_state.viewport_bounds()).bottom_left(), window, cx);
                 }
             }))
             .on_action(cx.listener(Self::move_board))
@@ -4096,6 +4097,31 @@ impl DesktopView {
             .key_context("ProjectFileTree RowList RowTree")
             .tab_index(0)
             .on_action(cx.listener(Self::move_project_tree))
+            .on_action(
+                cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                    if view.overlay.is_some() || view.file_search_ui.active() {
+                        return;
+                    }
+                    let Some(path) = &view.file_viewer_ui.selected_tree_path else {
+                        return;
+                    };
+                    if let Some((index, row)) = view
+                        .workspace
+                        .tree
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.path == *path)
+                    {
+                        let target = ProjectEntryMenuTarget::from_tree(path.clone(), row.is_dir);
+                        view.open_menu(
+                            MenuKind::ProjectEntry(target),
+                            row_menu_anchor(&view.project_scroll, index),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
             .role(Role::Tree)
             .aria_label(tr!(SIDEBAR_PROJECT_FILES_CURRENT_REPOSITORY))
             .flex()
@@ -4264,11 +4290,10 @@ impl DesktopView {
                                                   cx| {
                                                 view.file_viewer_ui.selected_tree_path =
                                                     Some(menu_path.clone());
-                                                let menu_target = if folder {
-                                                    ProjectEntryMenuTarget::Dir(menu_path.clone())
-                                                } else {
-                                                    ProjectEntryMenuTarget::File(menu_path.clone())
-                                                };
+                                                let menu_target = ProjectEntryMenuTarget::from_tree(
+                                                    menu_path.clone(),
+                                                    folder,
+                                                );
                                                 view.open_menu(
                                                     MenuKind::ProjectEntry(menu_target),
                                                     event.position,
@@ -4331,6 +4356,9 @@ impl DesktopView {
             .child(
                 div()
                     .id("project-root")
+                    .tab_index(0)
+                    .key_context("ContextMenuTarget")
+                    .focus_visible(|s| s.bg(rgb(theme().hover)))
                     .flex()
                     .items_center()
                     .min_w_0()
@@ -4397,18 +4425,15 @@ impl DesktopView {
                             view.dispatch(Action::CollapseAllProjectDirs, cx);
                         })),
                     )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            view.open_menu(
-                                MenuKind::ProjectEntry(ProjectEntryMenuTarget::Root),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .on_context_menu(cx.listener(|view, position, window, cx| {
+                        view.open_menu(
+                            MenuKind::ProjectEntry(ProjectEntryMenuTarget::Root),
+                            *position,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    })),
             )
             .child(
                 div()

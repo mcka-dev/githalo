@@ -7,6 +7,60 @@ use gpui::{
     rgb, size,
 };
 
+/// Uniform list item bounds are in unscrolled coordinates.
+pub(super) fn row_menu_anchor(
+    scroll: &gpui::UniformListScrollHandle,
+    index: usize,
+) -> Point<Pixels> {
+    let state = scroll.0.borrow();
+    let base = &state.base_handle;
+    let bounds = base.bounds();
+    let y = base
+        .bounds_for_item(index)
+        .map_or(bounds.top(), |row| row.bottom() + base.offset().y);
+    point(
+        bounds.left() + px(12.),
+        y.clamp(bounds.top(), bounds.bottom()),
+    )
+}
+
+/// Keep keyboard invocation local to the focused control, including Tab-focused rows.
+pub(super) trait ContextMenuExt: InteractiveElement + ParentElement + Sized {
+    fn on_menu_key(self, open: impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
+        let anchor = std::rc::Rc::new(std::cell::Cell::new(Point::default()));
+        let painted = anchor.clone();
+        self.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    painted.set(bounds.bottom_left() + point(px(8.), px(0.)));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_action(move |_: &super::workflow::FilePopup, window, cx| {
+            cx.stop_propagation();
+            open(&anchor.get(), window, cx);
+        })
+    }
+
+    fn on_context_menu(
+        self,
+        open: impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let open = std::rc::Rc::new(open);
+        let keyboard = open.clone();
+        self.on_menu_key(move |position, w, cx| keyboard(position, w, cx))
+            .on_mouse_down(gpui::MouseButton::Right, move |event, w, cx| {
+                open(&event.position, w, cx);
+            })
+    }
+}
+
+impl ContextMenuExt for Div {}
+impl ContextMenuExt for Stateful<Div> {}
+
 /// 完整语义化主题调色板，覆盖深色（冷石板暗色）与浅色（冷白石板）双套视觉体系。
 #[derive(Clone, Copy)]
 pub(super) struct ThemePalette {

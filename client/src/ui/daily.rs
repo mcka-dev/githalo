@@ -16,8 +16,8 @@ use githalo::workspace::{Action, DailyAction, Panel, ReviewKind, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, ListHorizontalSizingBehavior,
-    MouseButton, Pixels, Role, ScrollStrategy, Stateful, Toggled, UniformListScrollHandle, Window,
-    div, prelude::*, px, rems, rgb, uniform_list,
+    MouseButton, Pixels, Point, Role, ScrollStrategy, Stateful, Toggled, UniformListScrollHandle,
+    Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
 
 use super::FullscreenDiffSource;
@@ -2765,11 +2765,15 @@ impl DesktopView {
     }
 
     fn toggle_working_folder(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_working_group(key, cx);
+        self.working_focus.focus(window, cx);
+    }
+
+    fn toggle_working_group(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.daily_ui.collapsed.remove(key) {
             self.daily_ui.collapsed.insert(key.to_owned());
         }
         self.daily_ui.tree_cache.get_mut().visible = None;
-        self.working_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -2975,6 +2979,45 @@ impl DesktopView {
         }
     }
 
+    fn selected_working_menu(&self, cx: &mut Context<Self>) -> Option<(MenuKind, Point<Pixels>)> {
+        if self.overlay.is_some() || !self.files_ready() {
+            return None;
+        }
+        let snapshot = self.workspace.daily.changes.as_ref()?;
+        let (rows, _) = self.cached_commit_tree(snapshot, cx);
+        let lead = self.working_lead(&rows)?;
+        let visible = self.visible_working_rows(&rows);
+        let pos = visible.partition_point(|&i| i <= lead).checked_sub(1)?;
+        let (scroll, index) = if self.commit_staging_view {
+            let lists = visible_file_lists(&rows, &visible);
+            let side = usize::from(lists[1].contains(&pos));
+            (
+                &self.daily_ui.split_files_scroll[side],
+                pos.saturating_sub(lists[side].start + 1),
+            )
+        } else {
+            (&self.daily_ui.files_scroll, pos)
+        };
+        let target = if let Some(group) = self.working_group() {
+            WorkingChangeMenuTarget::Selection(group.clone())
+        } else {
+            let CommitTreeRow::File { entry, .. } = rows.get(lead)? else {
+                return None;
+            };
+            let (side, path) = self.workspace.daily.selection.as_ref()?;
+            WorkingChangeMenuTarget::File {
+                snapshot: snapshot.clone(),
+                side: *side,
+                path: path.clone(),
+                check_state: Some(entry.state),
+            }
+        };
+        Some((
+            MenuKind::WorkingChange(target),
+            row_menu_anchor(scroll, index),
+        ))
+    }
+
     fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
         let (rows, _) = self.cached_commit_tree(snapshot, cx);
         if rows.is_empty() && self.daily_ui.tree_cache.borrow().build.is_some() {
@@ -2995,6 +3038,13 @@ impl DesktopView {
             .id("commit-changes")
             .track_focus(&self.working_focus)
             .key_context("WorkingFiles RowEdges")
+            .on_action(
+                cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                    if let Some((kind, anchor)) = view.selected_working_menu(cx) {
+                        view.open_menu(kind, anchor, window, cx);
+                    }
+                }),
+            )
             .tab_index(0)
             .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
                 v.move_working_rows(*key, false, cx)
@@ -3179,6 +3229,8 @@ impl DesktopView {
 
         div()
             .id(("commit-group", row_idx))
+            .tab_index(0)
+            .focus_visible(|s| s.bg(rgb(theme().hover)))
             .h(rems(1.625))
             .w_full()
             .min_w_0()
@@ -3244,12 +3296,11 @@ impl DesktopView {
                     }),
                 ))
             })
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_working_folder(&key, window, cx);
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.toggle_working_group(&key, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+            .on_context_menu(
+                cx.listener(move |view, position: &Point<Pixels>, window, cx| {
                     let paths = view.subtree_paths(&snap_ctx, row_idx + 1..end);
                     if !paths.is_empty() {
                         view.open_menu(
@@ -3259,7 +3310,7 @@ impl DesktopView {
                                 state,
                                 all_untracked,
                             }),
-                            event.position,
+                            *position,
                             window,
                             cx,
                         );
@@ -3430,9 +3481,8 @@ impl DesktopView {
                     view.working_focus.focus(window, cx);
                 }),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+            .on_context_menu(
+                cx.listener(move |view, position: &Point<Pixels>, window, cx| {
                     cx.stop_propagation();
                     if !view.files_ready()
                         || !view
@@ -3454,7 +3504,7 @@ impl DesktopView {
                         view.working_focus.focus(window, cx);
                         view.open_menu(
                             MenuKind::WorkingChange(WorkingChangeMenuTarget::Selection(group)),
-                            event.position,
+                            *position,
                             window,
                             cx,
                         );
@@ -3724,9 +3774,8 @@ impl DesktopView {
                     view.working_focus.focus(window, cx);
                 }),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+            .on_context_menu(
+                cx.listener(move |view, position: &Point<Pixels>, window, cx| {
                     if !view
                         .workspace
                         .daily
@@ -3750,7 +3799,7 @@ impl DesktopView {
                         }
                     };
                     view.working_focus.focus(window, cx);
-                    view.open_menu(MenuKind::WorkingChange(target), event.position, window, cx);
+                    view.open_menu(MenuKind::WorkingChange(target), *position, window, cx);
                     cx.stop_propagation();
                 }),
             )

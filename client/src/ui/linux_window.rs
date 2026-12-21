@@ -18,6 +18,7 @@ pub(super) struct WindowFrame {
     maximized: bool,
     resize: Option<Tiling>,
     drag_origin: Rc<Cell<Option<Point<Pixels>>>>,
+    menu_focus: Option<gpui::FocusHandle>,
 }
 
 impl WindowFrame {
@@ -45,6 +46,12 @@ impl WindowFrame {
                 }
                 _ => {}
             }
+        }
+        if controls.window_menu {
+            self.menu_focus
+                .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
+        } else {
+            self.menu_focus = None;
         }
         self.buttons = Some(buttons);
         if !self.maximized && window.is_resizable() {
@@ -126,10 +133,15 @@ impl WindowFrame {
             })
             .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(None))
             .on_mouse_down_out(move |_, _, _| outside.set(None))
-            .on_mouse_down(MouseButton::Right, |event, window, _| {
-                if window.window_controls().window_menu {
-                    window.show_window_menu(event.position);
-                }
+            .when_some(self.menu_focus.as_ref(), |area, focus| {
+                area.track_focus(focus)
+                    .key_context("ContextMenuTarget")
+                    .focus_visible(|s| s.bg(rgb(theme().hover)))
+                    .on_context_menu(|position, window, _| {
+                        if window.window_controls().window_menu {
+                            window.show_window_menu(*position);
+                        }
+                    })
             })
     }
 

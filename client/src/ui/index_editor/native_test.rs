@@ -288,7 +288,7 @@ fn native_workflow_round_trip() {
                                                 assert!(!v.branch_command_available(Cmd::StopTracking));
                                                 assert!(!v.branch_command_available(Cmd::FastForward));
                                                 v.branches_ui.focus.focus(w, cx);
-                                                key(w, cx, "shift-f10");
+                                                key(w, cx, "menu");
                                             }
                                             1 => {
                                                 assert!(matches!(v.visible_menu(cx), Some(MenuKind::BranchTreeItem(_))));
@@ -442,7 +442,7 @@ fn native_workflow_round_trip() {
                                         return false;
                                     }
                                     if !opened_menu {
-                                        assert!(matches!(v.visible_menu(cx), Some(MenuKind::RepositorySettings(_))));
+                                        assert!(matches!(v.overlay, Some(Overlay::Dialog(Dialog::RepositoryConfig(_)))));
                                         v.close_overlay(w,cx);
                                         key(w,cx,"alt-l");
                                         opened_menu = true;

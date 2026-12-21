@@ -10,21 +10,7 @@ impl EditMenuHost for CodeEditor {
     }
 
     fn edit_menu_anchor(&self) -> Option<Point<Pixels>> {
-        if !self.file_edit_menu_enabled || self.marked.is_some() {
-            return None;
-        }
-        let layout = self.layout.as_ref()?;
-        let bounds = layout.code_bounds;
-        Some(
-            layout
-                .position_for_byte(self.caret)
-                .map_or(bounds.bottom_left(), |caret| {
-                    point(
-                        caret.x.clamp(bounds.left(), bounds.right()),
-                        (caret.y + px(line_height_px())).clamp(bounds.top(), bounds.bottom()),
-                    )
-                }),
-        )
+        self.caret_menu_anchor()
     }
 
     fn edit_command_enabled(&self, command: EditCommand) -> bool {

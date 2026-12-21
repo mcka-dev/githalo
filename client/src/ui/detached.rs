@@ -973,7 +973,7 @@ impl Inspector {
             21 => {
                 w.activate_window();
                 self.log_file_focus.focus(w, cx);
-                "shift-f10"
+                "menu"
             }
             22 => {
                 assert!(self.menu.is_some());
@@ -1122,6 +1122,13 @@ impl Inspector {
         state.active = view.active_worktree() == Some(&log.target) && view.overlay.is_none();
         state.writable &= log.selection.len() == 1;
         Some(state)
+    }
+
+    fn copy_popup_text(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, text)) = self.popup.take() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+        }
     }
 
     fn show_file_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1414,17 +1421,12 @@ impl Inspector {
                     .on_action(cx.listener(|v, _: &ListPageDown, w, cx| {
                         v.step_commit(history::log_page(&v.log_scroll, w, true), false, cx)
                     }))
-                    .on_action(cx.listener(|v, _: &workflow::FilePopup, window, cx| {
+                    .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
                         let Some(log) = &v.log else { return };
                         let Some(index) = log.filtered_position().or(log.selected) else {
                             return;
                         };
-                        let scroll = v.log_scroll.0.borrow().base_handle.clone();
-                        let bounds = scroll.bounds();
-                        let y = (scroll.offset().y
-                            + window.rem_size() * (history::LOG_ROW_REMS * (index + 1) as f32))
-                            .clamp(px(0.), bounds.size.height);
-                        v.show_commit_menu(bounds.origin + gpui::point(px(12.), y), None, cx)
+                        v.show_commit_menu(row_menu_anchor(&v.log_scroll, index), None, cx)
                     }))
                     .flex()
                     .flex_col()
@@ -1540,11 +1542,7 @@ impl Inspector {
                                 let Some(index) = v.log.as_ref().and_then(|l| l.file) else {
                                     return;
                                 };
-                                let scroll = v.log_file_scroll.0.borrow().base_handle.clone();
-                                let bounds = scroll.bounds();
-                                let y = (scroll.offset().y + px(26. * (index + 1) as f32))
-                                    .clamp(px(0.), bounds.size.height);
-                                v.show_file_menu(bounds.origin + gpui::point(px(12.), y), cx);
+                                v.show_file_menu(row_menu_anchor(&v.log_file_scroll, index), cx);
                             }))
                             .flex()
                             .flex_col()
@@ -1700,13 +1698,32 @@ impl Render for Inspector {
                 && self.menu.is_none()
                 && self.popup.is_none()
             {
-                "Inspector DiffList RowLines"
+                "Inspector DiffList RowLines ContextMenuTarget"
             } else {
                 "Inspector"
             })
             .track_focus(&self.focus)
+            .when(self.popup.is_some(), |root| {
+                root.capture_key_down(cx.listener(|v, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "enter"
+                        && event.keystroke.modifiers == Default::default()
+                    {
+                        cx.stop_propagation();
+                        v.copy_popup_text(cx);
+                    }
+                }))
+            })
             .when(!log && self.focus.is_focused(window), |root| {
-                root.on_action(
+                root.when_some(
+                    selection.clone().zip(self.patch.clone()),
+                    |root, (host, patch)| {
+                        let split = self.split;
+                        root.on_action(move |_: &workflow::FilePopup, w, cx| {
+                            host.open_keyboard_menu(&patch, split, w, cx);
+                        })
+                    },
+                )
+                .on_action(
                     cx.listener(|v, key: &super::list_keys::Move, w, _| key.scroll(&v.scroll, w)),
                 )
                 .on_action(cx.listener(|v, _: &ListPageUp, w, _| {
@@ -2023,12 +2040,7 @@ impl Render for Inspector {
                                 "",
                                 false,
                             )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some((_, text)) = v.popup.take() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    cx.notify();
-                                }
-                            })),
+                            .on_click(cx.listener(|v, _, _, cx| v.copy_popup_text(cx))),
                         ),
                 ),
             )

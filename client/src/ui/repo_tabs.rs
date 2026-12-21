@@ -995,6 +995,20 @@ impl DesktopView {
             .role(Role::TabList)
             .aria_label(tr!(NAV_TABS))
             .track_focus(&focus)
+            .key_context("ContextMenuTarget")
+            .on_menu_key(cx.listener(move |view, anchor, window, cx| {
+                if let Some(id) = view.workspace.selected
+                    && let Some(&index) = view.repo_tabs.rail.positions.get(&id)
+                {
+                    let x = (index as f32 * layout.width - layout.offset).clamp(0., layout.visible);
+                    view.open_menu(
+                        MenuKind::RepoTab(id),
+                        *anchor + point(px(x * scale), px(0.)),
+                        window,
+                        cx,
+                    );
+                }
+            }))
             .w(px(layout.visible * scale))
             .h_full()
             .relative()
@@ -1133,6 +1147,9 @@ impl DesktopView {
                             }
                         }),
                     )
+                    .on_menu_key(cx.listener(move |view, anchor, window, cx| {
+                        view.open_menu(MenuKind::RepoTab(id), *anchor, window, cx);
+                    }))
                     .on_aux_click(cx.listener(
                         move |view, event: &gpui::ClickEvent, window, cx| {
                             if event.is_right_click() {

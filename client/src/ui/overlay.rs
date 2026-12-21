@@ -2295,7 +2295,8 @@ impl DesktopView {
                             cx.stop_propagation();
                             choose(&(), window, cx);
                         })
-                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                        .key_context("ContextMenuTarget")
+                        .on_context_menu(move |_, window, cx| {
                             cx.stop_propagation();
                             right(&(), window, cx);
                         })

@@ -30,6 +30,9 @@ pub(super) fn bind_keys(cx: &mut App) {
 pub(super) fn bindings() -> Vec<KeyBinding> {
     let original = Some("GitClient && !WorkflowKeys");
     let files = Some("WorkingFiles");
+    let popup = Some(
+        "WorkingFiles || BranchesTree || HistoryFiles || CommitLog || RepositoryRow || ProjectFileTree || ContextMenuTarget",
+    );
     let profile = Some("WorkflowKeys");
     let mut keys = vec![
         KeyBinding::new(Command::Pull.shortcut(false).0, TriggerPull, original),
@@ -125,18 +128,13 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
             Invoke(Command::Show),
             Some("WorkflowKeys > HistoryFiles"),
         ),
-        KeyBinding::new("shift-f10", FilePopup, files),
-        KeyBinding::new("menu", FilePopup, files),
-        KeyBinding::new("shift-f10", FilePopup, Some("BranchesTree")),
-        KeyBinding::new("shift-f10", FilePopup, Some("HistoryFiles")),
-        KeyBinding::new("menu", FilePopup, Some("HistoryFiles")),
+        KeyBinding::new("shift-f10", FilePopup, popup),
+        KeyBinding::new("menu", FilePopup, popup),
         KeyBinding::new(
             Command::Edit.shortcut(true).0,
             EditSelectedSource,
             Some("WorkflowKeys > HistoryFiles"),
         ),
-        KeyBinding::new("shift-f10", FilePopup, Some("CommitLog")),
-        KeyBinding::new("shift-f10", FilePopup, Some("RepositoryRow")),
         KeyBinding::new("up", PreviousFile, Some("HistoryFiles")),
         KeyBinding::new("down", NextFile, Some("HistoryFiles")),
     ];
@@ -359,38 +357,6 @@ impl DesktopView {
             .on_action(cx.listener(|v, _: &FilterWorkingFiles, w, cx| {
                 if v.overlay.is_none() && v.working_patch_available() {
                     v.working_filter.focus_handle(cx).focus(w, cx);
-                }
-            }))
-            .on_action(cx.listener(|v, _: &FilePopup, w, cx| {
-                if v.overlay.is_some() {
-                    return;
-                }
-                let anchor = gpui::point(px(300.), px(180.));
-                if v.branches_ui.focus.contains_focused(w, cx) {
-                    if let Some(kind) = v.selected_branch_menu() {
-                        v.open_menu(kind, anchor, w, cx);
-                    }
-                } else if v.workspace.panel == Panel::Repositories {
-                    if let Some(kind) =
-                        v.selected_history_menu(v.history_file_focus.contains_focused(w, cx))
-                    {
-                        v.open_menu(kind, anchor, w, cx);
-                    }
-                } else if v.working_focus.contains_focused(w, cx)
-                    && let Some((side, path)) = v.workspace.daily.selection.clone()
-                    && let Some(snapshot) = v.workspace.daily.changes.clone()
-                {
-                    let target = if let Some(group) = v.working_group() {
-                        daily::WorkingChangeMenuTarget::Selection(group.clone())
-                    } else {
-                        daily::WorkingChangeMenuTarget::File {
-                            snapshot,
-                            side,
-                            path,
-                            check_state: None,
-                        }
-                    };
-                    v.open_menu(MenuKind::WorkingChange(target), anchor, w, cx);
                 }
             }));
         #[cfg(windows)]
@@ -834,13 +800,27 @@ mod tests {
             "HistoryFiles",
             "CommitLog",
             "RepositoryRow",
+            "ProjectFileTree RowList RowTree",
+            "ContextMenuTarget",
+            "RowList RowOpen ContextMenuTarget",
+            "DiffList RowLines ContextMenuTarget",
         ] {
-            let matched = resolve("shift-f10", focus);
-            assert_eq!(matched.len(), 1, "{focus}");
-            assert!(matched[0].action().as_any().is::<FilePopup>());
+            for key in ["menu", "shift-f10"] {
+                let matched = resolve(key, focus);
+                assert_eq!(matched.len(), 1, "{focus} {key}");
+                assert!(matched[0].action().as_any().is::<FilePopup>());
+            }
         }
-        for focus in ["TextField", "CommitMessageInput", "CodeEditor"] {
-            assert!(resolve("shift-f10", focus).is_empty());
+        for focus in [
+            "TextField",
+            "CommitMessageInput",
+            "CodeEditor",
+            "RowList",
+            "EditMenuTarget",
+        ] {
+            for key in ["menu", "shift-f10"] {
+                assert!(resolve(key, focus).is_empty(), "{focus} {key}");
+            }
         }
         assert!(
             resolve("up", "HistoryFiles")[0]

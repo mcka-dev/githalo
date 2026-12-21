@@ -31,13 +31,17 @@ fn click(
     w: &Window,
     cx: &mut Context<DesktopView>,
 ) {
-    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     let id = id.into();
     let mut position = TAB_CONTROLS.with_borrow(|controls| controls[&id].center());
     if on_tab {
         // Click the title immediately to the left of the measured close button.
         position.x -= px(25.);
     }
+    click_at(position, button, w, cx);
+}
+
+fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: &mut App) {
+    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     w.defer(cx, move |w, cx| {
         w.dispatch_event(
             PlatformInput::MouseMove(MouseMoveEvent {
@@ -200,9 +204,51 @@ fn tab_close_step(
         }
         22 if v.workspace.selected == Some(ids[1]) => {
             assert_eq!(v.repo_tabs.rail.preview, Some(ids[1]));
-            click(repo, Middle, false, w, cx);
+            v.repo_tabs.focus.focus(w, cx);
+            w.defer(cx, |w, cx| {
+                assert!(w.dispatch_keystroke(gpui::Keystroke::parse("menu").unwrap(), cx));
+            });
         }
         23 => {
+            assert!(matches!(v.visible_menu(cx), Some(MenuKind::RepoTab(id)) if *id == ids[1]));
+            v.close_overlay(w, cx);
+            v.show_repo_view(Panel::ProjectFiles, cx);
+        }
+        // While History is also visible, Menu should target the file tree.
+        24 => {
+            let Some(index) = v
+                .workspace
+                .tree
+                .iter()
+                .position(|row| row.path == std::path::Path::new("a.txt"))
+            else {
+                return false;
+            };
+            let scroll = v.project_scroll.0.borrow();
+            let Some(row) = scroll.base_handle.bounds_for_item(index) else {
+                return false;
+            };
+            click_at(row.center() + scroll.base_handle.offset(), Left, w, cx);
+        }
+        25 => {
+            w.defer(cx, |w, cx| {
+                for key in ["down", "menu"] {
+                    assert!(
+                        w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
+                        "{key}"
+                    );
+                }
+            });
+        }
+        26 => {
+            use super::super::file_viewer::ProjectEntryMenuTarget;
+            assert!(
+                matches!(v.visible_menu(cx), Some(MenuKind::ProjectEntry(ProjectEntryMenuTarget::File(path))) if path == std::path::Path::new("b.txt"))
+            );
+            v.close_overlay(w, cx);
+        }
+        27 => click(repo, Middle, false, w, cx),
+        28 => {
             assert!(v.overlay.is_none());
             assert!(v.repo_tabs.ids().is_empty() && v.workspace.selected.is_none());
         }
@@ -263,11 +309,11 @@ fn native_tab_middle_click_and_close_all() {
                     if advance {
                         step += 1;
                     }
-                    if step == 24 {
+                    if step == 29 {
                         break;
                     }
                 }
-                *done.lock().unwrap() = step == 24;
+                *done.lock().unwrap() = step == 29;
                 cx.update(|cx| cx.quit());
             })
             .detach();

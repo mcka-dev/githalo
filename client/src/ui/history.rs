@@ -316,6 +316,7 @@ impl DesktopView {
                                         let p_open = Rc::<Path>::from(open.path.as_path());
                                         let p_close = Rc::clone(&p_open);
                                         let p_menu = Rc::clone(&p_open);
+                                        let keyboard = p_menu.clone();
                                         workspace_tab(("project-file-tab", idx), tip, is_active)
                                             .pl(px(8.))
                                             .pr(px(4.))
@@ -340,6 +341,10 @@ impl DesktopView {
                                                     },
                                                 )
                                             })
+                                            .key_context("ContextMenuTarget")
+                                            .on_menu_key(cx.listener(move |view, position, window, cx| {
+                                                view.open_file_tab_menu(keyboard.clone(), is_active, *position, window, cx);
+                                            }))
                                             .on_aux_click(cx.listener(
                                                 move |view, event: &gpui::ClickEvent, window, cx| {
                                                     if event.is_right_click() {
@@ -1356,6 +1361,18 @@ impl DesktopView {
         };
         div()
             .key_context("CommitLog")
+            .on_action(
+                cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                    if view.overlay.is_none()
+                        && let Some(i) =
+                            view.commit_match_position(&view.visible_commit_indices(cx))
+                        && let Some(kind) = view.selected_history_menu(false)
+                    {
+                        let index = i + usize::from(view.log_has_worktree(cx));
+                        view.open_menu(kind, row_menu_anchor(&view.log_scroll, index), window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|v, _: &super::DiffCopy, _, cx| {
                 if v.overlay.is_none()
                     && !v.log_worktree_selected()
@@ -2283,6 +2300,21 @@ impl DesktopView {
             .id("changes")
             .track_focus(&self.history_file_focus)
             .key_context("HistoryFiles RowEdges")
+            .on_action(
+                cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                    if view.overlay.is_none()
+                        && let Some(kind) = view.selected_history_menu(true)
+                    {
+                        let index = view.selected_change_row().unwrap_or_default();
+                        view.open_menu(
+                            kind,
+                            row_menu_anchor(&view.change_scroll, index),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
             .tab_index(0)
             .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
                 view.move_history_rows(*key, cx)
@@ -2494,9 +2526,8 @@ impl DesktopView {
                         cx.notify();
                     }
                 }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                .on_context_menu(cx.listener(
+                    move |view, position: &Point<Pixels>, window, cx| {
                         cx.stop_propagation();
                         let files: Vec<ChangedFile> = view
                             .workspace
@@ -2513,14 +2544,9 @@ impl DesktopView {
                             parent_oid: None,
                             total_commit_files: view.workspace.changes.len(),
                         };
-                        view.open_menu(
-                            MenuKind::CommitChangedDir(target),
-                            event.position,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
+                        view.open_menu(MenuKind::CommitChangedDir(target), *position, window, cx);
+                    },
+                ))
             })
             .into_any_element()
     }
@@ -2633,17 +2659,16 @@ impl DesktopView {
                         }
                     }),
                 )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                .on_context_menu(cx.listener(
+                    move |view, position: &Point<Pixels>, window, cx| {
                         cx.stop_propagation();
                         if let Some(target) =
                             view.file_menu_target(ctx_file.clone(), ctx_parent.clone())
                         {
-                            view.open_menu(target, event.position, window, cx);
+                            view.open_menu(target, *position, window, cx);
                         }
-                    }),
-                )
+                    },
+                ))
             })
             .into_any_element()
     }
@@ -3336,6 +3361,15 @@ impl DesktopView {
         self.history_details.changes.file_order(&self.workspace)
     }
 
+    fn selected_change_row(&self) -> Option<usize> {
+        let (order, _) = self.commit_file_order();
+        order.visible_row(
+            *order
+                .positions
+                .get(self.workspace.selected_file.as_ref()?)?,
+        )
+    }
+
     pub(super) fn move_history_rows(
         &mut self,
         key: super::list_keys::Move,
@@ -3345,13 +3379,7 @@ impl DesktopView {
             return;
         }
         let rows = &self.history_details.changes.rows;
-        let (order, _) = self.commit_file_order();
-        let current = self
-            .workspace
-            .selected_file
-            .as_ref()
-            .and_then(|path| order.positions.get(path))
-            .and_then(|&position| order.visible_row(position));
+        let current = self.selected_change_row();
         let Some(next) = key.selectable(
             current,
             rows.len(),
@@ -4261,7 +4289,7 @@ impl LogColumns {
         source: usize,
         selected: bool,
         refs: impl Iterator<Item = &'a CommitRef>,
-        bind_branch: impl Fn(Div, String) -> Div,
+        bind_branch: impl Fn(Stateful<Div>, String) -> Stateful<Div>,
         open_more: impl Fn(&OpenHiddenRefs, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let exact_time = format_commit_exact_datetime(commit);
@@ -4315,7 +4343,7 @@ impl LogColumns {
         source: usize,
         refs: impl Iterator<Item = &'a CommitRef>,
         exact_time: String,
-        bind_branch: impl Fn(Div, String) -> Div,
+        bind_branch: impl Fn(Stateful<Div>, String) -> Stateful<Div>,
         open_more: impl Fn(&OpenHiddenRefs, &mut Window, &mut App) + 'static,
     ) -> Div {
         let width = self.width;
@@ -4372,9 +4400,7 @@ impl LogColumns {
                             .cursor_pointer()
                             .button_feedback()
                             .on_click(move |event, w, cx| open(event.position(), w, cx))
-                            .on_mouse_down(MouseButton::Right, move |event, w, cx| {
-                                right(event.position, w, cx)
-                            })
+                            .on_context_menu(move |position, w, cx| right(*position, w, cx))
                         };
                         for _ in 0..badge_slots {
                             let Some(r) = refs.next() else { break };
@@ -4416,8 +4442,11 @@ impl LogColumns {
                                 ref_pill_compact(r)
                             }
                             .max_w(px(92.));
-                            row =
-                                row.child(badge.when_some(GraphBranch::reference(r), &bind_branch));
+                            row = row.child(
+                                badge
+                                    .id(("log-ref", start))
+                                    .when_some(GraphBranch::reference(r), &bind_branch),
+                            );
                         }
                         let extra_refs = refs.count();
                         row.when(extra_refs > 0, |row| {
@@ -5963,6 +5992,21 @@ pub(super) struct DiffSelectionHost {
     pub(super) on_context_menu: DiffContextMenuFn,
 }
 
+impl DiffSelectionHost {
+    pub(super) fn open_keyboard_menu(
+        &self,
+        patch: &Rc<ParsedPatch>,
+        split: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some((side, row, anchor)) = patch.selection.menu_target(split) {
+            (self.on_activate)(patch, window, cx);
+            (self.on_context_menu)(patch.clone(), side, row, anchor, window, cx);
+        }
+    }
+}
+
 /// 确保字节偏移落在合法 UTF-8 字符边界上，防止中文或多字节符号切片越界。
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut out = idx.min(s.len());
@@ -6073,6 +6117,32 @@ impl DiffSelection {
     pub(super) fn caret_row(&self) -> Option<(DiffSelectionSide, usize)> {
         let s = self.0.borrow();
         Some((s.side?, s.head?.row))
+    }
+
+    fn menu_target(
+        &self,
+        split: bool,
+    ) -> Option<(DiffSelectionSide, Option<usize>, Point<Pixels>)> {
+        let state = self.0.borrow();
+        let bounds = state.list_bounds?;
+        let side = match (split, state.side) {
+            (false, _) => DiffSelectionSide::Unified,
+            (true, Some(DiffSelectionSide::SplitLeft)) => DiffSelectionSide::SplitLeft,
+            (true, _) => DiffSelectionSide::SplitRight,
+        };
+        let row = state
+            .head
+            .filter(|_| state.side == Some(side))
+            .map(|pos| pos.row);
+        let visible = |r: &&VisibleDiffTextRow| r.side == side && r.pane_bounds.intersects(&bounds);
+        let entry = state
+            .visible_rows
+            .iter()
+            .filter(visible)
+            .find(|r| Some(r.row) == row)
+            .or_else(|| state.visible_rows.iter().find(visible));
+        let position = entry.map_or(bounds.center(), |r| r.pane_bounds.bottom_left());
+        Some((side, entry.map(|r| r.row), position))
     }
 
     fn is_dragging(&self) -> bool {
@@ -8136,7 +8206,13 @@ pub(super) fn attach_diff_selection_handlers(
     let event_patch = patch;
     let event_scroll = scroll;
     let container = if let Some(host) = &host {
+        let patch = event_patch.clone();
+        let menu = host.clone();
         with_diff_paging(div(), &host.focus, &event_scroll)
+            .key_context("DiffList RowLines ContextMenuTarget")
+            .on_action(move |_: &super::workflow::FilePopup, window, cx| {
+                menu.open_keyboard_menu(&patch, is_split, window, cx);
+            })
     } else {
         div()
     };
@@ -10901,6 +10977,49 @@ mod tests {
             patch.unified_block_rows
         );
         assert!(patch.unified_diff_blocks[0].end_row > patch.unified_diff_blocks[0].start_row);
+    }
+
+    #[test]
+    fn diff_menu_follows_the_caret_and_does_not_reuse_a_row_across_modes() {
+        use DiffSelectionSide::*;
+        let selection = DiffSelection::default();
+        assert!(selection.menu_target(true).is_none());
+        selection.begin_paint_frame(Bounds::new(
+            point(px(10.), px(20.)),
+            gpui::size(px(600.), px(200.)),
+        ));
+        for (side, row, x, y) in [
+            (SplitRight, 4, 310., 20.),
+            (SplitLeft, 4, 10., 20.),
+            (SplitLeft, 5, 10., 40.),
+            (Unified, 12, 10., 20.),
+        ] {
+            selection.push_visible_row(VisibleDiffTextRow {
+                row,
+                side,
+                pane_bounds: Bounds::new(point(px(x), px(y)), gpui::size(px(300.), px(20.))),
+                layout: None,
+                text_len: 1,
+            });
+        }
+        assert_eq!(
+            selection.menu_target(true),
+            Some((SplitRight, Some(4), point(px(310.), px(40.))))
+        );
+        selection.set_range(
+            SplitLeft,
+            DiffTextPos { row: 4, byte: 0 },
+            DiffTextPos { row: 5, byte: 1 },
+        );
+        assert_eq!(
+            selection.menu_target(true),
+            Some((SplitLeft, Some(5), point(px(10.), px(60.))))
+        );
+        assert_eq!(
+            selection.menu_target(false),
+            Some((Unified, Some(12), point(px(10.), px(40.))))
+        );
+        assert!(selection.has_selection());
     }
 
     #[test]

@@ -354,7 +354,7 @@ impl Inspector {
                 assert!(!self.file_state(cx).unwrap().writable);
                 w.activate_window();
                 self.log_graph_focus.focus(w, cx);
-                "shift-f10"
+                "menu"
             }
             51 => {
                 assert!(self.menu.is_some());

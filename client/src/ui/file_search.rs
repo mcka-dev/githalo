@@ -535,7 +535,26 @@ impl DesktopView {
             )
             .track_scroll(&ui.scroll)
             .tab_index(0)
-            .key_context("RowList RowOpen")
+            .key_context("RowList RowOpen ContextMenuTarget")
+            .on_action(
+                cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                    if view.overlay.is_none()
+                        && let Some((results, hit)) = view.selected_search_hit(cx)
+                    {
+                        let index = results.hit_row(view.workspace.file_search.cursor());
+                        let target = ProjectEntryMenuTarget::SearchFile {
+                            path: hit.path,
+                            results: Arc::downgrade(results),
+                        };
+                        view.open_menu(
+                            MenuKind::ProjectEntry(target),
+                            row_menu_anchor(&view.file_search_ui.scroll, index),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::move_search_rows))
             .flex_1()
             .min_w_0()

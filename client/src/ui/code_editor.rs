@@ -376,6 +376,8 @@ pub(super) struct CodeEditor {
     path: PathBuf,
     read_only: bool,
     file_edit_menu_enabled: bool,
+    gutter_menu_enabled: bool,
+    gutter_selection: Option<(usize, u64)>,
     edit_menu: Option<EditMenu>,
     uses_crlf: bool,
     indent_spaces: usize,
@@ -450,6 +452,8 @@ impl CodeEditor {
             path,
             read_only,
             file_edit_menu_enabled: false,
+            gutter_menu_enabled: false,
+            gutter_selection: None,
             edit_menu: None,
             uses_crlf,
             indent_spaces,
@@ -499,6 +503,44 @@ impl CodeEditor {
         };
         editor.schedule_highlight(false, cx);
         editor
+    }
+
+    pub(super) fn caret_menu_anchor(&self) -> Option<Point<Pixels>> {
+        if self.marked.is_some() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let bounds = layout.code_bounds;
+        Some(
+            layout
+                .position_for_byte(self.caret)
+                .map_or(bounds.bottom_left(), |caret| {
+                    point(
+                        caret.x.clamp(bounds.left(), bounds.right()),
+                        (caret.y + px(line_height_px())).clamp(bounds.top(), bounds.bottom()),
+                    )
+                }),
+        )
+    }
+
+    pub(super) fn with_gutter_menu(mut self) -> Self {
+        self.gutter_menu_enabled = true;
+        self
+    }
+
+    fn selected_gutter_line(&self) -> Option<usize> {
+        let (line, version) = self.gutter_selection?;
+        let start = *self.line_starts.get(line)?;
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        (version == self.text_version
+            && self.anchor == start
+            && self.caret == end
+            && self.marked.is_none())
+        .then_some(line)
     }
 
     pub(super) fn with_file_edit_menu(mut self) -> Self {
@@ -1596,6 +1638,7 @@ impl CodeEditor {
         cx: &mut Context<Self>,
     ) {
         self.edit_menu = None;
+        self.gutter_selection = None;
         let target = target.min(self.text.len());
         self.pager.cancel_extension();
         if !extend {
@@ -2640,7 +2683,16 @@ impl CodeEditor {
         self.focus.focus(window, cx);
         window.request_virtual_keyboard();
 
-        match self.hit_test_zone(event.position) {
+        let hit = self.hit_test_zone(event.position);
+        self.gutter_selection = match &hit {
+            HitZone::Gutter { line_idx } | HitZone::GitMarker { line_idx }
+                if self.gutter_menu_enabled =>
+            {
+                Some((*line_idx, self.text_version))
+            }
+            _ => None,
+        };
+        match hit {
             HitZone::VScrollbar => {
                 if let Some(layout) = &self.layout
                     && let Some((thumb, travel)) = layout.v_thumb
@@ -2745,6 +2797,7 @@ impl CodeEditor {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
+        self.gutter_selection = None;
         let zone = self.hit_test_zone(event.position);
         match zone {
             HitZone::Gutter { line_idx }
@@ -3515,6 +3568,7 @@ impl Render for CodeEditor {
         .h_full()
         .flex_1();
 
+        let gutter_line = self.selected_gutter_line();
         let surface = div()
             .id("code-editor-surface")
             .flex()
@@ -3533,6 +3587,8 @@ impl Render for CodeEditor {
             })
             .key_context(if self.edit_menu.is_some() {
                 "CodeEditor EditMenuTarget EditMenuOpen"
+            } else if gutter_line.is_some() {
+                "CodeEditor ContextMenuTarget"
             } else if self.file_edit_menu_enabled {
                 "CodeEditor EditMenuTarget"
             } else {
@@ -3676,6 +3732,21 @@ impl Render for CodeEditor {
             }))
             .child(editor_canvas);
         if self.file_edit_menu_enabled {
+            let surface = surface.when_some(gutter_line, |surface, line_idx| {
+                surface.on_action(cx.listener(
+                    move |editor, _: &super::workflow::FilePopup, _, cx| {
+                        if let Some(layout) = &editor.layout {
+                            let bounds = layout.code_bounds;
+                            let y = layout
+                                .position_for_byte(editor.anchor)
+                                .map_or(bounds.bottom(), |pos| pos.y + px(line_height_px()));
+                            let position =
+                                point(bounds.left(), y.clamp(bounds.top(), bounds.bottom()));
+                            cx.emit(EditorEvent::GutterContextMenu { line_idx, position });
+                        }
+                    },
+                ))
+            });
             self.attach_edit_menu(surface, window, cx)
         } else {
             surface
