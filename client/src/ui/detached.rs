@@ -1115,18 +1115,7 @@ impl Inspector {
                         let (patch, job) = data.finish();
                         let patch = Rc::new(patch);
                         if let Some(job) = job {
-                            let old = Rc::downgrade(&patch);
-                            let highlight = cx.background_spawn(async move { job.run() });
-                            cx.spawn(async move |weak, cx| {
-                                let syntax = highlight.await;
-                                let _ = weak.update(cx, |_, cx| {
-                                    if let Some(patch) = old.upgrade() {
-                                        *patch.syntax.borrow_mut() = Some(syntax);
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
+                            job.schedule(&patch, cx);
                         }
                         view.patch = Some(patch);
                         view.patch_loaded(cx);

@@ -22,8 +22,6 @@ pub const MAX_SHAPED_LINE_BYTES: usize = 8 * 1024;
 
 /// A fenced Markdown snippet shares its caller's rendering budget.
 const MAX_HIGHLIGHT_LINES: usize = 8_000;
-/// Cap per-stream diff highlighting lines so massive patches stay responsive.
-const MAX_DIFF_HIGHLIGHT_LINES: usize = 5_000;
 /// Cap per-line tokenizing at 4 KiB so minified single-line bundles never stall regex engines.
 const MAX_LINE_BYTES: usize = 4_096;
 /// Reset `syntect`'s parser when scope nesting exceeds this depth; `syntect` 5.3 can enter
@@ -35,8 +33,6 @@ const MAX_SCOPE_DEPTH: usize = 24;
 /// two-line streak avoids false resets when `syntect` lazily compiles regexes on first entry
 /// into an embedded syntax (e.g. `<style>` CSS or `<script>` JS).
 const SLOW_LINE_RESET_THRESHOLD: Duration = Duration::from_millis(40);
-/// Hard wall-clock budget for a single background diff stream highlight pass.
-const DIFF_HIGHLIGHT_BUDGET: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyntaxSpan {
@@ -489,22 +485,13 @@ pub fn highlight_document_batches(
     light: bool,
     mut publish: impl FnMut(Vec<Vec<SyntaxSpan>>) -> bool,
 ) {
-    let mut parser = (!is_log_path(path)).then(|| {
-        let eng = engine();
-        let syntax = find_syntax(&eng.syntaxes, path, text);
-        let theme = if light {
-            &eng.light_theme
-        } else {
-            &eng.dark_theme
-        };
-        (SafeLineHighlighter::new(syntax, theme), &eng.syntaxes)
-    });
+    let mut parser = document_parser(path, text, light);
     let mut batch = Vec::new();
     let mut started = Instant::now();
     for line in LinesWithEndings::from(text) {
         let len = line.trim_end_matches(['\r', '\n']).len();
         batch.push(match &mut parser {
-            Some((highlighter, syntaxes)) => highlighter.highlight_line(syntaxes, line, len, light),
+            Some(highlighter) => highlighter.highlight_line(&engine().syntaxes, line, len, light),
             None => log::document_line(&line[..len], light),
         });
         if batch.len() >= 256 || started.elapsed() >= Duration::from_millis(32) {
@@ -610,60 +597,140 @@ pub fn highlight_code_segments_for_theme(
     lines: &[(&str, bool)],
     light: bool,
 ) -> Vec<Vec<SyntaxSpan>> {
+    let mut parser = SegmentHighlighter::new(path, lines.iter().map(|entry| entry.0), light);
+    lines
+        .iter()
+        .map(|&(line, reset)| parser.highlight(line, reset))
+        .collect()
+}
+
+fn document_parser(path: &Path, text: &str, light: bool) -> Option<SafeLineHighlighter<'static>> {
     if is_log_path(path) {
-        return log::highlight(
-            lines.iter().map(|&(line, _)| line),
-            light,
-            MAX_DIFF_HIGHLIGHT_LINES,
-            DIFF_HIGHLIGHT_BUDGET,
-        );
+        return None;
     }
     let eng = engine();
-    let syntax = find_syntax(
-        &eng.syntaxes,
-        path,
-        lines.first().map_or("", |&(line, _)| line),
-    );
+    let syntax = find_syntax(&eng.syntaxes, path, text);
     let theme = if light {
         &eng.light_theme
     } else {
         &eng.dark_theme
     };
-    let mut highlighter = SafeLineHighlighter::new(syntax, theme);
-    let mut result = Vec::with_capacity(lines.len());
-    let mut buf = String::new();
-    let started = Instant::now();
-    let mut budget_exceeded = false;
-    let mut processed = 0usize;
-    for (idx, &(line, reset_before)) in lines.iter().enumerate() {
-        if idx >= MAX_DIFF_HIGHLIGHT_LINES || budget_exceeded {
-            result.push(Vec::new());
-            continue;
+    Some(SafeLineHighlighter::new(syntax, theme))
+}
+
+/// One side of a diff. Keep the parser alive across UI updates, resetting only at hunk boundaries.
+pub struct SegmentHighlighter {
+    parser: Option<SafeLineHighlighter<'static>>,
+    buffer: String,
+    light: bool,
+}
+
+impl SegmentHighlighter {
+    pub fn new<'a>(path: &Path, mut lines: impl Iterator<Item = &'a str>, light: bool) -> Self {
+        let first_line = lines.find(|line| !line.trim().is_empty()).unwrap_or("");
+        Self {
+            parser: document_parser(path, first_line, light),
+            buffer: String::new(),
+            light,
         }
-        if reset_before {
-            highlighter.reset();
-        }
-        if processed > 0
-            && processed.is_multiple_of(16)
-            && started.elapsed() >= DIFF_HIGHLIGHT_BUDGET
-        {
-            budget_exceeded = true;
-            result.push(Vec::new());
-            continue;
-        }
-        processed += 1;
-        let sample = truncate_to_char_boundary(line, MAX_LINE_BYTES);
-        buf.clear();
-        buf.push_str(sample);
-        buf.push('\n');
-        result.push(highlighter.highlight_line(&eng.syntaxes, &buf, sample.len(), light));
     }
-    result
+
+    pub fn highlight(&mut self, line: &str, reset_before: bool) -> Vec<SyntaxSpan> {
+        let Some(parser) = &mut self.parser else {
+            return log::document_line(line, self.light);
+        };
+        if reset_before {
+            parser.reset();
+        }
+        let sample = truncate_to_char_boundary(line, MAX_LINE_BYTES);
+        self.buffer.clear();
+        self.buffer.push_str(sample);
+        self.buffer.push('\n');
+        parser.highlight_line(&engine().syntaxes, &self.buffer, sample.len(), self.light)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_matches_editor_for_registered_extensions_and_special_paths() {
+        let mut files = std::collections::BTreeSet::new();
+        for syntax in engine().syntaxes.syntaxes() {
+            for ext in &syntax.file_extensions {
+                files.insert(format!("test.{ext}"));
+            }
+        }
+        files.extend(
+            [
+                "Cargo.toml",
+                "Makefile",
+                "Dockerfile",
+                ".gitignore",
+                ".env.local",
+                "test.ts",
+                "test.tsx",
+                "test.jsonc",
+                "test.kt",
+                "test.vue",
+                "test.scss",
+                "test.mdx",
+                "test.zsh",
+                "test.csproj",
+                "test.dll.config",
+                "test.xaml",
+                "test.log",
+                "test.log.1",
+                "test.txt",
+                "test.unknown",
+            ]
+            .map(str::to_owned),
+        );
+        for file in files {
+            let path = Path::new(&file);
+            let lines = if is_log_path(path) {
+                [
+                    "2026-12-11 09:49:07.192 info: ready",
+                    "ERROR: retry",
+                    "WARN: timeout",
+                ]
+            } else if is_xml_path(path) {
+                [
+                    "<configuration>",
+                    "  <add key=\"имя\" />",
+                    "</configuration>",
+                ]
+            } else {
+                ["/* comment", "end */", "value = \"пример\" + 123"]
+            };
+            let text = format!("{}\n", lines.join("\n"));
+            for light in [false, true] {
+                let expected = highlight_document_for_theme(path, &text, light);
+                assert_eq!(
+                    highlight_code_lines_for_theme(path, &lines, light),
+                    &expected[..lines.len()],
+                    "{file}, light={light}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_segments_keep_highlighting_after_five_thousand_lines() {
+        for (file, line) in [
+            ("app.log.1", "2026-12-11 09:49:07.192 ERROR: сбой"),
+            ("app.dll.config", "<add key=\"имя\" value=\"1\" />"),
+            ("app.cs", "public int Count = 42;"),
+        ] {
+            let mut lines = vec![("", false); 5100];
+            lines[0] = (line, true);
+            lines[5099] = (line, false);
+            let result = highlight_code_segments_for_theme(Path::new(file), &lines, false);
+            assert!(!result[0].is_empty(), "{file}");
+            assert_eq!(result[0], result[5099], "{file}");
+        }
+    }
 
     #[test]
     fn document_batches_keep_csharp_state_and_color_the_tail_in_both_themes() {

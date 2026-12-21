@@ -4820,34 +4820,15 @@ pub(super) struct HistoryScrollReset {
 }
 
 impl DesktopView {
-    /// Run `syntect` diff highlighting on GPUI's background thread pool and attach the spans to
-    /// `patch` once finished. Holding a `Weak` + generation automatically discards stale
-    /// jobs if the user switches files, commits, repositories, or themes before completion.
     pub(super) fn schedule_patch_highlight(
         &self,
         patch: &ParsedPatch,
         job: Option<DiffSyntaxJob>,
         cx: &mut Context<Self>,
     ) {
-        let Some(job) = job else {
-            return;
-        };
-        let expected_gen = job.generation;
-        let target = Rc::downgrade(&patch.syntax);
-        let gen_cell = Rc::downgrade(&patch.syntax_gen);
-        let bg = cx.background_executor().spawn(async move { job.run() });
-        cx.spawn(async move |view, cx| {
-            let result = bg.await;
-            let _ = view.update(cx, |_, cx| {
-                if let (Some(cell), Some(gen_ref)) = (target.upgrade(), gen_cell.upgrade())
-                    && gen_ref.get() == expected_gen
-                {
-                    *cell.borrow_mut() = Some(result);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if let Some(job) = job {
+            job.schedule(patch, cx);
+        }
     }
 }
 
@@ -6114,6 +6095,14 @@ pub(super) struct PatchSyntax {
 }
 
 impl PatchSyntax {
+    fn new(template: &DiffSyntaxTemplate) -> Self {
+        Self {
+            unified: vec![Vec::new(); template.unified_len],
+            split_left: vec![Vec::new(); template.split_len],
+            split_right: vec![Vec::new(); template.split_len],
+        }
+    }
+
     pub(super) fn unified_at(&self, index: usize) -> &[SyntaxSpan] {
         self.unified.get(index).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -6148,71 +6137,146 @@ pub(super) struct DiffSyntaxJob {
 
 struct DiffSyntaxBatch {
     path: PathBuf,
-    left_targets: Vec<(usize, Option<usize>)>,
-    left_entries: Vec<(String, bool)>,
-    right_targets: Vec<(usize, Option<usize>)>,
-    right_entries: Vec<(String, bool)>,
+    rows: Vec<DiffSyntaxRow>,
+}
+
+struct DiffSyntaxRow {
+    split: usize,
+    left: Option<DiffSyntaxCell>,
+    right: Option<DiffSyntaxCell>,
+}
+
+struct DiffSyntaxCell {
+    text: String,
+    unified: Option<usize>,
+    reset: bool,
+}
+
+#[derive(Default)]
+struct DiffSyntaxChunk {
+    split: Vec<(usize, Vec<SyntaxSpan>, Vec<SyntaxSpan>)>,
+    unified: Vec<(usize, Vec<SyntaxSpan>)>,
+}
+
+impl DiffSyntaxChunk {
+    fn highlight_cell(
+        &mut self,
+        cell: Option<&DiffSyntaxCell>,
+        parser: &mut syntax::SegmentHighlighter,
+        template: &DiffSyntaxTemplate,
+        already_colored: Option<usize>,
+    ) -> Vec<SyntaxSpan> {
+        let Some(cell) = cell else { return Vec::new() };
+        let spans = parser.highlight(&cell.text, cell.reset);
+        if let Some(index) = cell.unified
+            && Some(index) != already_colored
+            && let Some(&(len, prefix)) = template.unified_line_info.get(index)
+        {
+            self.unified
+                .push((index, shift_spans_for_unified_meta(len, prefix, &spans)));
+        }
+        spans
+    }
+
+    fn apply(self, target: &mut PatchSyntax) {
+        for (index, left, right) in self.split {
+            target.split_left[index] = left;
+            target.split_right[index] = right;
+        }
+        for (index, spans) in self.unified {
+            target.unified[index] = spans;
+        }
+    }
 }
 
 impl DiffSyntaxJob {
-    pub(super) fn run(self) -> PatchSyntax {
-        let mut unified = vec![Vec::new(); self.template.unified_len];
-        let mut split_left = vec![Vec::new(); self.template.split_len];
-        let mut split_right = vec![Vec::new(); self.template.split_len];
-
+    fn run_batches(&self, mut publish: impl FnMut(DiffSyntaxChunk) -> bool) {
+        let mut chunk = DiffSyntaxChunk::default();
+        let mut started = std::time::Instant::now();
         for batch in &self.template.batches {
-            if !batch.left_entries.is_empty() {
-                let segments: Vec<(&str, bool)> = batch
-                    .left_entries
+            let parser = |side: fn(&DiffSyntaxRow) -> &Option<DiffSyntaxCell>| {
+                let lines = batch
+                    .rows
                     .iter()
-                    .map(|(text, reset)| (text.as_str(), *reset))
-                    .collect();
-                let spans_list =
-                    syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
-                for (&(row_idx, unified_idx), spans) in batch.left_targets.iter().zip(spans_list) {
-                    if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) =
-                            self.template.unified_line_info.get(u_idx)
-                        && let Some(slot) = unified.get_mut(u_idx)
-                        && slot.is_empty()
-                    {
-                        *slot = shift_spans_for_unified_meta(line_len, has_prefix, &spans);
-                    }
-                    if let Some(slot) = split_left.get_mut(row_idx) {
-                        *slot = spans;
-                    }
-                }
-            }
+                    .filter_map(|row| side(row).as_ref())
+                    .map(|cell| cell.text.as_str());
+                syntax::SegmentHighlighter::new(&batch.path, lines, self.light)
+            };
+            let mut left = parser(|row| &row.left);
+            let mut right = parser(|row| &row.right);
+            for row in &batch.rows {
+                // Both sides advance together, but a missing cell must not advance its parser.
+                let l = chunk.highlight_cell(row.left.as_ref(), &mut left, &self.template, None);
+                // Context rows share one unified line. Prefer the left side as before.
+                let shared = row
+                    .left
+                    .as_ref()
+                    .and_then(|cell| cell.unified)
+                    .filter(|_| !l.is_empty());
+                let r =
+                    chunk.highlight_cell(row.right.as_ref(), &mut right, &self.template, shared);
+                chunk.split.push((row.split, l, r));
 
-            if !batch.right_entries.is_empty() {
-                let segments: Vec<(&str, bool)> = batch
-                    .right_entries
-                    .iter()
-                    .map(|(text, reset)| (text.as_str(), *reset))
-                    .collect();
-                let spans_list =
-                    syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
-                for (&(row_idx, unified_idx), spans) in batch.right_targets.iter().zip(spans_list) {
-                    if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) =
-                            self.template.unified_line_info.get(u_idx)
-                        && let Some(slot) = unified.get_mut(u_idx)
-                        && slot.is_empty()
-                    {
-                        *slot = shift_spans_for_unified_meta(line_len, has_prefix, &spans);
+                if chunk.split.len() >= 256
+                    || started.elapsed() >= std::time::Duration::from_millis(32)
+                {
+                    if !publish(std::mem::take(&mut chunk)) {
+                        return;
                     }
-                    if let Some(slot) = split_right.get_mut(row_idx) {
-                        *slot = spans;
-                    }
+                    started = std::time::Instant::now();
                 }
             }
         }
-
-        PatchSyntax {
-            unified,
-            split_left,
-            split_right,
+        if !chunk.split.is_empty() {
+            publish(chunk);
         }
+    }
+
+    fn run(self) -> PatchSyntax {
+        let mut result = PatchSyntax::new(&self.template);
+        self.run_batches(|chunk| {
+            chunk.apply(&mut result);
+            true
+        });
+        result
+    }
+
+    // A theme switch or a dropped patch invalidates even chunks already waiting in the queue.
+    fn publisher(&self, patch: &ParsedPatch) -> impl Fn(DiffSyntaxChunk) -> bool + use<> {
+        let expected = self.generation;
+        let target = Rc::downgrade(&patch.syntax);
+        let generation = Rc::downgrade(&patch.syntax_gen);
+        let template = self.template.clone();
+        move |chunk| {
+            let (Some(cell), Some(current)) = (target.upgrade(), generation.upgrade()) else {
+                return false;
+            };
+            if current.get() != expected {
+                return false;
+            }
+            chunk.apply(
+                cell.borrow_mut()
+                    .get_or_insert_with(|| PatchSyntax::new(&template)),
+            );
+            true
+        }
+    }
+
+    pub(super) fn schedule<V: 'static>(self, patch: &ParsedPatch, cx: &mut Context<V>) {
+        let publish = self.publisher(patch);
+        let (tx, rx) = async_channel::bounded(2);
+        let worker = cx.background_spawn(async move {
+            self.run_batches(|chunk| tx.send_blocking(chunk).is_ok());
+        });
+        cx.spawn(async move |view, cx| {
+            let _worker = worker;
+            while let Ok(chunk) = rx.recv().await {
+                if !publish(chunk) || view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -9284,40 +9348,32 @@ fn build_diff_syntax_template(
             r += 1;
             continue;
         };
-        let mut left_targets: Vec<(usize, Option<usize>)> = Vec::new();
-        let mut left_entries: Vec<(String, bool)> = Vec::new();
-        let mut right_targets: Vec<(usize, Option<usize>)> = Vec::new();
-        let mut right_entries: Vec<(String, bool)> = Vec::new();
-        let mut last_left_hunk: Option<usize> = None;
-        let mut last_right_hunk: Option<usize> = None;
+        let mut rows = Vec::new();
+        let mut last_left_hunk = None;
+        let mut last_right_hunk = None;
 
         while r < split_rows.len() && split_meta[r].path.as_ref() == Some(&path) {
             if let SplitDiffRow::Pair { left, right } = &split_rows[r] {
-                let hunk_id = split_meta[r].hunk_id;
-                if left.kind != SplitCellKind::Empty {
-                    let reset = last_left_hunk != Some(hunk_id);
-                    last_left_hunk = Some(hunk_id);
-                    left_targets.push((r, split_meta[r].left_unified));
-                    left_entries.push((left.full_code(), reset));
-                }
-                if right.kind != SplitCellKind::Empty {
-                    let reset = last_right_hunk != Some(hunk_id);
-                    last_right_hunk = Some(hunk_id);
-                    right_targets.push((r, split_meta[r].right_unified));
-                    right_entries.push((right.full_code(), reset));
-                }
+                let meta = &split_meta[r];
+                rows.push(DiffSyntaxRow {
+                    split: r,
+                    left: (left.kind != SplitCellKind::Empty).then(|| DiffSyntaxCell {
+                        text: left.full_code(),
+                        unified: meta.left_unified,
+                        reset: last_left_hunk.replace(meta.hunk_id) != Some(meta.hunk_id),
+                    }),
+                    right: (right.kind != SplitCellKind::Empty).then(|| DiffSyntaxCell {
+                        text: right.full_code(),
+                        unified: meta.right_unified,
+                        reset: last_right_hunk.replace(meta.hunk_id) != Some(meta.hunk_id),
+                    }),
+                });
             }
             r += 1;
         }
 
-        if !left_entries.is_empty() || !right_entries.is_empty() {
-            batches.push(DiffSyntaxBatch {
-                path,
-                left_targets,
-                left_entries,
-                right_targets,
-                right_entries,
-            });
+        if !rows.is_empty() {
+            batches.push(DiffSyntaxBatch { path, rows });
         }
     }
 
@@ -10159,6 +10215,133 @@ mod tests {
             let (l, r) = patch.split_syntax_cloned(i);
             !l.is_empty() && !r.is_empty()
         }));
+    }
+
+    #[test]
+    fn full_file_diff_publishes_both_sides_and_unified_through_the_last_line() {
+        let diff = format!(
+            "diff --git a/Scenario.cs b/Scenario.cs\n--- a/Scenario.cs\n+++ b/Scenario.cs\n\
+             @@ -1,5104 +1,5105 @@\n /*\n{} */\n-public int Old = 1;\n+public int New = 2;\n+// добавлено\n public double Progress = 0;\n",
+            " public int InsideComment = 1;\n".repeat(5100)
+        );
+        for light in [false, true] {
+            let (patch, job) = ParsedPatch::for_path_async(&diff, Some(Path::new("Scenario.cs")));
+            let mut job = job.unwrap();
+            job.light = light;
+            let publish = job.publisher(&patch);
+            let mut chunks = 0;
+            job.run_batches(|chunk| {
+                assert!((1..=256).contains(&chunk.split.len()));
+                let last = chunk.split.last().unwrap().0;
+                assert!(publish(chunk));
+                chunks += 1;
+                if last <= 5102 {
+                    let (left, right) = patch.split_syntax_cloned(last);
+                    assert!(!left.is_empty());
+                    assert_eq!(left, right);
+                    assert!(!patch.unified_syntax_cloned(last + 3).is_empty());
+                }
+                true
+            });
+            assert!(chunks >= 20);
+            let guard = patch.borrow_syntax();
+            let result = guard.as_ref().unwrap();
+            let comment = result.split_at(2).0;
+            assert!(!comment.is_empty());
+            for row in 2..=5101 {
+                assert_eq!(result.split_at(row), (comment, comment), "row {row}");
+            }
+            let (old, new) = result.split_at(5103);
+            let (missing, added) = result.split_at(5104);
+            assert_eq!(patch.visible_split_rows.len(), 5105);
+            let (left, right) = result.split_at(patch.visible_split_rows[5104]);
+            assert!(missing.is_empty());
+            assert_eq!(left, right);
+            assert!(left.windows(2).any(|s| s[0].color != s[1].color));
+            for (index, spans) in [(5106, old), (5107, new), (5108, added), (5109, left)] {
+                assert!(!spans.is_empty());
+                let unified = result.unified_at(index);
+                assert_eq!(unified.len(), spans.len());
+                for (u, s) in unified.iter().zip(spans) {
+                    assert_eq!(
+                        *u,
+                        SyntaxSpan {
+                            start: s.start + 1,
+                            end: s.end + 1,
+                            ..*s
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_keeps_side_specific_state_and_restarts_at_hunks_and_files() {
+        let diff = format!(
+            "--- a/demo.cs\n+++ b/demo.cs\n@@ -1,321 +1,321 @@\n-/*\n+//\n{}\
+             @@ -400 +400 @@\n public double Progress = 0;\n\
+             --- a/settings.data\n+++ b/settings.data\n@@ -1,3 +1,3 @@\n \n <configuration>\n <add key=\"имя\" />\n",
+            " public double Progress = 0;\n".repeat(320)
+        );
+        let (patch, job) = ParsedPatch::for_path_async(&diff, None);
+        let job = job.unwrap();
+        let light = job.light;
+        let result = job.run();
+        let code = syntax::highlight_code_lines_for_theme(
+            Path::new("demo.cs"),
+            &["public double Progress = 0;"],
+            light,
+        );
+        let (comment, active) = result.split_at(321);
+        assert_ne!(comment, active);
+        assert_eq!(active, code[0]);
+        assert_eq!(result.split_at(323), (active, active));
+        let xml = syntax::highlight_code_lines_for_theme(
+            Path::new("demo.xml"),
+            &["<configuration>", "<add key=\"имя\" />"],
+            light,
+        );
+        let last = *patch.visible_split_rows.last().unwrap();
+        assert_eq!(
+            result.split_at(last),
+            (xml[1].as_slice(), xml[1].as_slice())
+        );
+    }
+
+    #[test]
+    fn diff_stops_queued_log_updates_after_theme_change_or_close() {
+        let diff = format!("@@ -1,5200 +1,5200 @@\n{}", " ERROR: retry\n".repeat(5200));
+        let (patch, job) = ParsedPatch::for_path_async(&diff, Some(Path::new("service.log")));
+        let mut job = job.unwrap();
+        job.light = false;
+        let publish = job.publisher(&patch);
+        let mut calls = 0;
+        let mut next = None;
+        job.run_batches(|chunk| {
+            calls += 1;
+            if calls == 1 {
+                assert!(publish(chunk));
+                next = patch.prepare_rehighlight();
+                return true;
+            }
+            assert!(!publish(chunk));
+            false
+        });
+        assert_eq!(calls, 2);
+        let dark = patch.split_syntax_cloned(1);
+        assert!(!dark.0.is_empty());
+        assert!(patch.split_syntax_cloned(5200).1.is_empty());
+        let mut next = next.unwrap();
+        next.light = true;
+        let refresh = next.publisher(&patch);
+        next.run_batches(&refresh);
+        let light = patch.split_syntax_cloned(5200);
+        assert_ne!(dark.0, light.0);
+        assert_eq!(light.0, light.1);
+        assert_eq!(patch.split_syntax_cloned(1), light);
+        drop(patch);
+        assert!(!refresh(DiffSyntaxChunk::default()));
     }
 
     #[test]
