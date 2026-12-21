@@ -174,6 +174,7 @@ pub struct DownloadProgress {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadStage {
+    Connecting { attempt: usize, total: usize },
     Downloading,
     VerifyingChecksum,
     ExtractingApp,
@@ -220,11 +221,15 @@ pub fn should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
 
 /// 请求 GitHub Releases API 检测是否有更新版本（内置瞬态故障重试与 macOS 系统代理探测）。
 pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome, String> {
-    let body = fetch_release_json(LATEST_RELEASE_API, current_version)?;
+    let body = fetch_release_json(LATEST_RELEASE_API, current_version, |_, _| {})?;
     evaluate_release_json(&body, current_version)
 }
 
-fn fetch_release_json(api: &str, current_version: &str) -> Result<String, String> {
+fn fetch_release_json(
+    api: &str,
+    current_version: &str,
+    mut on_attempt: impl FnMut(usize, usize),
+) -> Result<String, String> {
     let user_agent = format!("GitHalo/{current_version}");
     let header_ua = format!("User-Agent: {user_agent}");
     let args = [
@@ -252,6 +257,7 @@ fn fetch_release_json(api: &str, current_version: &str) -> Result<String, String
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
+        on_attempt(idx + 1, attempts.len());
         let output = run_curl_capture(&args, &extra, attempt, None, 2 * 1024 * 1024)
             .map_err(|e| tr_format!(UpdaterFailedRunSystemCurlCheckUpdates, e))?;
 
@@ -272,10 +278,7 @@ fn fetch_release_json(api: &str, current_version: &str) -> Result<String, String
             continue;
         }
 
-        return Err(tr_format!(
-            UpdaterUpdateCheckFailed,
-            value = summarize_curl_error(output.exit_code, &output.stderr)
-        ));
+        return Err(UpdateRequest::Release.failure(output.exit_code, &output.stderr));
     }
 
     Err(tr!(UPDATER_UPDATE_CHECK_FAILED_UPDATER).into())
@@ -373,12 +376,6 @@ pub fn download_and_prepare_update(
         };
 
     if !already_cached {
-        on_progress(DownloadProgress {
-            downloaded: 0,
-            total: release.asset_size,
-            percent: Some(0),
-            stage: DownloadStage::Downloading,
-        });
         download_file_with_progress(
             asset_url,
             &partial_path,
@@ -871,6 +868,23 @@ fn schannel_certificate_error(lower: &str) -> Option<String> {
     None
 }
 
+enum UpdateRequest {
+    Release,
+    Checksum,
+    Package,
+}
+
+impl UpdateRequest {
+    fn failure(self, exit_code: Option<i32>, stderr: &str) -> String {
+        let value = summarize_curl_error(exit_code, stderr);
+        match self {
+            Self::Release => tr_format!(UpdaterUpdateCheckFailed, value),
+            Self::Checksum => tr_format!(UpdaterFailedDownloadSha256ChecksumFile, value),
+            Self::Package => tr_format!(UpdaterPackageDownloadFailed, value),
+        }
+    }
+}
+
 fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
     let redacted = crate::git::redact_urls_in_text(stderr);
     let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1109,6 +1123,7 @@ fn run_curl_capture(
 
 fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let args = [
+        "--disable",
         "--proto",
         "=https",
         "--proto-redir",
@@ -1153,10 +1168,7 @@ fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, 
             continue;
         }
 
-        return Err(tr_format!(
-            UpdaterFailedDownloadSha256ChecksumFile,
-            value = summarize_curl_error(output.exit_code, &output.stderr)
-        ));
+        return Err(UpdateRequest::Checksum.failure(output.exit_code, &output.stderr));
     }
 
     Err(tr!(UPDATER_FAILED_DOWNLOAD_SHA_256_CHECKSUM_FILE_UPDATER).into())
@@ -1190,6 +1202,7 @@ fn download_file_once(
 ) -> Result<(), DownloadAttemptError> {
     let mut cmd = crate::platform::background_command("curl");
     cmd.args([
+        "--disable",
         "--proto",
         "=https",
         "--proto-redir",
@@ -1202,6 +1215,10 @@ fn download_file_once(
         "15",
         "--max-time",
         "600",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "30",
         "--output",
     ])
     .arg(dest)
@@ -1288,16 +1305,42 @@ fn download_file_with_progress(
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), String> {
     let attempts = resolve_updater_proxy_attempts(url, 3)?;
+    download_with_attempts(
+        &attempts,
+        expected_total,
+        cancel,
+        on_progress,
+        |attempt, report| {
+            let _ = fs::remove_file(dest);
+            download_file_once(url, dest, expected_total, attempt, cancel, report)
+        },
+    )
+}
+
+fn download_with_attempts<P: FnMut(DownloadProgress)>(
+    attempts: &[UpdaterProxyAttempt],
+    expected_total: Option<u64>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut P,
+    mut download: impl FnMut(&UpdaterProxyAttempt, &mut P) -> Result<(), DownloadAttemptError>,
+) -> Result<(), String> {
     let backoff = [Duration::from_millis(1000), Duration::from_millis(2000)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
-            let _ = fs::remove_file(dest);
             return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
         }
-        let _ = fs::remove_file(dest);
 
-        match download_file_once(url, dest, expected_total, attempt, cancel, on_progress) {
+        on_progress(DownloadProgress {
+            downloaded: 0,
+            total: expected_total,
+            percent: None,
+            stage: DownloadStage::Connecting {
+                attempt: idx + 1,
+                total: attempts.len(),
+            },
+        });
+        match download(attempt, on_progress) {
             Ok(()) => return Ok(()),
             Err(DownloadAttemptError::Cancelled) => {
                 return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
@@ -1306,15 +1349,12 @@ fn download_file_with_progress(
             Err(DownloadAttemptError::Failed { exit_code, stderr }) => {
                 let has_next = idx + 1 < attempts.len();
                 if has_next && is_retryable_curl_failure(exit_code, &stderr) {
-                    if !sleep_with_cancel(backoff[idx], Some(cancel)) {
+                    if !sleep_with_cancel(backoff[idx.min(backoff.len() - 1)], Some(cancel)) {
                         return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
                     }
                     continue;
                 }
-                return Err(tr_format!(
-                    UpdaterPackageDownloadFailed,
-                    value = summarize_curl_error(exit_code, &stderr)
-                ));
+                return Err(UpdateRequest::Package.failure(exit_code, &stderr));
             }
         }
     }
@@ -2399,6 +2439,69 @@ mod tests {
             "curl: (22) The requested URL returned error: 429"
         ));
         assert!(!is_retryable_curl_failure(Some(3), "URL malformed"));
+    }
+
+    #[test]
+    fn release_checksum_and_installer_failures_keep_the_certificate_reason() {
+        let stderr = "curl: (35) schannel: CRYPT_E_NO_REVOCATION_CHECK (0x80092012) - \u{fffd}";
+        let value = tr_format!(UpdaterTlsRevocationCheck, code = "0x80092012");
+        assert_eq!(
+            UpdateRequest::Release.failure(Some(35), stderr),
+            tr_format!(UpdaterUpdateCheckFailed, value)
+        );
+        assert_eq!(
+            UpdateRequest::Checksum.failure(Some(35), stderr),
+            tr_format!(UpdaterFailedDownloadSha256ChecksumFile, value)
+        );
+
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let result = download_with_attempts(
+            &[
+                UpdaterProxyAttempt::Direct,
+                UpdaterProxyAttempt::SystemDefault,
+            ],
+            Some(100),
+            &Arc::new(AtomicBool::new(false)),
+            &mut |event| events.push(event),
+            |_, report| {
+                calls += 1;
+                if calls == 1 {
+                    report(DownloadProgress {
+                        downloaded: 22,
+                        total: Some(100),
+                        percent: Some(22),
+                        stage: DownloadStage::Downloading,
+                    });
+                    return Err(DownloadAttemptError::Failed {
+                        exit_code: Some(28),
+                        stderr: "timed out".into(),
+                    });
+                }
+                Err(DownloadAttemptError::Failed {
+                    exit_code: Some(35),
+                    stderr: stderr.into(),
+                })
+            },
+        );
+        assert_eq!(result, Err(tr_format!(UpdaterPackageDownloadFailed, value)));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            events[0].stage,
+            DownloadStage::Connecting {
+                attempt: 1,
+                total: 2
+            }
+        );
+        assert_eq!(events[1].percent, Some(22));
+        assert_eq!(
+            events[2].stage,
+            DownloadStage::Connecting {
+                attempt: 2,
+                total: 2
+            }
+        );
+        assert_eq!((events[2].downloaded, events[2].percent), (0, None));
     }
 
     #[test]

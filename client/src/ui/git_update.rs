@@ -19,8 +19,16 @@ pub(super) struct GitUpdate {
     // Whether the pending executable probe should trigger a release check.
     requested: Option<Check>,
     checking: bool,
+    confirming: bool,
+    confirmed: Option<ConfirmedInstall>,
     progress: Option<InstallProgress>,
     message: Option<UpdateMessage>,
+}
+
+struct ConfirmedInstall {
+    path: String,
+    git: GitProbeResult,
+    latest: Version,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +95,10 @@ struct GitUpdateRow<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallProgress {
+    CheckingGit,
     Preparing,
+    FetchingRelease(usize, usize),
+    Connecting(usize, usize),
     Downloading(u8),
     VerifyingPackage,
     Installing,
@@ -97,7 +108,10 @@ enum InstallProgress {
 impl InstallProgress {
     fn label(self) -> String {
         match self {
+            Self::CheckingGit => tr!(GFW_CHECKING_BEFORE_INSTALL).into(),
             Self::Preparing => tr!(GFW_PREPARING).into(),
+            Self::FetchingRelease(attempt, total) => tr_format!(GfwFetchingRelease, attempt, total),
+            Self::Connecting(attempt, total) => tr_format!(GfwConnecting, attempt, total),
             Self::Downloading(percent) => tr_format!(GfwDownloadProgress, percent),
             Self::VerifyingPackage => tr!(GFW_VERIFYING_PACKAGE).into(),
             Self::Installing => tr!(GFW_INSTALLING).into(),
@@ -135,7 +149,7 @@ impl UpdateMessage {
 
 impl GitUpdate {
     fn busy(&self) -> bool {
-        self.requested.is_some() || self.checking || self.progress.is_some()
+        self.confirming || self.requested.is_some() || self.checking || self.progress.is_some()
     }
 
     fn available_version(&self, git: Option<&GitProbeResult>) -> Option<Version> {
@@ -268,6 +282,42 @@ impl GitUpdate {
         }
     }
 
+    fn accept_install(&mut self, request: ConfirmedInstall) {
+        if self.begin_install() {
+            self.confirmed = Some(request);
+            self.progress = Some(InstallProgress::CheckingGit);
+        }
+    }
+
+    fn take_ready_install(
+        &mut self,
+        probing: bool,
+        writing: bool,
+        path: &str,
+        git: Option<&GitProbeResult>,
+    ) -> Option<ConfirmedInstall> {
+        // Returning from the Windows prompt can start a fresh executable probe.
+        // Keep consent until it completes, but never transfer it to a different Git.
+        if probing {
+            return None;
+        }
+        let request = self.confirmed.take()?;
+        let reason = if request.path != path
+            || git != Some(&request.git)
+            || self.install_offer(git) != Some(request.latest)
+        {
+            tr!(GFW_TARGET_CHANGED)
+        } else if writing {
+            tr!(GFW_BUSY)
+        } else {
+            self.progress = Some(InstallProgress::Preparing);
+            return Some(request);
+        };
+        self.progress = None;
+        self.message = Some(UpdateMessage::Error(reason.into()));
+        None
+    }
+
     fn begin_install(&mut self) -> bool {
         if self.busy() {
             return false;
@@ -280,6 +330,10 @@ impl GitUpdate {
     fn report_progress(&mut self, progress: Progress) {
         if self.progress.is_some() {
             self.progress = Some(match progress {
+                Progress::FetchingRelease(attempt, total) => {
+                    InstallProgress::FetchingRelease(attempt, total)
+                }
+                Progress::Connecting(attempt, total) => InstallProgress::Connecting(attempt, total),
                 Progress::Downloading(percent) => InstallProgress::Downloading(percent),
                 Progress::VerifyingPackage => InstallProgress::VerifyingPackage,
                 Progress::Installing => InstallProgress::Installing,
@@ -344,6 +398,7 @@ impl DesktopView {
     }
 
     pub(super) fn git_update_probe_ready(&mut self, cx: &mut Context<Self>) {
+        self.start_confirmed_git_update(cx);
         let detected = self.default_git().and_then(Version::installed).is_some();
         let Some(check) =
             self.git_update
@@ -371,11 +426,22 @@ impl DesktopView {
         .detach();
     }
 
-    fn confirm_git_update(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(latest) = self.available_git() else {
+    fn confirm_git_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_update.busy() || self.workspace.has_active_writes() {
+            return;
+        }
+        let Some(git) = self.default_git().cloned() else {
             return;
         };
-        let path = self.git_path.clone();
+        let Some(latest) = self.git_update.install_offer(Some(&git)) else {
+            return;
+        };
+        let request = ConfirmedInstall {
+            path: self.git_path.clone(),
+            git,
+            latest,
+        };
+        self.git_update.confirming = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             &tr_format!(GfwConfirm, latest),
@@ -387,32 +453,33 @@ impl DesktopView {
             cx,
         );
         cx.spawn(async move |view, cx| {
-            if answer.await.ok() == Some(1) {
-                let _ = view.update(cx, |v, cx| {
-                    if v.git_path == path && v.available_git() == Some(latest) {
-                        v.start_git_update(cx);
-                    }
-                });
-            }
+            let accepted = answer.await.ok() == Some(1);
+            let _ = view.update(cx, |v, cx| {
+                v.git_update.confirming = false;
+                if accepted {
+                    v.git_update.accept_install(request);
+                    v.start_confirmed_git_update(cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    fn start_git_update(&mut self, cx: &mut Context<Self>) {
-        let Some(latest) = self.available_git() else {
+    fn start_confirmed_git_update(&mut self, cx: &mut Context<Self>) {
+        let Some(ConfirmedInstall {
+            path,
+            git: info,
+            latest,
+        }) = self.git_update.take_ready_install(
+            self.git_probing,
+            self.workspace.has_active_writes(),
+            &self.git_path,
+            self.git_probe_cache.as_ref().and_then(|r| r.as_ref().ok()),
+        )
+        else {
             return;
         };
-        let Some(info) = self.default_git().cloned() else {
-            return;
-        };
-        if self.git_probing
-            || self.workspace.has_active_writes()
-            || !info.supports_windows_update
-            || !self.git_update.begin_install()
-        {
-            return;
-        }
-        let path = self.git_path.clone();
         let executable = info.executable.clone();
         let is_system_default = info.is_system_default;
         cx.notify();
@@ -674,7 +741,11 @@ impl DesktopView {
                                 true,
                                 !state.busy && !writing,
                             )
-                            .on_click(cx.listener(|v, _, w, cx| v.confirm_git_update(w, cx))),
+                            .when(!state.busy && !writing, |button| {
+                                button.on_click(
+                                    cx.listener(|v, _, w, cx| v.confirm_git_update(w, cx)),
+                                )
+                            }),
                         )
                     })
                     .when(state.show_releases, |row| {
@@ -974,6 +1045,124 @@ mod tests {
         let git = cache.as_ref().and_then(|result| result.as_ref().ok());
         assert_eq!(update.install_offer(git), Some(target));
         assert!(update.status_label(update.available_version(git)).is_some());
+    }
+
+    #[test]
+    fn one_confirmation_starts_once_even_if_window_activation_rechecks_git() {
+        let git = git_probe("git version 2.46.0.windows.1");
+        let latest = version("git version 2.56.1.windows.2");
+        for probing in [true, false] {
+            let mut update = GitUpdate {
+                latest: Some(latest),
+                ..Default::default()
+            };
+            update.accept_install(ConfirmedInstall {
+                path: String::new(),
+                git: git.clone(),
+                latest,
+            });
+            if probing {
+                assert!(
+                    update
+                        .take_ready_install(true, false, "", Some(&git))
+                        .is_none()
+                );
+                assert!(update.busy());
+                assert_eq!(
+                    update.status_label(None).as_deref(),
+                    Some(tr!(GFW_CHECKING_BEFORE_INSTALL))
+                );
+                assert!(!update.begin_check(Check::Automatic));
+                assert!(!update.begin_install());
+            }
+            let request = update
+                .take_ready_install(false, false, "", Some(&git))
+                .unwrap();
+            assert_eq!(request.git, git);
+            assert_eq!(request.latest, latest);
+            assert_eq!(update.progress, Some(InstallProgress::Preparing));
+            assert!(
+                update
+                    .take_ready_install(false, false, "", Some(&git))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_target_or_active_write_stops_the_confirmed_install_with_a_reason() {
+        let git = git_probe("git version 2.46.0.windows.1");
+        let latest = version("git version 2.56.1.windows.2");
+        let mut other = git.clone();
+        other.executable = r"C:\Other\git.exe".into();
+        for (writing, path, current, expected) in [
+            (true, "", Some(&git), tr!(GFW_BUSY)),
+            (false, "other", Some(&git), tr!(GFW_TARGET_CHANGED)),
+            (false, "", Some(&other), tr!(GFW_TARGET_CHANGED)),
+            (false, "", None, tr!(GFW_TARGET_CHANGED)),
+        ] {
+            let mut update = GitUpdate {
+                latest: Some(latest),
+                ..Default::default()
+            };
+            update.accept_install(ConfirmedInstall {
+                path: String::new(),
+                git: git.clone(),
+                latest,
+            });
+            assert!(
+                update
+                    .take_ready_install(false, writing, path, current)
+                    .is_none()
+            );
+            assert!(!update.busy());
+            assert_eq!(update.message.as_ref().unwrap().text(), expected);
+            assert!(
+                update
+                    .take_ready_install(false, false, "", Some(&git))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn installer_connection_attempts_and_certificate_error_are_visible_and_retryable() {
+        let probe = Ok(git_probe("git version 2.46.0.windows.1"));
+        let latest = version("git version 2.56.1.windows.2");
+        let mut update = GitUpdate {
+            latest: Some(latest),
+            ..Default::default()
+        };
+        assert!(update.begin_install());
+        for event in [
+            Progress::FetchingRelease(1, 3),
+            Progress::Connecting(1, 3),
+            Progress::Downloading(28),
+            Progress::Connecting(2, 3),
+        ] {
+            update.report_progress(event);
+            let row = update.row(Some(&probe), false, false);
+            assert!(row.busy);
+            assert_eq!(Some(row.summary), update.status_label(None));
+        }
+        assert_eq!(update.progress, Some(InstallProgress::Connecting(2, 3)));
+        let error = tr_format!(
+            UpdaterPackageDownloadFailed,
+            value = tr_format!(UpdaterTlsRevocationCheck, code = "0x80092012")
+        );
+        let mut cache = Some(probe);
+        let result = update.finish_install(
+            Outcome::Failed(error.clone()),
+            None,
+            latest,
+            Some(&mut cache),
+        );
+        assert_eq!(result.notice, error);
+        let row = update.row(cache.as_ref(), false, false);
+        assert_eq!(row.hint, Some(error.as_str()));
+        assert!(!row.busy && row.offer_install);
+        assert!(update.begin_install());
+        assert!(update.message.is_none());
     }
 
     #[test]

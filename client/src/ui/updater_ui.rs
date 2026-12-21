@@ -153,9 +153,10 @@ impl DesktopView {
             .ok();
 
         cx.spawn(async move |view, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(UPDATER_UPDATE_CHECK_FAILED_UPDATER).into()));
             let _ = view.update(cx, |view, cx| {
                 // 若期间已转入下载或就绪状态则丢弃旧检查结果；同时读取最新的 manual 标记。
                 let AppUpdateState::Checking {
@@ -241,7 +242,15 @@ impl DesktopView {
             .ok();
 
         cx.spawn(async move |view, cx| {
-            while let Ok(msg) = rx.recv().await {
+            loop {
+                let msg = rx.recv().await.unwrap_or_else(|_| {
+                    DownloadMsg::Done(Box::new(Err(
+                        tr!(UPDATER_PACKAGE_DOWNLOAD_FAILED_UPDATER).into()
+                    )))
+                });
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let keep_going = view
                     .update(cx, |view, cx| match msg {
                         DownloadMsg::Progress(progress) => {
@@ -262,23 +271,7 @@ impl DesktopView {
                             true
                         }
                         DownloadMsg::Done(result) => {
-                            match *result {
-                                Ok(prepared) => {
-                                    view.app_update = AppUpdateState::ReadyToRestart { prepared };
-                                }
-                                Err(err) => {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        view.app_update = AppUpdateState::Available {
-                                            release: release.clone(),
-                                        };
-                                    } else {
-                                        view.app_update = AppUpdateState::Error {
-                                            message: err,
-                                            release: Some(release.clone()),
-                                        };
-                                    }
-                                }
-                            }
+                            view.app_update = AppUpdateState::download_result(*result, &release);
                             cx.notify();
                             false
                         }
@@ -373,6 +366,9 @@ impl DesktopView {
                 format!("{} v{}…", tr!(UPDATE_AVAILABLE), release.version)
             }
             AppUpdateState::Downloading { percent, stage, .. } => match stage {
+                DownloadStage::Connecting { attempt, total } => {
+                    tr_format!(UpdaterConnecting, attempt, total)
+                }
                 DownloadStage::Downloading => percent.map_or_else(
                     || tr!(UPDATE_DOWNLOADING_UPDATE_ACTION).to_owned(),
                     |p| format!("{} {p}%", tr!(UPDATE_DOWNLOADING_UPDATE)),
@@ -665,6 +661,9 @@ impl DesktopView {
             } => {
                 let pct = percent.unwrap_or(0);
                 let stage_label = match stage {
+                    DownloadStage::Connecting { attempt, total } => {
+                        tr_format!(UpdaterConnecting, attempt, total)
+                    }
                     DownloadStage::Downloading => {
                         let bytes_text = match total {
                             Some(t) => {
@@ -1045,6 +1044,18 @@ struct StatusBarUpdatePill {
     progress: Option<f32>,
 }
 
+impl AppUpdateState {
+    fn download_result(result: Result<PreparedUpdate, String>, release: &ReleaseInfo) -> Self {
+        match result {
+            Ok(prepared) => Self::ReadyToRestart { prepared },
+            Err(message) => Self::Error {
+                message,
+                release: Some(release.clone()),
+            },
+        }
+    }
+}
+
 fn can_auto_check_in_state(state: &AppUpdateState) -> bool {
     matches!(
         state,
@@ -1056,6 +1067,7 @@ fn can_auto_check_in_state(state: &AppUpdateState) -> bool {
 
 fn download_stage_progress_ratio(stage: DownloadStage, percent: Option<u8>) -> f32 {
     match stage {
+        DownloadStage::Connecting { .. } => 0.,
         DownloadStage::Downloading => (percent.unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0),
         DownloadStage::VerifyingChecksum => 0.94,
         DownloadStage::ExtractingApp => 0.97,
@@ -1094,6 +1106,7 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         } => {
             let ratio = download_stage_progress_ratio(*stage, *percent);
             let label = match stage {
+                DownloadStage::Connecting { attempt, total } => format!("{attempt}/{total}"),
                 DownloadStage::Downloading => {
                     percent.map_or_else(|| tr!(UPDATE_UPDATING).to_owned(), |p| format!("{p}%"))
                 }
@@ -1131,12 +1144,15 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         }
         AppUpdateState::Error {
             release: Some(release),
-            ..
+            message,
         } => {
             let ver = &release.version;
             Some(StatusBarUpdatePill {
                 label: None,
-                tooltip: tr_format!(UpdateFailedDownloadVClickRetry, ver),
+                tooltip: format!(
+                    "{}\n{message}",
+                    tr_format!(UpdateFailedDownloadVClickRetry, ver)
+                ),
                 tone: UpdateTone::Error,
                 show_dot: true,
                 progress: None,
@@ -1161,6 +1177,26 @@ mod tests {
             asset_url: Some("https://example.com/GitHalo.dmg".to_owned()),
             asset_size: Some(12 * 1024 * 1024),
             sha256_url: None,
+        }
+    }
+
+    #[test]
+    fn certificate_errors_keep_the_download_reason_and_retry_target() {
+        let release = sample_release("1.2.0");
+        let value = tr_format!(UpdaterTlsRevocationCheck, code = "0x80092012");
+        for error in [
+            tr_format!(UpdaterFailedDownloadSha256ChecksumFile, value),
+            tr_format!(UpdaterPackageDownloadFailed, value),
+        ] {
+            let state = AppUpdateState::download_result(Err(error.clone()), &release);
+            let pill = status_bar_pill_summary(&state).unwrap();
+            assert_eq!(pill.tone, UpdateTone::Error);
+            assert!(pill.tooltip.contains(&error));
+            assert!(pill.progress.is_none());
+            assert!(
+                matches!(state, AppUpdateState::Error { message, release: Some(retry) }
+                if message == error && retry == release)
+            );
         }
     }
 

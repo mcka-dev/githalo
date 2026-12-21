@@ -62,7 +62,11 @@ impl fmt::Display for Version {
 }
 
 pub fn latest() -> Result<Version, String> {
-    let body = fetch_release_json(&format!("{API}/latest"), env!("CARGO_PKG_VERSION"))?;
+    let body = fetch_release_json(
+        &format!("{API}/latest"),
+        env!("CARGO_PKG_VERSION"),
+        |_, _| {},
+    )?;
     stable_version(&JsonParser::new(&body).parse_value(0)?)
 }
 
@@ -111,6 +115,8 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
+    FetchingRelease(usize, usize),
+    Connecting(usize, usize),
     Downloading(u8),
     VerifyingPackage,
     Installing,
@@ -142,7 +148,13 @@ fn install_update(
         return Ok(Outcome::NoUpdate);
     }
     let arch = installer_arch(&exe).ok_or(tr!(GFW_NO_INSTALLER))?;
-    let body = fetch_release_json(&format!("{API}/tags/v{latest}"), env!("CARGO_PKG_VERSION"))?;
+    let body = fetch_release_json(
+        &format!("{API}/tags/v{latest}"),
+        env!("CARGO_PKG_VERSION"),
+        |attempt, total| {
+            on_progress(Progress::FetchingRelease(attempt, total));
+        },
+    )?;
     let release = JsonParser::new(&body).parse_value(0)?;
     let asset = installer_asset(&release, latest, arch)?;
     let temp = tempfile::Builder::new()
@@ -150,14 +162,15 @@ fn install_update(
         .tempdir()
         .map_err(|e| crate::tr_format!(UpdaterFailedCreateUpdateCacheDirectory, e))?;
     let installer = temp.path().join(&asset.name);
-    on_progress(Progress::Downloading(0));
     download_file_with_progress(
         &asset.url,
         &installer,
         Some(asset.size),
         &Arc::new(AtomicBool::new(false)),
         &mut |progress| {
-            if let Some(percent) = progress.percent {
+            if let super::DownloadStage::Connecting { attempt, total } = progress.stage {
+                on_progress(Progress::Connecting(attempt, total));
+            } else if let Some(percent) = progress.percent {
                 on_progress(Progress::Downloading(percent));
             }
         },
