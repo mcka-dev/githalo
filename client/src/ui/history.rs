@@ -1445,7 +1445,11 @@ impl DesktopView {
             (
                 t.warn_bg,
                 t.warn_border,
-                tr_format!(LogWorkingTreeChanged, count = changes.files),
+                format!(
+                    "{} {}",
+                    tr!(COMMIT_WORKING_TREE),
+                    tr_format!(LogWorkingTreeChangeCount, count = changes.files)
+                ),
             )
         };
         Some(
@@ -1480,7 +1484,10 @@ impl DesktopView {
     fn log_worktree_row(&self, graph: Option<&graph::Graph>, width: f32) -> Stateful<Div> {
         let count = self.sidebar_badge_counts().commit_files;
         let selected = self.log_worktree_selected();
-        let label = tr_format!(LogWorkingTreeChanged, count);
+        let title = tr!(COMMIT_WORKING_TREE);
+        let suffix = tr_format!(LogWorkingTreeChangeCount, count);
+        let label = format!("{title} {suffix}");
+        let suffix_range = title.len() + 1..label.len();
         let branch = self.log_worktree_branch().unwrap_or("HEAD");
         log_entry()
             .id("log-working-tree")
@@ -1495,7 +1502,18 @@ impl DesktopView {
             .selectable_button_feedback(selected)
             .font_weight(FontWeight::SEMIBOLD)
             .child(graph::working_tree_cell(graph, width, count > 0))
-            .child(elide(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(StyledText::new(label).with_highlights([(
+                        suffix_range,
+                        HighlightStyle {
+                            color: Some(rgb(theme().link).into()),
+                            ..Default::default()
+                        },
+                    )])),
+            )
             .child(head_pill(branch))
     }
 

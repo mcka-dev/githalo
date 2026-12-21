@@ -1827,7 +1827,7 @@ log-unchanged-lines-omitted =
 log-value-author-exact-time = { $value }, { $author }, { $exact-time }
 log-vs-local = vs Local
 log-when = When
-log-working-tree-changed = Working Tree ({ $count } changed)
+log-working-tree-change-count = ({ $count } changed)
 
 ## Main
 main-failed-open-githalo-window = Failed to open GitHalo window
