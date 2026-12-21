@@ -55,7 +55,9 @@ use super::repo_ops::{
 use super::shelf::{DeleteShelfDialog, ShelveForm, UnshelveDialog};
 use super::stash::{StashReview, StashSaveForm};
 use super::toolbar::ToolbarPicker;
-use super::worktrees::{CreateWorktreeForm, RemoveWorktreeDialog, SyncWorktreeDialog};
+use super::worktrees::{
+    CreateWorktreeForm, MoveWorktreeForm, RemoveWorktreeDialog, SyncWorktreeDialog,
+};
 use super::{Confirm, DesktopView, Dismiss, TextField};
 
 #[derive(Clone)]
@@ -182,6 +184,7 @@ pub(super) enum PendingDirtyAction {
     SyncWorktree {
         path: PathBuf,
     },
+    MoveWorktree(RepoOpAction),
     CloseWindow,
     QuitApp,
     RestartUpdate,
@@ -268,6 +271,7 @@ pub(super) enum Dialog {
     GitPathConfig(GitPathConfigDialog),
     ProxyConfig(ProxyConfigDialog),
     CreateWorktree(CreateWorktreeForm),
+    MoveWorktree(MoveWorktreeForm),
     RemoveWorktree(RemoveWorktreeDialog),
     SyncWorktree(SyncWorktreeDialog),
     FileInspect(FileInspectDialog),
@@ -3594,6 +3598,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_CREATE_LINKED_WORKTREE))
                     .w(px(520.))
                     .child(self.create_worktree_dialog(form, cx));
+            }
+            Dialog::MoveWorktree(form) => {
+                container = container
+                    .aria_label(tr!(WORKTREE_MOVE_TITLE))
+                    .w(px(520.))
+                    .child(self.move_worktree_dialog(form, cx));
             }
             Dialog::RemoveWorktree(form) => {
                 container = container

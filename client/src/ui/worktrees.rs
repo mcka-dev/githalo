@@ -91,6 +91,12 @@ pub(super) struct RemoveWorktreeDialog {
     pub(super) force_delete_branch: bool,
 }
 
+pub(super) struct MoveWorktreeForm {
+    target: WorktreeTarget,
+    old_path: PathBuf,
+    path_input: Entity<TextField>,
+}
+
 pub(super) struct SyncWorktreeDialog {
     pub(super) target: WorktreeTarget,
     pub(super) base_ref: Option<OsString>,
@@ -725,6 +731,25 @@ impl DesktopView {
                 ));
             }
             if !is_prunable {
+                if can_repair && !wt.bare && !is_locked {
+                    let target = owner.clone();
+                    let source = wt.path.clone();
+                    items.push(menu_item(
+                        "wt-menu-move",
+                        tr!(WORKTREE_MOVE_ACTION),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.open_move_worktree_dialog(
+                                target.clone(),
+                                source.clone(),
+                                window,
+                                cx,
+                            );
+                        },
+                    ));
+                }
                 let lock_target = owner.clone();
                 let lock_path = wt.path.clone();
                 items.push(menu_item(
@@ -1147,6 +1172,112 @@ impl DesktopView {
             },
             cx,
         );
+    }
+
+    fn open_move_worktree_dialog(
+        &mut self,
+        target: WorktreeTarget,
+        old_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_input =
+            cx.new(|cx| TextField::new(msg::WORKTREE_MOVE_DESTINATION, String::new(), false, cx));
+        self.open_confirmation(
+            Dialog::MoveWorktree(MoveWorktreeForm {
+                target,
+                old_path,
+                path_input: path_input.clone(),
+            }),
+            window,
+            cx,
+        );
+        path_input.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn move_worktree_dialog(
+        &self,
+        form: &MoveWorktreeForm,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let input = githalo::platform::repository_path_input(form.path_input.read(cx).text());
+        let ready = Path::new(input).is_absolute()
+            && self.workspace.owner_target().as_ref() == Some(&form.target)
+            && !self.workspace.writing(form.target.id)
+            && !self.workspace.repo_ops.admin_busy;
+        div()
+            .key_context("GroupNameDialog")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                view.submit_move_worktree(window, cx);
+            }))
+            .child(dialog_heading(tr!(WORKTREE_MOVE_TITLE)))
+            .child(
+                div()
+                    .text_size(rems(0.75))
+                    .text_color(rgb(theme().muted))
+                    .child(
+                        githalo::platform::display_path(&form.old_path)
+                            .display()
+                            .to_string(),
+                    ),
+            )
+            .child(form.path_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        text_button("cancel-move-wt", tr!(COMMON_CANCEL), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                        ),
+                    )
+                    .child(
+                        command_button("confirm-move-wt", tr!(WORKTREE_MOVE_SUBMIT), true, ready)
+                            .when(ready, |btn| {
+                                btn.on_click(cx.listener(|view, _, window, cx| {
+                                    view.submit_move_worktree(window, cx);
+                                }))
+                            }),
+                    ),
+            )
+    }
+
+    fn submit_move_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::MoveWorktree(form))) = &self.overlay else {
+            return;
+        };
+        let input = form.path_input.read(cx);
+        let new_path = Path::new(githalo::platform::repository_path_input(input.text()));
+        if input.is_composing()
+            || !new_path.is_absolute()
+            || self.workspace.owner_target().as_ref() != Some(&form.target)
+            || self.workspace.writing(form.target.id)
+            || self.workspace.repo_ops.admin_busy
+        {
+            return;
+        }
+        let action = RepoOpAction::MoveLinkedWorktree {
+            target: form.target.clone(),
+            old_path: form.old_path.clone(),
+            new_path: new_path.to_owned(),
+        };
+        let editing_source = self
+            .active_worktree()
+            .is_some_and(|target| target.root == form.old_path);
+        self.close_overlay(window, cx);
+        if editing_source && self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::MoveWorktree(action)),
+                window,
+                cx,
+            );
+        } else {
+            self.dispatch_repo_op(action, cx);
+        }
     }
 
     pub(super) fn open_remove_worktree_dialog(

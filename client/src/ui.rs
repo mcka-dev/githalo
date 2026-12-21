@@ -2985,6 +2985,7 @@ impl DesktopView {
             PendingDirtyAction::SyncWorktree { path } => {
                 self.force_open_sync_worktree_for(path, window, cx);
             }
+            PendingDirtyAction::MoveWorktree(action) => self.dispatch_repo_op(action, cx),
             PendingDirtyAction::CloseWindow => {
                 self.allow_window_close = true;
                 if self.should_close_window(window, cx) {
@@ -3120,6 +3121,7 @@ impl DesktopView {
             | PendingDirtyAction::SyncWorktree { .. } => {
                 tr_format!(WindowUnsavedSwitch, count)
             }
+            PendingDirtyAction::MoveWorktree(_) => tr_format!(WorktreeMoveUnsaved, count),
             PendingDirtyAction::CloseWindow => {
                 tr_format!(WindowUnsavedClose, count)
             }

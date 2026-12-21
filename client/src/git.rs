@@ -919,6 +919,10 @@ pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
     anchor_worktree(git_command(root), root, git_dir)
 }
 
+pub(crate) fn common_dir_command(root: &Path, common_dir: &Path) -> Command {
+    anchor_git_dir(git_command_at(root, common_dir), root, common_dir)
+}
+
 pub(crate) fn worktree_command_for_remote(
     root: &Path,
     git_dir: &Path,
@@ -931,29 +935,39 @@ pub(crate) fn worktree_command_for_remote(
     ))
 }
 
-fn anchor_worktree(mut command: Command, root: &Path, git_dir: &Path) -> Command {
+fn anchor_worktree(command: Command, root: &Path, git_dir: &Path) -> Command {
+    let mut command = anchor_git_dir(command, root, git_dir);
     command
-        .arg("--git-dir")
-        .arg(crate::platform::git_path_for(root, git_dir))
         .arg("--work-tree")
         .arg(crate::platform::git_path_for(root, root));
     command
 }
 
+fn anchor_git_dir(mut command: Command, root: &Path, git_dir: &Path) -> Command {
+    command
+        .arg("--git-dir")
+        .arg(crate::platform::git_path_for(root, git_dir));
+    command
+}
+
 fn git_command(path: &Path) -> Command {
-    let mut command = base_git_command(path);
+    git_command_at(path, path)
+}
+
+fn git_command_at(path: &Path, directory: &Path) -> Command {
+    let mut command = base_git_command(path, directory);
     crate::proxy::apply_proxy_for_path(&mut command, Some(path));
     command
 }
 
 fn remote_git_command(path: &Path, remote: &OsStr) -> Result<Command, String> {
     let policy = crate::proxy::network_proxy_for(Some(path))?.policy;
-    let mut command = base_git_command(path);
+    let mut command = base_git_command(path, path);
     crate::proxy::apply_proxy_policy_to_git_command(&mut command, &policy, Some(remote));
     Ok(command)
 }
 
-fn base_git_command(path: &Path) -> Command {
+fn base_git_command(path: &Path, directory: &Path) -> Command {
     let mut command = crate::git_env::command_for_path(Some(path));
     #[cfg(windows)]
     if !crate::wsl::is_wsl_path(path) {
@@ -996,7 +1010,7 @@ fn base_git_command(path: &Path) -> Command {
         .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(Stdio::null())
         .args(["--no-pager", "-c", "color.ui=false", "-C"])
-        .arg(crate::platform::git_path_for(path, path));
+        .arg(crate::platform::git_path_for(path, directory));
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         command.env(
             "GIT_SSH_COMMAND",

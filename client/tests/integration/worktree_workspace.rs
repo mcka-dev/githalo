@@ -120,6 +120,128 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn worktree_move_keeps_registration_and_rebinds_the_active_path() {
+    let mut harness = Harness::new();
+    let (owner_id, _) = harness.init_main_repo("main");
+    let owner = harness.workspace.repo(owner_id).unwrap().target.clone();
+    let original = repo_admin::add_worktree(
+        &owner,
+        &harness.directory.path().join("linked"),
+        Some("feature"),
+        "HEAD",
+    )
+    .unwrap();
+    harness.workspace.dispatch(Action::AddRepo {
+        path: original.clone(),
+        group: None,
+    });
+    harness.wait("register linked worktree", |ws| {
+        ws.repos
+            .iter()
+            .any(|r| r.target.root == original && !r.loading)
+    });
+    let registered = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root == original)
+        .unwrap()
+        .target
+        .clone();
+    let saved = harness
+        .workspace
+        .save_repository_note(registered.clone(), "Keep this note".into());
+    harness.wait("save linked worktree note", |ws| {
+        ws.repository_note(registered.id).is_some()
+    });
+    assert_eq!(saved.try_recv().unwrap(), Ok(()));
+
+    harness.workspace.dispatch(Action::Select(owner_id));
+    harness
+        .workspace
+        .dispatch(Action::ShowPanel(Panel::Worktrees));
+    harness
+        .workspace
+        .dispatch(Action::SelectLinkedWorktree(Some(original.clone())));
+    harness.wait("select linked worktree", |ws| {
+        ws.active_linked
+            .as_ref()
+            .is_some_and(|linked| !linked.loading)
+            && !ws.history_loading
+            && !ws.daily.changes_loading
+            && !ws.repo_ops.worktree_metrics_loading
+    });
+
+    let root = harness.directory.path().canonicalize().unwrap();
+    let renamed = root.join("renamed linked");
+    harness
+        .workspace
+        .dispatch(Action::RepoOp(Box::new(RepoOpAction::MoveLinkedWorktree {
+            target: owner,
+            old_path: original.clone(),
+            new_path: renamed.clone(),
+        })));
+    harness.wait("move and rebind active linked worktree", |ws| {
+        !ws.writing(owner_id)
+            && ws
+                .active_linked
+                .as_ref()
+                .is_some_and(|linked| linked.target.root == renamed && !linked.loading)
+            && ws
+                .repo_ops
+                .worktrees
+                .as_ref()
+                .is_some_and(|(_, entries)| entries.iter().any(|entry| entry.path == renamed))
+    });
+    assert!(!original.exists());
+    let first = harness
+        .workspace
+        .repo(registered.id)
+        .unwrap()
+        .target
+        .clone();
+    assert_eq!(first.root, renamed);
+    assert_eq!(first.path_revision, registered.path_revision + 1);
+
+    // The pinned linked tree can also be the owner of the move.
+    harness.workspace.dispatch(Action::Select(registered.id));
+    harness.wait("select pinned worktree", |ws| {
+        ws.active_target() == Some(&first)
+            && !ws.history_loading
+            && !ws.daily.changes_loading
+            && !ws.repo_ops.worktree_metrics_loading
+    });
+    let final_path = root.join("final linked");
+    harness
+        .workspace
+        .dispatch(Action::RepoOp(Box::new(RepoOpAction::MoveLinkedWorktree {
+            target: first.clone(),
+            old_path: first.root,
+            new_path: final_path.clone(),
+        })));
+    harness.wait("rebind the moved owner", |ws| {
+        !ws.writing(registered.id)
+            && ws
+                .active_target()
+                .is_some_and(|target| target.id == registered.id && target.root == final_path)
+            && ws.message.is_some()
+    });
+    assert!(!renamed.exists());
+    assert_eq!(harness.workspace.repos.len(), 2);
+    assert_eq!(
+        harness.workspace.active_target().unwrap().path_revision,
+        first.path_revision + 1
+    );
+    assert_eq!(
+        harness
+            .workspace
+            .repository_note(registered.id)
+            .map(|note| note.as_ref()),
+        Some("Keep this note"),
+    );
+}
+
+#[test]
 fn worktree_repair_rebinds_registered_and_active_worktree() {
     let mut harness = Harness::new();
     let (owner_id, _) = harness.init_main_repo("main");

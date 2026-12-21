@@ -186,9 +186,122 @@ fn linked_worktree_add_lock_unlock_remove_and_prune() {
 }
 
 #[test]
+fn worktree_move_preserves_index_working_files_and_git_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = worktree_test_repo(dir.path(), "main");
+    let original =
+        repo_admin::add_worktree(&main, &dir.path().join("feature"), Some("feature"), "HEAD")
+            .unwrap();
+    fs::write(original.join("changed.txt"), "staged contents\n").unwrap();
+    git(&original, &["add", "--", "changed.txt"]);
+    fs::write(original.join("changed.txt"), "unstaged contents\n").unwrap();
+    fs::write(original.join("untracked.txt"), "untracked contents\n").unwrap();
+    let head = git(&original, &["rev-parse", "HEAD"]);
+    let private_dir = git(&original, &["rev-parse", "--absolute-git-dir"]);
+    let status = git(&original, &["status", "--porcelain"]);
+    let index = Path::new(&private_dir).join("index");
+    let original_index = fs::read(&index).unwrap();
+    let parent = dir.path().join("another folder");
+    fs::create_dir(&parent).unwrap();
+    let destination = parent.join("renamed feature");
+
+    let moved = repo_admin::move_linked_worktree(&main, &original, &destination).unwrap();
+
+    assert_eq!(moved, destination.canonicalize().unwrap());
+    assert!(!original.exists());
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    assert_eq!(
+        git(&moved, &["rev-parse", "--absolute-git-dir"]),
+        private_dir
+    );
+    assert_eq!(git(&moved, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&moved, &["show", ":changed.txt"]), "staged contents");
+    assert_eq!(
+        fs::read(moved.join("changed.txt")).unwrap(),
+        b"unstaged contents\n"
+    );
+    assert_eq!(
+        fs::read(moved.join("untracked.txt")).unwrap(),
+        b"untracked contents\n"
+    );
+    assert_eq!(git(&moved, &["status", "--porcelain"]), status);
+    let entries = repo_admin::list_worktrees(&main).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].path, moved);
+    assert_eq!(entries[1].branch.as_deref(), Some("feature"));
+    assert!(entries[1].prunable.is_none());
+}
+
+#[test]
+fn worktree_move_rejects_an_occupied_destination_without_changing_either_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = worktree_test_repo(dir.path(), "main");
+    let original =
+        repo_admin::add_worktree(&main, &dir.path().join("feature"), Some("feature"), "HEAD")
+            .unwrap();
+    let empty = dir.path().join("empty destination");
+    let occupied = dir.path().join("occupied destination");
+    let file = dir.path().join("existing file");
+    fs::create_dir(&empty).unwrap();
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("keep.txt"), "keep the destination").unwrap();
+    fs::write(&file, "keep the file").unwrap();
+    fs::write(original.join("keep.txt"), "keep the source").unwrap();
+    let before = repo_admin::list_worktrees(&main).unwrap();
+
+    for destination in [&empty, &occupied, &file] {
+        assert!(repo_admin::move_linked_worktree(&main, &original, destination).is_err());
+    }
+
+    assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(occupied.join("keep.txt")).unwrap(),
+        b"keep the destination"
+    );
+    assert_eq!(fs::read(file).unwrap(), b"keep the file");
+    assert_eq!(
+        fs::read(original.join("keep.txt")).unwrap(),
+        b"keep the source"
+    );
+    assert_eq!(repo_admin::list_worktrees(&main).unwrap(), before);
+}
+
+#[test]
+fn worktree_move_refuses_locked_worktree_until_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = worktree_test_repo(dir.path(), "main");
+    let original =
+        repo_admin::add_worktree(&main, &dir.path().join("feature"), Some("feature"), "HEAD")
+            .unwrap();
+    repo_admin::lock_worktree(&main, &original, Some("keep on USB")).unwrap();
+    fs::write(original.join("keep.txt"), "local contents").unwrap();
+    let destination = dir.path().join("moved");
+    let before = repo_admin::list_worktrees(&main).unwrap();
+
+    let error = repo_admin::move_linked_worktree(&main, &original, &destination).unwrap_err();
+    assert!(error.contains("keep on USB"), "{error}");
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(original.join("keep.txt")).unwrap(),
+        b"local contents"
+    );
+    assert_eq!(repo_admin::list_worktrees(&main).unwrap(), before);
+
+    repo_admin::unlock_worktree(&main, &original).unwrap();
+    let linked = WorktreeTarget {
+        root: original.clone(),
+        ..main
+    };
+    let moved = repo_admin::move_linked_worktree(&linked, &original, &destination).unwrap();
+    assert_eq!(fs::read(moved.join("keep.txt")).unwrap(), b"local contents");
+    assert!(!original.exists());
+}
+
+#[test]
 fn worktree_repair_reconnects_locked_linked_worktree_after_move() {
     let dir = tempfile::tempdir().unwrap();
-    let main = repair_fixture(dir.path(), "main");
+    let main = worktree_test_repo(dir.path(), "main");
     let original =
         repo_admin::add_worktree(&main, &dir.path().join("feature"), Some("feature"), "HEAD")
             .unwrap();
@@ -230,7 +343,7 @@ fn worktree_repair_reconnects_locked_linked_worktree_after_move() {
 #[test]
 fn worktree_repair_reconnects_linked_worktree_after_main_moves() {
     let dir = tempfile::tempdir().unwrap();
-    let mut main = repair_fixture(dir.path(), "old main");
+    let mut main = worktree_test_repo(dir.path(), "old main");
     let linked =
         repo_admin::add_worktree(&main, &dir.path().join("linked"), Some("feature"), "HEAD")
             .unwrap();
@@ -254,8 +367,8 @@ fn worktree_repair_reconnects_linked_worktree_after_main_moves() {
 #[test]
 fn worktree_repair_leaves_unrelated_and_mismatched_paths_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let main = repair_fixture(dir.path(), "main");
-    let foreign = repair_fixture(dir.path(), "foreign");
+    let main = worktree_test_repo(dir.path(), "main");
+    let foreign = worktree_test_repo(dir.path(), "foreign");
     let add = |owner: &WorktreeTarget, name: &str| {
         repo_admin::add_worktree(owner, &dir.path().join(name), Some(name), "HEAD").unwrap()
     };
@@ -288,7 +401,7 @@ fn worktree_repair_leaves_unrelated_and_mismatched_paths_untouched() {
     );
 }
 
-fn repair_fixture(dir: &Path, name: &str) -> WorktreeTarget {
+fn worktree_test_repo(dir: &Path, name: &str) -> WorktreeTarget {
     let root = repo_admin::init_repository(&dir.join(name), Some("main")).unwrap();
     git(
         &root,

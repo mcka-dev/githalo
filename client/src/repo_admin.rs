@@ -4,6 +4,7 @@ use crate::i18n::WORKTREE_CHANGED;
 use crate::tr;
 use crate::tr_format;
 
+mod worktree_move;
 mod worktree_repair;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +14,8 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
+pub(crate) use worktree_move::WorktreeMove;
+pub use worktree_move::move_linked_worktree;
 pub(crate) use worktree_repair::worktree_repair_destination;
 pub use worktree_repair::{repair_linked_worktree, repair_worktree_links};
 

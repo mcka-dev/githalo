@@ -262,9 +262,10 @@ impl WriteRecord {
 pub(super) enum Effect {
     IndexChanged(String),
     Changed(String),
-    WorktreeRepaired {
+    WorktreeRelocated {
         old_path: PathBuf,
         new_path: PathBuf,
+        notice: String,
     },
     Conflicted(String),
     Pulled {
@@ -1574,7 +1575,7 @@ impl Workspace {
         let committed = matches!(result, Ok(Effect::Committed { .. }));
         let mut conflicted = false;
         let mut pulled = None;
-        let mut repaired = None;
+        let mut relocated = None;
         let feedback = result.and_then(|effect| match effect {
             Effect::Pulled {
                 branch_name,
@@ -1614,9 +1615,12 @@ impl Workspace {
                 Ok(text)
             }
             Effect::Changed(text) | Effect::IndexChanged(text) => Ok(text),
-            Effect::WorktreeRepaired { old_path, new_path } => {
-                let notice = tr_format!(WorktreeMovedRepairDone, path = new_path.display());
-                repaired = Some((old_path, new_path));
+            Effect::WorktreeRelocated {
+                old_path,
+                new_path,
+                notice,
+            } => {
+                relocated = Some((old_path, new_path));
                 Ok(notice)
             }
             Effect::Committed { message, oid } => {
@@ -1633,7 +1637,7 @@ impl Workspace {
         let list_timer = record.list_timer.take().filter(|_| feedback.is_ok());
         record.result = Some(feedback.clone());
         self.bump_board_version();
-        if let Some((old_path, new_path)) = repaired
+        if let Some((old_path, new_path)) = relocated
             && self.owner_target().as_ref() == Some(&target)
             && self.active_linked.as_ref().is_some_and(|linked| {
                 crate::platform::git_path(&linked.target.root)
