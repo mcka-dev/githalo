@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::branch_ops::{BranchSnapshot, DeleteScope};
 use githalo::conflict_ops::{ConflictSide, ConflictStrategy};
 use githalo::history_ops::{ResetMode, RevertOptions, RevertStatus};
@@ -3082,7 +3083,7 @@ impl DesktopView {
                         .text_color(rgb(theme().muted))
                         .child(tr_format!(RepositoryTargetFiles, count)),
                 )
-                .child(list)
+                .child(list.keyboard_scroll())
                 .into_any_element()
         };
 

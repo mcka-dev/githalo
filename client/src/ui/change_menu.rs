@@ -4,6 +4,7 @@
 mod file_actions;
 pub(super) use file_actions::{FileAction, FileState};
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -3343,6 +3344,7 @@ impl DesktopView {
                 .line_height(px(17.))
                 .text_color(rgb(theme().text))
                 .child(snippet)
+                .keyboard_scroll()
                 .into_any_element()
         } else {
             div()

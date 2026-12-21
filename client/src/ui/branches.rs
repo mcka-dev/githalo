@@ -77,7 +77,7 @@ fn drawer_height(viewport: Pixels, scale: f32, preferred: Pixels) -> Pixels {
 
 impl BranchesPanelUi {
     pub(super) fn new(cx: &mut Context<DesktopView>) -> Self {
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         let search = cx.new(|cx| TextField::search(msg::BRANCH_MENU_BRANCH_OR_TAG, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.branches_ui
@@ -1685,6 +1685,57 @@ impl DesktopView {
             )
     }
 
+    fn move_branch_tree(
+        &mut self,
+        key: &super::list_keys::Move,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::{Move, page};
+        if self.overlay.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.active_branch_snapshot() else {
+            return;
+        };
+        let rows =
+            self.cached_branch_tree_rows(Some(&snapshot), self.branches_ui.search.read(cx).text());
+        let current = rows
+            .iter()
+            .position(|row| self.branches_ui.selected_key.as_deref() == Some(row.key()));
+        let Some(mut index) = key.target(current, rows.len(), page(&self.branches_ui.scroll))
+        else {
+            return;
+        };
+        let row = &rows[index];
+        let depth = |row: &BranchTreeRow| match row {
+            BranchTreeRow::Folder { depth, .. }
+            | BranchTreeRow::LocalBranch { depth, .. }
+            | BranchTreeRow::RemoteBranch { depth, .. }
+            | BranchTreeRow::Tag { depth, .. } => *depth,
+            _ => 0,
+        };
+        let toggle = matches!(row, BranchTreeRow::Section { expanded, .. } | BranchTreeRow::Folder { expanded, .. }
+            if (*key == Move::Left && *expanded) || (*key == Move::Right && !expanded));
+        if *key == Move::Open || toggle {
+            self.handle_branch_row_click(row, 1, false, window, cx);
+            return;
+        }
+        if *key == Move::Left
+            && let Some(parent) = rows[..index].iter().rposition(|r| depth(r) < depth(row))
+        {
+            index = parent;
+        } else if *key == Move::Right && rows.get(index + 1).is_some_and(|r| depth(r) > depth(row))
+        {
+            index += 1;
+        }
+        self.branches_ui.selected_key = Some(rows[index].key().to_owned());
+        self.branches_ui
+            .scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     fn step_branch_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         let query = self.branches_ui.search.read(cx).text();
         let snapshot = self.active_branch_snapshot();
@@ -1842,7 +1893,9 @@ impl DesktopView {
             .child(
                 div()
                     .relative()
-                    .key_context("BranchesTree")
+                    .key_context("BranchesTree RowList RowTree")
+                    .tab_index(0)
+                    .on_action(cx.listener(Self::move_branch_tree))
                     .track_focus(&self.branches_ui.focus)
                     .flex_1()
                     .min_h_0()

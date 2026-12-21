@@ -1,3 +1,4 @@
+use super::list_keys::RowKeys;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -5,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::shelf::{ShelfEntry, ShelfSnapshot};
 use githalo::workspace::{Action, Panel, ShelfAction};
 use githalo::worktree::WorktreeTarget;
@@ -273,7 +275,6 @@ impl DesktopView {
                                             .id(("shelf-entry", idx))
                                             .role(Role::ListItem)
                                             .aria_selected(is_selected)
-                                            .tab_index(0)
                                             .h(px(50.))
                                             .px(px(8.))
                                             .py(px(5.))
@@ -355,6 +356,24 @@ impl DesktopView {
                     }),
                 )
                 .track_scroll(&self.shelf_ui.entries_scroll)
+                .row_keys(
+                    &self.shelf_ui.entries_scroll,
+                    snapshot.as_ref().and_then(|s| {
+                        s.entries()
+                            .iter()
+                            .position(|e| Some(&e.id) == self.shelf_ui.selected.as_ref())
+                    }),
+                    count,
+                    cx,
+                    |v, i, _, cx| {
+                        if let Some(snapshot) = v.shelf_snapshot().cloned()
+                            && let Some(entry) = snapshot.entries().get(i).cloned()
+                        {
+                            v.task_workspace_active = true;
+                            v.dispatch_shelf(ShelfAction::SelectEntry { snapshot, entry }, cx);
+                        }
+                    },
+                )
                 .flex_1()
                 .min_h_0()
                 .px(px(6.))
@@ -412,7 +431,6 @@ impl DesktopView {
                                             .id(("shelf-file", idx))
                                             .role(Role::ListItem)
                                             .aria_selected(is_open)
-                                            .tab_index(0)
                                             .h(px(24.))
                                             .px(px(7.))
                                             .rounded(px(4.))
@@ -492,6 +510,24 @@ impl DesktopView {
                     }),
                 )
                 .track_scroll(&self.shelf_ui.files_scroll)
+                .row_keys(
+                    &self.shelf_ui.files_scroll,
+                    selected.and_then(|e| {
+                        e.files
+                            .iter()
+                            .position(|f| state.selected_file.as_ref() == Some(f))
+                    }),
+                    count,
+                    cx,
+                    |v, i, _, cx| {
+                        if let Some(entry) = v.workspace.shelves.selected.clone()
+                            && let Some(file) = entry.files.get(i).cloned()
+                        {
+                            v.task_workspace_active = true;
+                            v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
+                        }
+                    },
+                )
                 .flex_1()
                 .min_h_0()
                 .px(px(6.))
@@ -1089,7 +1125,8 @@ impl DesktopView {
                     .id("unshelve-paths")
                     .max_h(px(120.))
                     .overflow_y_scroll()
-                    .children(paths.iter().map(|p| elide(p.display().to_string()))),
+                    .children(paths.iter().map(|p| elide(p.display().to_string())))
+                    .keyboard_scroll(),
             )
             .when(partial, |d| {
                 d.child(

@@ -136,6 +136,7 @@ pub(super) enum BranchDestination {
 
 pub(super) struct SetUpstreamForm {
     mode: BranchDestination,
+    scroll: gpui::ScrollHandle,
     pub(super) snapshot: Arc<BranchSnapshot>,
     pub(super) reference: OsString,
     pub(super) branch_name: String,
@@ -571,6 +572,7 @@ impl DesktopView {
         self.open_confirmation(
             Dialog::SetUpstream(SetUpstreamForm {
                 mode,
+                scroll: gpui::ScrollHandle::new(),
                 snapshot,
                 reference,
                 branch_name,
@@ -731,6 +733,30 @@ impl DesktopView {
                 let input_entity = form.input.clone();
                 div()
                     .id("upstream-remote-list")
+                    .track_scroll(&form.scroll)
+                    .tab_index(0)
+                    .key_context("RowList")
+                    .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
+                        let Some(Overlay::Dialog(Dialog::SetUpstream(form))) = &view.overlay else {
+                            return;
+                        };
+                        let Some((target, list)) = &view.workspace.repo_ops.remote_branches else {
+                            return;
+                        };
+                        if target != form.snapshot.worktree() || form.input.read(cx).is_composing()
+                        {
+                            return;
+                        }
+                        let value = form.input.read(cx).text();
+                        let current = list.iter().position(|name| name == value);
+                        let page = super::list_keys::scroll_page(&form.scroll);
+                        if let Some(i) = key.target(current, list.len(), page) {
+                            form.scroll.scroll_to_item(i);
+                            form.input
+                                .update(cx, |field, cx| field.set_text(list[i].clone(), cx));
+                            cx.notify();
+                        }
+                    }))
                     .max_h((viewport_height * 0.28).clamp(px(90.), px(200.)))
                     .overflow_y_scroll()
                     .rounded(px(6.))
@@ -746,8 +772,9 @@ impl DesktopView {
                         let input = input_entity.clone();
                         div()
                             .id(("pick-upstream", idx))
-                            .role(Role::Button)
-                            .tab_index(0)
+                            .role(Role::ListItem)
+                            .aria_selected(name == input.read(cx).text())
+                            .when(name == input.read(cx).text(), |r| r.bg(rgb(theme().active)))
                             .px(px(8.))
                             .py(px(5.))
                             .rounded(px(4.))

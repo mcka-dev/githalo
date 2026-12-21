@@ -1,7 +1,9 @@
 //! Modal read-only history browser. Results own their repository identities.
 //! Selection and preview have independent cancellation tokens, and never call
 //! into the active workspace's writable preview paths.
+use super::list_keys::RowKeys;
 use super::*;
+use crate::ui::list_keys::ScrollKeys;
 use githalo::{
     cross_history::{self, Hit, MAX_HITS, Query, Results},
     history::ChangedFile,
@@ -83,6 +85,7 @@ pub(super) struct CrossSearch {
     scope_scroll: UniformListScrollHandle,
     scope_matches: Vec<usize>,
     scope_cursor: usize,
+    scope_row: Option<usize>,
 }
 impl CrossSearch {
     pub fn new(cx: &mut Context<DesktopView>) -> Self {
@@ -125,6 +128,7 @@ impl CrossSearch {
             scope_scroll: Default::default(),
             scope_matches: Vec::new(),
             scope_cursor: 0,
+            scope_row: None,
         }
     }
     fn count_scope(&mut self) {
@@ -270,6 +274,28 @@ impl DesktopView {
         cx.notify();
         true
     }
+    fn select_scope_row(&mut self, i: usize, toggle: bool, cx: &mut Context<Self>) {
+        let s = &mut self.cross;
+        if let Some(row) = s.rows.get(i) {
+            s.scope_row = Some(i);
+            if let Some(pos) = s.scope_matches.iter().position(|&id| id == i) {
+                s.scope_cursor = pos;
+            }
+            if toggle {
+                let all = row.selected == row.ids.len();
+                for id in &row.ids {
+                    if all {
+                        s.draft_scope.remove(id);
+                    } else {
+                        s.draft_scope.insert(*id);
+                    }
+                }
+                s.count_scope();
+            }
+            cx.notify();
+        }
+    }
+
     fn cross_scope_rows(&mut self, cx: &App) {
         let q = self.cross.filter.read(cx).text().trim().to_lowercase();
         let mut rows = Vec::new();
@@ -303,6 +329,7 @@ impl DesktopView {
             }
         }
         self.cross.scope_cursor = 0;
+        self.cross.scope_row = None;
         self.cross.scope_matches.clear();
         if !q.is_empty() {
             self.cross.scope_matches.extend(
@@ -806,7 +833,20 @@ impl DesktopView {
             .min_h_0()
             .flex()
             .flex_col()
-            .key_context("CrossHistory")
+            .key_context("CrossHistory RowPages")
+            .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
+                if v.cross.flyout == Flyout::None
+                    && v.cross.usable()
+                    && !v.cross.term.read(cx).is_composing()
+                    && let Some(i) = key.reveal(
+                        &v.cross.scroll,
+                        Some(v.cross.selected),
+                        v.cross.results.hits.len(),
+                    )
+                {
+                    v.select_hit(i, cx);
+                }
+            }))
             .on_action(cx.listener(|v, _: &Confirm, w, cx| v.confirm_cross(w, cx)))
             .on_action(cx.listener(|v, _: &PaletteDown, _, cx| v.step_hit(true, cx)))
             .on_action(cx.listener(|v, _: &PaletteUp, _, cx| v.step_hit(false, cx)))
@@ -1007,6 +1047,11 @@ impl DesktopView {
                 }),
             )
             .track_scroll(&s.scroll)
+            .row_keys(&s.scroll, Some(s.selected), count, cx, |v, i, _, cx| {
+                if v.cross.usable() {
+                    v.select_hit(i, cx);
+                }
+            })
             .flex_1()
             .min_h_0()
             .into_any_element()
@@ -1132,6 +1177,13 @@ impl DesktopView {
                     }),
                 )
                 .track_scroll(&preview.files_scroll)
+                .row_keys(
+                    &preview.files_scroll,
+                    Some(preview.requested_file.unwrap_or(preview.file)),
+                    preview.files.len(),
+                    cx,
+                    |v, i, _, cx| v.cross_patch(i, cx),
+                )
                 .h((height * 0.2).min(px(26.4
                     * (self.ui_scale as f32 / 100.)
                     * preview.files.len().min(6) as f32)))
@@ -1172,6 +1224,7 @@ impl DesktopView {
             }),
         )
         .track_scroll(&preview.diff_scroll)
+        .scroll_keys(&preview.diff_scroll)
         .min_h_0()
         .flex_1();
         pane.child(
@@ -1254,7 +1307,9 @@ impl DesktopView {
                             })),
                     );
                 }
-                let current = s.scope_matches.get(s.scope_cursor).copied();
+                let current = s
+                    .scope_row
+                    .or_else(|| s.scope_matches.get(s.scope_cursor).copied());
                 let status = if s.filter.read(cx).text().trim().is_empty() {
                     search_nav::Status::Idle
                 } else {
@@ -1273,6 +1328,7 @@ impl DesktopView {
                                 forward,
                             ) {
                                 scope.scope_cursor = cursor;
+                                scope.scope_row = None;
                                 scope.scope_scroll.scroll_to_item(
                                     scope.scope_matches[cursor],
                                     ScrollStrategy::Center,
@@ -1338,18 +1394,7 @@ impl DesktopView {
                                                     )
                                                 })
                                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                                    let s = &mut v.cross;
-                                                    if let Some(row) = s.rows.get(i) {
-                                                        for id in &row.ids {
-                                                            if all {
-                                                                s.draft_scope.remove(id);
-                                                            } else {
-                                                                s.draft_scope.insert(*id);
-                                                            }
-                                                        }
-                                                        s.count_scope();
-                                                        cx.notify();
-                                                    }
+                                                    v.select_scope_row(i, true, cx);
                                                 }))
                                                 .into_any_element(),
                                         )
@@ -1358,6 +1403,7 @@ impl DesktopView {
                             }),
                         )
                         .track_scroll(&s.scope_scroll)
+                        .check_keys(&s.scope_scroll, current, n, cx, Self::select_scope_row)
                         .h((height - px(193.)).clamp(px(72.), px(310.)))
                         .min_h_0(),
                     )
@@ -1397,11 +1443,12 @@ impl DesktopView {
                     .child(s.start.clone())
                     .child(tr!(CROSS_END))
                     .child(s.end.clone())
-                    .child(div().flex().gap(px(6.)).justify_end().child(cancel).child(
-                        text_button("cross-apply-date", tr!(CROSS_SEARCH), true).on_click(
-                            cx.listener(|v, _, w, cx| v.apply_cross_dates(w, cx)),
+                    .child(
+                        div().flex().gap(px(6.)).justify_end().child(cancel).child(
+                            text_button("cross-apply-date", tr!(CROSS_SEARCH), true)
+                                .on_click(cx.listener(|v, _, w, cx| v.apply_cross_dates(w, cx))),
                         ),
-                    ));
+                    );
             }
             Flyout::Failures => {
                 menu = menu
@@ -1420,7 +1467,8 @@ impl DesktopView {
                                     .p(px(6.))
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                                     .child(div().text_color(rgb(t.muted)).child(err.clone()))
-                            })),
+                            }))
+                            .keyboard_scroll(),
                     )
                     .child(
                         div().flex().justify_end().gap(px(7.)).child(cancel).child(

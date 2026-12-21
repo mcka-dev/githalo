@@ -403,9 +403,11 @@ impl MarkdownPreview {
             .key_context(if self.edit_menu.is_some() {
                 "MarkdownPreview EditMenuTarget EditMenuOpen"
             } else {
-                "MarkdownPreview EditMenuTarget"
+                "MarkdownPreview EditMenuTarget RowList"
             })
+            .on_action(cx.listener(Self::move_preview))
             .track_focus(&self.focus)
+            .tab_index(0)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Right,

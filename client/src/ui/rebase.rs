@@ -4,6 +4,7 @@ use githalo::tr_format;
 use std::ffi::OsString;
 use std::sync::Arc;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::rebase_ops::{RebaseStatus, RebaseTodoAction, RebaseTodoItem};
 use githalo::workspace::{Action, Panel, RepoOpAction, RepoOpPreview};
 use githalo::worktree::WorktreeTarget;
@@ -604,7 +605,7 @@ impl DesktopView {
                                                 .text_color(rgb(theme().subtle))
                                                 .child(tr!(REBASE_DIALOG_CURRENT_BRANCH_WILL_FAST_FORWARD_NEW_BASE)),
                                         )
-                                    }),
+                                    }).keyboard_scroll(),
                             ),
                     )
                     .child(
@@ -879,7 +880,8 @@ impl DesktopView {
                                         )),
                                 )
                                 .children(row.message_input.clone())
-                        })),
+                        }))
+                        .keyboard_scroll(),
                 )
                 .child(
                     div()

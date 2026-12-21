@@ -408,7 +408,8 @@ impl DesktopView {
             return;
         }
         if self.history_file_focus.contains_focused(w, cx) {
-            self.navigate_commit_file(forward, cx);
+            use super::list_keys::Move;
+            self.move_history_rows(if forward { Move::Down } else { Move::Up }, cx);
         } else if self.working_focus.contains_focused(w, cx) {
             self.move_working_selection(forward, false, cx);
         }

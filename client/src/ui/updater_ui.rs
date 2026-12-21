@@ -1,5 +1,6 @@
 //! 应用内更新交互逻辑、右下角通知卡片、状态栏进度胶囊与更新弹窗 UI。
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::tr;
 use githalo::tr_format;
 use std::sync::Arc;
@@ -606,7 +607,8 @@ impl DesktopView {
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(rgb(theme().text))
-                            .child(notes_text),
+                            .child(notes_text)
+                            .keyboard_scroll(),
                     )
                     .child(
                         div()

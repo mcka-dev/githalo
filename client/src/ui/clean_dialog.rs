@@ -1,5 +1,6 @@
 use std::{rc::Rc, sync::Arc};
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::{
     clean::{self, CleanOptions, CleanPreview},
     tr,
@@ -199,7 +200,8 @@ impl DesktopView {
                                 .overflow_y_scroll()
                                 .p(px(8.))
                                 .bg(rgb(theme().panel))
-                                .child(preview.changed_paths().into_owned()),
+                                .child(preview.changed_paths().into_owned())
+                                .keyboard_scroll(),
                         )
                 }
             })

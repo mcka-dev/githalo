@@ -1,3 +1,4 @@
+use crate::ui::list_keys::RowKeys;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -40,6 +41,7 @@ pub(super) enum NestedPlacementChoice {
 }
 
 pub(super) struct AdoptNestedDialog {
+    cursor: Option<usize>,
     pub(super) source: NestedDialogSource,
     pub(super) repos: Vec<DiscoveredNestedRepo>,
     pub(super) selected: BTreeSet<PathBuf>,
@@ -92,6 +94,7 @@ impl DesktopView {
         self.previous_focus = window.focused(cx);
         self.adopt_nested_scroll = gpui::UniformListScrollHandle::new();
         self.overlay = Some(Overlay::Dialog(Dialog::AdoptNested(AdoptNestedDialog {
+            cursor: None,
             source: NestedDialogSource::Parent {
                 parent_id,
                 parent_name,
@@ -156,6 +159,7 @@ impl DesktopView {
         self.previous_focus = window.focused(cx);
         self.adopt_nested_scroll = gpui::UniformListScrollHandle::new();
         self.overlay = Some(Overlay::Dialog(Dialog::AdoptNested(AdoptNestedDialog {
+            cursor: None,
             source: NestedDialogSource::Container {
                 container_root: discovery.container,
                 folder_name: discovery.folder_name,
@@ -411,6 +415,9 @@ impl DesktopView {
                                 Some(
                                     div()
                                         .id(("nested-item", idx))
+                                        .when(form.cursor == Some(idx), |row| {
+                                            row.bg(rgb(theme().active))
+                                        })
                                         .role(Role::CheckBox)
                                         .aria_label(repo.name.clone())
                                         .aria_toggled(if checked {
@@ -418,7 +425,6 @@ impl DesktopView {
                                         } else {
                                             Toggled::False
                                         })
-                                        .tab_index(0)
                                         .h(row_h)
                                         .flex()
                                         .items_center()
@@ -490,6 +496,7 @@ impl DesktopView {
                                                     form,
                                                 ))) = &mut view.overlay
                                                 {
+                                                    form.cursor = Some(idx);
                                                     if !form.selected.remove(&path) {
                                                         form.selected.insert(path.clone());
                                                     }
@@ -503,6 +510,26 @@ impl DesktopView {
                             .collect()
                     })
                     .track_scroll(&self.adopt_nested_scroll)
+                    .check_keys(
+                        &self.adopt_nested_scroll,
+                        form.cursor,
+                        total,
+                        cx,
+                        |view, index, toggle, _| {
+                            if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) =
+                                &mut view.overlay
+                                && let Some(repo) = form.repos.get(index)
+                            {
+                                form.cursor = Some(index);
+                                if toggle {
+                                    if !form.selected.remove(&repo.root) {
+                                        form.selected.insert(repo.root.clone());
+                                    }
+                                    form.error = None;
+                                }
+                            }
+                        },
+                    )
                     .h(list_h)
                     .w_full(),
                 )

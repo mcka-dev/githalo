@@ -2886,18 +2886,30 @@ impl DesktopView {
     fn reveal_working_file(&self, pos: usize, lists: &[Range<usize>; 2]) {
         if self.commit_staging_view {
             let pane = usize::from(lists[1].contains(&pos));
-            self.daily_ui.split_files_scroll[pane]
-                .scroll_to_item(pos - lists[pane].start - 1, ScrollStrategy::Center);
+            self.daily_ui.split_files_scroll[pane].scroll_to_item(
+                pos.saturating_sub(lists[pane].start + 1),
+                ScrollStrategy::Nearest,
+            );
         } else {
             self.daily_ui
                 .files_scroll
-                .scroll_to_item(pos, ScrollStrategy::Center);
+                .scroll_to_item(pos, ScrollStrategy::Nearest);
         }
     }
 
     pub(super) fn move_working_selection(
         &mut self,
         forward: bool,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::Move;
+        self.move_working_rows(if forward { Move::Down } else { Move::Up }, extend, cx);
+    }
+
+    fn move_working_rows(
+        &mut self,
+        key: super::list_keys::Move,
         extend: bool,
         cx: &mut Context<Self>,
     ) {
@@ -2914,31 +2926,42 @@ impl DesktopView {
             .working_lead(&rows)
             .map(|lead| visible.partition_point(|&i| i <= lead).saturating_sub(1));
         let lists = visible_file_lists(&rows, &visible);
-        let mut files = visible.iter().copied().enumerate().filter(|(pos, i)| {
-            if extend
-                && self.commit_staging_view
-                && state
-                    .selection
-                    .as_ref()
-                    .is_some_and(|(side, _)| (*side == DiffSide::Staged) != lists[1].contains(pos))
-            {
-                return false;
-            }
-            match &rows[*i] {
-                CommitTreeRow::File { .. } => true,
-                CommitTreeRow::Directory { collapse_key, .. } => {
-                    self.daily_ui.collapsed.contains(collapse_key)
-                }
-                CommitTreeRow::Group { .. } => false,
-            }
-        });
-        let next = if forward {
-            files.find(|(pos, _)| current.is_none_or(|cur| *pos > cur))
+        let scroll = if self.commit_staging_view {
+            &self.daily_ui.split_files_scroll
+                [usize::from(current.is_some_and(|i| lists[1].contains(&i)))]
         } else {
-            files.rfind(|(pos, _)| current.is_none_or(|cur| *pos < cur))
+            &self.daily_ui.files_scroll
         };
-        if let Some((pos, index)) = next {
+        let next = key.selectable(
+            current,
+            visible.len(),
+            super::list_keys::page(scroll),
+            |pos| {
+                let i = visible[pos];
+                if extend
+                    && self.commit_staging_view
+                    && state.selection.as_ref().is_some_and(|(side, _)| {
+                        (*side == DiffSide::Staged) != lists[1].contains(&pos)
+                    })
+                {
+                    return false;
+                }
+                match &rows[i] {
+                    CommitTreeRow::File { .. } => true,
+                    CommitTreeRow::Directory { collapse_key, .. } => {
+                        self.daily_ui.collapsed.contains(collapse_key)
+                    }
+                    CommitTreeRow::Group { .. } => false,
+                }
+            },
+        );
+        if let Some(pos) = next {
             self.reveal_working_file(pos, &lists);
+            if Some(pos) == current {
+                cx.notify();
+                return;
+            }
+            let index = visible[pos];
             self.select_working_row(
                 &snapshot,
                 index,
@@ -2971,7 +2994,11 @@ impl DesktopView {
         let panel = div()
             .id("commit-changes")
             .track_focus(&self.working_focus)
-            .key_context("WorkingFiles")
+            .key_context("WorkingFiles RowEdges")
+            .tab_index(0)
+            .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
+                v.move_working_rows(*key, false, cx)
+            }))
             .role(Role::Tree)
             .aria_label(tr!(COMMIT_WORKING_CHANGES_TREE))
             .flex()

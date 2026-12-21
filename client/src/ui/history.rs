@@ -1,3 +1,4 @@
+use crate::ui::list_keys::RowKeys;
 use githalo::tr;
 use githalo::tr_format;
 use std::cell::{Cell, Ref, RefCell};
@@ -2214,6 +2215,7 @@ impl DesktopView {
                 .collect()
         })
         .track_scroll(&self.history_details.multi_commit_scroll)
+        .scroll_keys(&self.history_details.multi_commit_scroll)
         .flex_1()
         .min_h_0()
         .into_any_element()
@@ -2262,7 +2264,11 @@ impl DesktopView {
         div()
             .id("changes")
             .track_focus(&self.history_file_focus)
-            .key_context("HistoryFiles")
+            .key_context("HistoryFiles RowEdges")
+            .tab_index(0)
+            .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
+                view.move_history_rows(*key, cx)
+            }))
             .role(Role::Tree)
             .aria_label(tr!(LOG_CHANGED_FILES_SELECTED_COMMIT))
             .flex()
@@ -2990,6 +2996,7 @@ impl DesktopView {
                 }),
             )
             .track_scroll(&self.commit_refs_scroll)
+            .scroll_keys(&self.commit_refs_scroll)
             .h(height)
             .flex_shrink_0()
             .into_any_element();
@@ -3309,6 +3316,62 @@ impl DesktopView {
 
     fn commit_file_order(&self) -> (&FileOrder, &[ChangedFile]) {
         self.history_details.changes.file_order(&self.workspace)
+    }
+
+    pub(super) fn move_history_rows(
+        &mut self,
+        key: super::list_keys::Move,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || self.history_details.holding {
+            return;
+        }
+        let rows = &self.history_details.changes.rows;
+        let (order, _) = self.commit_file_order();
+        let current = self
+            .workspace
+            .selected_file
+            .as_ref()
+            .and_then(|path| order.positions.get(path))
+            .and_then(|&position| order.visible_row(position));
+        let Some(next) = key.selectable(
+            current,
+            rows.len(),
+            super::list_keys::page(&self.change_scroll),
+            |i| {
+                matches!(
+                    rows[i],
+                    ChangeRow::File { .. } | ChangeRow::ParentFile { .. }
+                )
+            },
+        ) else {
+            return;
+        };
+        let frame = &self.history_details.frame;
+        let action = match rows[next] {
+            ChangeRow::File { source_index, .. } => {
+                Action::SelectFile(frame.files[source_index].path.clone())
+            }
+            ChangeRow::ParentFile {
+                group_index,
+                file_index,
+                ..
+            } => {
+                let group = &frame.parents[group_index];
+                Action::SelectParentFile {
+                    parent_oid: group.parent_oid.clone(),
+                    path: group.files[file_index].path.clone(),
+                }
+            }
+            _ => return,
+        };
+        self.change_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        if current != Some(next) {
+            self.dispatch(action, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(super) fn navigate_commit_file(&mut self, next: bool, cx: &mut Context<Self>) {
@@ -6631,7 +6694,7 @@ pub(super) struct ParsedPatch {
 
 impl ParsedPatch {
     pub(super) fn focus_handle(&self, cx: &mut App) -> &gpui::FocusHandle {
-        self.focus.get_or_init(|| cx.focus_handle())
+        self.focus.get_or_init(|| cx.focus_handle().tab_stop(true))
     }
 
     pub(super) fn is_focused(&self, window: &Window) -> bool {
@@ -8022,7 +8085,11 @@ pub(super) fn with_diff_paging<T: gpui::InteractiveElement>(
     let up = scroll.clone();
     let down = scroll.clone();
     pane.track_focus(focus)
-        .key_context("DiffList")
+        .key_context("DiffList RowLines")
+        .on_action({
+            let scroll = scroll.clone();
+            move |key: &super::list_keys::Move, window, _| key.scroll(&scroll, window)
+        })
         .on_action(move |_: &ListPageUp, window, _| {
             scroll_diff_page(&up, false, window);
         })

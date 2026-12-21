@@ -10,6 +10,8 @@ pub(super) struct Form {
     snapshot: Arc<BranchSnapshot>,
     operation: Operation,
     selected: BTreeSet<usize>,
+    cursor: Option<usize>,
+    scroll: gpui::ScrollHandle,
     update: bool,
     url: Entity<TextField>,
     path: Entity<TextField>,
@@ -26,6 +28,32 @@ impl Form {
             .flatten()
             .enumerate()
             .filter(|(_, module)| module.allows(self.operation))
+    }
+
+    fn toggle_row(&mut self, row: usize, count: usize, cx: &mut Context<DesktopView>) {
+        self.cursor = Some(row);
+        let previous = self.selected.first().copied();
+        if count > 1 && row == 0 {
+            if self.selected.len() == count {
+                self.selected.clear();
+            } else {
+                self.selected = self.eligible().map(|(i, _)| i).collect();
+            }
+        } else {
+            let index = self
+                .eligible()
+                .nth(row - usize::from(count > 1))
+                .map(|(i, _)| i);
+            if let Some(i) = index
+                && !self.selected.remove(&i)
+            {
+                self.selected.insert(i);
+            }
+        }
+        if self.operation == Operation::Initialize && previous != self.selected.first().copied() {
+            self.url
+                .update(cx, |field, cx| field.set_text(String::new(), cx));
+        }
     }
 
     fn ready(&self, cx: &App) -> bool {
@@ -217,6 +245,8 @@ impl DesktopView {
                 snapshot,
                 operation,
                 selected: selected.into_iter().collect(),
+                cursor: None,
+                scroll: gpui::ScrollHandle::new(),
                 update: false,
                 url: url.clone(),
                 path,
@@ -323,35 +353,65 @@ impl DesktopView {
             }
         } else {
             let count = form.eligible().count();
-            let mut list = div().flex().flex_col().gap(px(4.));
+            let mut list = div()
+                .id("module-list")
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .max_h((height * 0.4).max(px(100.)))
+                .overflow_y_scroll()
+                .track_scroll(&form.scroll)
+                .tab_index(0)
+                .key_context("RowList RowCheck")
+                .on_action(
+                    cx.listener(move |view, key: &super::list_keys::Move, _, cx| {
+                        let Some(Overlay::Dialog(Dialog::Submodule(form))) = &mut view.overlay
+                        else {
+                            return;
+                        };
+                        let page = super::list_keys::scroll_page(&form.scroll);
+                        if let Some(i) =
+                            key.target(form.cursor, count + usize::from(count > 1), page)
+                        {
+                            form.cursor = Some(i);
+                            form.scroll.scroll_to_item(i);
+                            if *key == super::list_keys::Move::Toggle {
+                                form.toggle_row(i, count, cx);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                );
             if count > 1 {
-                list = list.child(check(
-                    "all-modules",
-                    tr!(SUBMODULE_ALL),
-                    form.selected.len() == count,
-                    cx,
-                    move |f| {
-                        if f.selected.len() == count {
-                            f.selected.clear();
-                        } else {
-                            f.selected = f.eligible().map(|(i, _)| i).collect();
-                        }
-                    },
-                ));
+                list = list.child(
+                    check(
+                        "all-modules",
+                        tr!(SUBMODULE_ALL),
+                        form.selected.len() == count,
+                        cx,
+                        move |f, cx| f.toggle_row(0, count, cx),
+                    )
+                    .flex_shrink_0()
+                    .when(form.cursor == Some(0), |r| r.bg(rgb(theme().active))),
+                );
             }
-            for (i, module) in form.eligible() {
+            for (position, (i, module)) in form.eligible().enumerate() {
+                let index = position + usize::from(count > 1);
                 let selected = form.selected.contains(&i);
-                let mut row = div().flex().flex_col().gap(px(4.)).py(px(4.)).child(check(
-                    ("module", i),
-                    module.path.clone(),
-                    selected,
-                    cx,
-                    move |f| {
-                        if !f.selected.remove(&i) {
-                            f.selected.insert(i);
-                        }
-                    },
-                ));
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .when(form.cursor == Some(index), |r| r.bg(rgb(theme().active)))
+                    .gap(px(4.))
+                    .py(px(4.))
+                    .child(check(
+                        ("module", i),
+                        module.path.clone(),
+                        selected,
+                        cx,
+                        move |f, cx| f.toggle_row(index, count, cx),
+                    ));
                 let state = module.state_label();
                 let details = format!("{} · {} · {}", state, &module.oid[..8], module.url);
                 row = row.child(
@@ -383,13 +443,16 @@ impl DesktopView {
                 form.operation,
                 Operation::Initialize | Operation::Synchronize
             ) {
-                body = body.child(check(
-                    "module-update",
-                    tr!(SUBMODULE_UPDATE),
-                    form.update,
-                    cx,
-                    |f| f.update = !f.update,
-                ));
+                body = body.child(
+                    check(
+                        "module-update",
+                        tr!(SUBMODULE_UPDATE),
+                        form.update,
+                        cx,
+                        |f, _| f.update = !f.update,
+                    )
+                    .tab_index(0),
+                );
             }
         }
         if dirty {
@@ -431,8 +494,8 @@ fn check(
     label: impl Into<SharedString>,
     on: bool,
     cx: &mut Context<DesktopView>,
-    toggle: impl Fn(&mut Form) + 'static,
-) -> impl IntoElement {
+    toggle: impl Fn(&mut Form, &mut Context<DesktopView>) + 'static,
+) -> gpui::Stateful<Div> {
     let label = label.into();
     div()
         .id(id)
@@ -443,7 +506,6 @@ fn check(
         } else {
             gpui::Toggled::False
         })
-        .tab_index(0)
         .cursor_pointer()
         .flex()
         .items_center()
@@ -453,14 +515,7 @@ fn check(
         .child(elide(label))
         .on_click(cx.listener(move |view, _, _, cx| {
             if let Some(Overlay::Dialog(Dialog::Submodule(form))) = &mut view.overlay {
-                let previous = form.selected.first().copied();
-                toggle(form);
-                if form.operation == Operation::Initialize
-                    && previous != form.selected.first().copied()
-                {
-                    form.url
-                        .update(cx, |field, cx| field.set_text(String::new(), cx));
-                }
+                toggle(form, cx);
                 cx.notify();
             }
         }))

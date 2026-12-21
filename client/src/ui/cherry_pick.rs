@@ -2,6 +2,7 @@ use githalo::tr;
 use githalo::tr_format;
 use std::sync::Arc;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::cherry_pick::{CherryPickOptions, CherryPickPreview, CherryPickStatus};
 use githalo::workspace::{Action, CherryPickAction, CommitRefKind, Panel, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
@@ -801,7 +802,8 @@ impl DesktopView {
                                     theme().error,
                                 ))
                             })
-                    })),
+                    }))
+                    .keyboard_scroll(),
             )
             .child(
                 div()
@@ -972,7 +974,8 @@ impl DesktopView {
                                     theme().error,
                                 ))
                             })
-                    })),
+                    }))
+                    .keyboard_scroll(),
             )
             .child(
                 div()
@@ -1658,7 +1661,8 @@ impl DesktopView {
                                         .text_color(rgb(theme().subtle))
                                         .child(tr!(CHERRY_PICK_DIALOG_NO_FILES_CHANGED_COMMIT)),
                                 )
-                            }),
+                            })
+                            .keyboard_scroll(),
                     ),
             )
             .child(

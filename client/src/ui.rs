@@ -60,6 +60,7 @@ mod index_editor;
 mod lfs;
 #[cfg(target_os = "linux")]
 mod linux_window;
+mod list_keys;
 mod local;
 mod markdown_preview;
 mod navigation;
@@ -297,6 +298,7 @@ pub fn bind_keys(cx: &mut App) {
     edit_menu::bind_keys(cx);
     app_menu::bind_keys(cx);
     cx.bind_keys(main_bindings());
+    cx.bind_keys(list_keys::bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
     app_menu::set_menus(cx, app_menu::AppMenuState::default());
     workflow::bind_keys(cx);
@@ -364,7 +366,11 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new(primary_keystroke!("enter"), Confirm, Some("RepositoryNote")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
         KeyBinding::new("enter", Confirm, Some("InvestigateDialog > TextField")),
-        KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
+        KeyBinding::new(
+            "enter",
+            Confirm,
+            Some("ToolbarPicker > TextField || ToolbarPickerList"),
+        ),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
         KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),
         KeyBinding::new("enter", Confirm, Some("ProjectSearch > TextField")),
@@ -455,6 +461,7 @@ pub struct DesktopView {
     focus: FocusHandle,
     overlay_focus: FocusHandle,
     log_focus: FocusHandle,
+    board_focus: FocusHandle,
     search: Entity<TextField>,
     files_search: Entity<TextField>,
     other_history: history::InactiveHistory,
@@ -543,6 +550,7 @@ pub struct DesktopView {
     pub(super) stash_sub_tab: StashSubTab,
     pub(super) compare_base: Option<(WorktreeId, String)>,
     settings_section: admin::SettingsSection,
+    settings_scroll: gpui::ScrollHandle,
     diagnostics_ui: admin::DiagnosticsUi,
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
@@ -957,7 +965,8 @@ impl DesktopView {
             workspace,
             focus,
             overlay_focus: cx.focus_handle(),
-            log_focus: cx.focus_handle(),
+            log_focus: cx.focus_handle().tab_stop(true),
+            board_focus: cx.focus_handle().tab_stop(true),
             search,
             files_search,
             other_history: Default::default(),
@@ -1016,8 +1025,8 @@ impl DesktopView {
                 .map(|height| px(f32::from(height))),
             working_journal_drag: None,
             working_journal_collapsed: prefs.working_journal_collapsed,
-            working_focus: cx.focus_handle(),
-            history_file_focus: cx.focus_handle(),
+            working_focus: cx.focus_handle().tab_stop(true),
+            history_file_focus: cx.focus_handle().tab_stop(true),
             commit_message_focus: cx.focus_handle(),
             file_positions: Default::default(),
             index_windows: Vec::new(),
@@ -1048,6 +1057,7 @@ impl DesktopView {
             stash_sub_tab: StashSubTab::Stash,
             compare_base: None,
             settings_section: admin::SettingsSection::Appearance,
+            settings_scroll: gpui::ScrollHandle::new(),
             diagnostics_ui: admin::DiagnosticsUi::new(cx),
             language_pref: prefs.language,
             theme_pref: prefs.theme,

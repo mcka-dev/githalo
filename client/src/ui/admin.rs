@@ -1,5 +1,7 @@
 mod shortcuts;
 
+use crate::ui::list_keys::RowKeys;
+use crate::ui::list_keys::ScrollKeys;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -69,6 +71,7 @@ pub(super) enum SettingsSection {
 
 pub(super) struct DiagnosticsUi {
     focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
     selected: BTreeSet<Metric>,
     anchor: Option<Metric>,
 }
@@ -76,7 +79,8 @@ pub(super) struct DiagnosticsUi {
 impl DiagnosticsUi {
     pub(super) fn new(cx: &Context<DesktopView>) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
+            scroll: gpui::ScrollHandle::new(),
             selected: BTreeSet::new(),
             anchor: None,
         }
@@ -523,6 +527,15 @@ pub(super) struct CompareRevisionsDialog {
     pub(super) files_scroll: UniformListScrollHandle,
     pub(super) diff_scroll: UniformListScrollHandle,
     diff_cache: Rc<RefCell<CompareDiffLinesCache>>,
+}
+
+impl CompareRevisionsDialog {
+    fn matches(&self, target: &WorktreeTarget, from: &str, to: &str, working_tree: bool) -> bool {
+        target == &self.target
+            && from == self.from_oid
+            && to == self.to_oid
+            && working_tree == self.to_working_tree
+    }
 }
 
 pub(super) struct TagsDialog {
@@ -1409,6 +1422,7 @@ impl DesktopView {
                                 }),
                         )
                 }))
+                .keyboard_scroll()
                 .into_any_element(),
             Some(_) => empty(tr!(SETTINGS_NO_REMOTES_CONFIGURED)).into_any_element(),
             None if state.remotes_loading => {
@@ -1555,7 +1569,10 @@ impl DesktopView {
             return;
         };
         let filter_input = cx.new(|cx| {
-            TextField::search(msg::SETTINGS_FILTER_AUTHOR_HASH_CODE_OR_LINE_JUMP_ACTION, cx)
+            TextField::search(
+                msg::SETTINGS_FILTER_AUTHOR_HASH_CODE_OR_LINE_JUMP_ACTION,
+                cx,
+            )
         });
         cx.subscribe(&filter_input, |v, _, _: &text_field::Changed, cx| {
             if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
@@ -1873,6 +1890,8 @@ impl DesktopView {
                         .into_any_element()
                 } else {
                     let list_cache = view_cache.clone();
+                    let key_filtered = filtered_blame.clone();
+                    let key_cache = view_cache.clone();
                     let list_filtered = filtered_blame;
                     let list_selected = selected_oid.clone();
                     let blame_target = dialog.target.clone();
@@ -1946,7 +1965,7 @@ impl DesktopView {
                                     let row = list_cache.rows.get(raw_idx)?;
                                     let is_selected_commit =
                                         list_selected.as_deref() == Some(row.oid.as_str());
-                                    let is_jumped = jumped_idx == Some(raw_idx) || (filtering && current == visible_idx);
+                                    let is_jumped = if filtering || list_selected.is_some() { current == visible_idx } else { jumped_idx == Some(raw_idx) };
                                     let show_meta =
                                         !row.same_as_prev || is_filtering_blame || visible_idx == 0;
                                     let show_group_rule =
@@ -2112,7 +2131,8 @@ impl DesktopView {
                                                         Dialog::FileInspect(d),
                                                     )) = &mut view.overlay
                                                     {
-                                                        if d.selected_oid.as_deref()
+                                                        d.match_index = visible_idx;
+                                                    if d.selected_oid.as_deref()
                                                             == Some(click_oid.as_str())
                                                         {
                                                             d.selected_oid = None;
@@ -2209,6 +2229,14 @@ impl DesktopView {
                         },
                     )
                     .track_scroll(&dialog.blame_scroll)
+                    .row_keys(&dialog.blame_scroll, if filtering || selected_oid.is_some() { Some(current) } else { jumped_idx }, blame_visible, cx, move |v, i, _, cx| {
+                        if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
+                            let raw = key_filtered.as_ref().map_or(i, |indices| indices[i]);
+                            d.match_index = i;
+                            d.selected_oid = Some(key_cache.rows[raw].oid.clone());
+                            cx.notify();
+                        }
+                    })
                     .flex_1()
                     .min_h_0()
                     .w_full();
@@ -2243,6 +2271,8 @@ impl DesktopView {
                         .into_any_element()
                 } else {
                     let commits_arc = inspect.clone();
+                    let key_filtered = filtered_history.clone();
+                    let key_data = inspect.clone();
                     let list_filtered = filtered_history;
                     let list_selected = selected_oid.clone();
                     let file_path = dialog.path.clone();
@@ -2304,6 +2334,7 @@ impl DesktopView {
                                                         Dialog::FileInspect(d),
                                                     )) = &mut view.overlay
                                                     {
+                                                        d.match_index = visible_idx;
                                                         d.selected_oid = Some(sel_oid.clone());
                                                         cx.notify();
                                                     }
@@ -2430,6 +2461,14 @@ impl DesktopView {
                         },
                     )
                     .track_scroll(&dialog.history_scroll)
+                    .row_keys(&dialog.history_scroll, (filtering || selected_oid.is_some()).then_some(current), history_visible, cx, move |v, i, _, cx| {
+                        if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
+                            let raw = key_filtered.as_ref().map_or(i, |indices| indices[i]);
+                            d.match_index = i;
+                            d.selected_oid = Some(key_data.commits[raw].oid.clone());
+                            cx.notify();
+                        }
+                    })
                     .flex_1()
                     .min_h_0()
                     .w_full();
@@ -2768,6 +2807,41 @@ impl DesktopView {
             )
     }
 
+    fn select_compare_file(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::CompareRevisions(dialog))) = &self.overlay else {
+            return;
+        };
+        let Some(cmp) = self
+            .workspace
+            .repo_ops
+            .compare
+            .as_ref()
+            .filter(|c| dialog.matches(&c.target, &c.from_oid, &c.to_oid, c.to_working_tree))
+        else {
+            return;
+        };
+        let Some(file) = cmp.files.get(i).cloned() else {
+            return;
+        };
+        let target = cmp.target.clone();
+        let from_oid = cmp.from_oid.clone();
+        let action = if cmp.to_working_tree {
+            RepoOpAction::LoadCompareWorkingTreeDiff {
+                target,
+                from_oid,
+                file,
+            }
+        } else {
+            RepoOpAction::LoadCompareDiff {
+                target,
+                from_oid,
+                to_oid: cmp.to_oid.clone(),
+                file,
+            }
+        };
+        self.dispatch_repo_op(action, cx);
+    }
+
     pub(super) fn compare_revisions_dialog(
         &self,
         dialog: &CompareRevisionsDialog,
@@ -2775,12 +2849,10 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let state = &self.workspace.repo_ops;
-        let data = state.compare.as_ref().filter(|c| {
-            c.target == dialog.target
-                && c.from_oid == dialog.from_oid
-                && c.to_oid == dialog.to_oid
-                && c.to_working_tree == dialog.to_working_tree
-        });
+        let data = state
+            .compare
+            .as_ref()
+            .filter(|c| dialog.matches(&c.target, &c.from_oid, &c.to_oid, c.to_working_tree));
         let body_h = (viewport_height * 0.56).clamp(px(220.), px(480.));
         let from_short = dialog.from_label.clone().unwrap_or_else(|| {
             dialog
@@ -2836,10 +2908,6 @@ impl DesktopView {
                                     Some(b'R' | b'C') => theme().warning,
                                     _ => theme().link,
                                 };
-                                let click_target = target.clone();
-                                let click_from = from_oid.clone();
-                                let click_to = to_oid.clone();
-                                let click_file = file.clone();
                                 Some(
                                     div()
                                         .id(("compare-file", idx))
@@ -2866,37 +2934,26 @@ impl DesktopView {
                                                 .child(file.status.clone()),
                                         )
                                         .child(elide(file.path.display().to_string()).flex_1())
-                                        .on_click(window.listener_for(
-                                            &entity,
-                                            move |view, _, _, cx| {
-                                                if to_wt {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareWorkingTreeDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            to_oid: click_to.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
+                                        .on_click(
+                                            window.listener_for(&entity, move |view, _, _, cx| {
+                                                view.select_compare_file(idx, cx)
+                                            }),
+                                        )
                                         .into_any_element(),
                                 )
                             })
                             .collect()
                     })
                     .track_scroll(&dialog.files_scroll)
+                    .row_keys(
+                        &dialog.files_scroll,
+                        data.files
+                            .iter()
+                            .position(|f| data.selected_file.as_ref() == Some(f)),
+                        file_count,
+                        cx,
+                        |v, i, _, cx| v.select_compare_file(i, cx),
+                    )
                     .size_full()
                     .into_any_element()
                 };
@@ -2998,6 +3055,7 @@ impl DesktopView {
                                 .collect()
                         })
                         .track_scroll(&dialog.diff_scroll)
+                        .scroll_keys(&dialog.diff_scroll)
                         .size_full()
                         .into_any_element()
                     }
@@ -3404,6 +3462,13 @@ impl DesktopView {
                         .collect()
                 })
                 .track_scroll(&dialog.scroll)
+                .row_keys(&dialog.scroll, list.iter().position(|tag| Some(&tag.name) == dialog.highlight_tag.as_ref()), count, cx, |v, i, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::Tags(d))) = &mut v.overlay
+                        && let Some((_, tags)) = &v.workspace.repo_ops.tags {
+                        d.highlight_tag = tags.get(i).map(|tag| tag.name.clone());
+                        cx.notify();
+                    }
+                })
                 .h(list_h)
                 .w_full()
                 .into_any_element()
@@ -4937,6 +5002,26 @@ impl DesktopView {
         }
     }
 
+    fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = section;
+        if section == SettingsSection::CodeAndDiff {
+            self.ensure_monospace_fonts_cached(window);
+        }
+        if (section == SettingsSection::General
+            || cfg!(windows) && section == SettingsSection::Updates)
+            && self.git_probe_cache.is_none()
+            && !self.git_probing
+        {
+            self.refresh_global_git_probe(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
         let active_section = self.settings_section;
         let proxy_applying =
@@ -4980,6 +5065,7 @@ impl DesktopView {
             ),
         ];
 
+        let sections = nav_items.each_ref().map(|(section, _, _)| *section);
         let (page_title, page_subtitle) = match active_section {
             SettingsSection::Appearance => (
                 tr!(SETTINGS_APPEARANCE_LANGUAGE),
@@ -5065,6 +5151,19 @@ impl DesktopView {
             .child(
                 div()
                     .id("settings-sections")
+                    .track_scroll(&self.settings_scroll)
+                    .tab_index(0)
+                    .key_context("RowList")
+                    .on_action(cx.listener(
+                        move |view, key: &super::list_keys::Move, window, cx| {
+                            let current = sections.iter().position(|&s| s == view.settings_section);
+                            let page = super::list_keys::scroll_page(&view.settings_scroll);
+                            if let Some(i) = key.target(current, sections.len(), page) {
+                                view.settings_scroll.scroll_to_item(i);
+                                view.select_settings_section(sections[i], window, cx);
+                            }
+                        },
+                    ))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -5082,7 +5181,6 @@ impl DesktopView {
                                 .role(Role::Tab)
                                 .aria_label(label)
                                 .aria_selected(selected)
-                                .tab_index(0)
                                 .relative()
                                 .h(px(32.))
                                 .px(px(10.))
@@ -5115,18 +5213,7 @@ impl DesktopView {
                                 ))
                                 .child(elide(label))
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.settings_section = section;
-                                    if section == SettingsSection::CodeAndDiff {
-                                        view.ensure_monospace_fonts_cached(window);
-                                    }
-                                    if (section == SettingsSection::General
-                                        || cfg!(windows) && section == SettingsSection::Updates)
-                                        && view.git_probe_cache.is_none()
-                                        && !view.git_probing
-                                    {
-                                        view.refresh_global_git_probe(cx);
-                                    }
-                                    cx.notify();
+                                    view.select_settings_section(section, window, cx);
                                 }))
                         },
                     )),
@@ -5172,7 +5259,13 @@ impl DesktopView {
             SettingsSection::NetworkProxy => self.settings_proxy_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
-            SettingsSection::Shortcuts => self.settings_shortcuts_pane(cx).into_any_element(),
+            SettingsSection::Shortcuts => div()
+                .id("settings-shortcut-rows")
+                .h_full()
+                .overflow_y_scroll()
+                .child(self.settings_shortcuts_pane(cx))
+                .keyboard_scroll()
+                .into_any_element(),
             SettingsSection::Diagnostics => self.settings_diagnostics_pane(cx).into_any_element(),
         };
 
@@ -5993,7 +6086,7 @@ impl DesktopView {
                                                         );
                                                     }))
                                                 },
-                                            )),
+                                            )).keyboard_scroll(),
                                     ),
                             ),
                     ),
@@ -6969,6 +7062,7 @@ impl DesktopView {
                         }),
                     )
                     .track_scroll(&self.repo_proxy_scroll)
+                    .scroll_keys(&self.repo_proxy_scroll)
                     .h(px(PROXY_OVERRIDE_ROW_HEIGHT * count.min(5) as f32))
                     .w_full(),
                 )
@@ -7324,12 +7418,14 @@ impl DesktopView {
             .any(|(metric, _)| self.diagnostics_ui.selected.contains(metric));
         let copy_rows = rows.clone();
         let keyboard_rows = rows.clone();
+        let nav_rows = rows.clone();
         let select_all_rows = rows.clone();
         div()
+            .h_full()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(settings_card().child(settings_toggle_row(
+            .child(settings_card().flex_shrink_0().child(settings_toggle_row(
                 "performance-record",
                 tr!(PERFORMANCE_RECORD),
                 tr!(PERFORMANCE_HINT),
@@ -7379,11 +7475,28 @@ impl DesktopView {
             .child(
                 settings_card()
                     .id("performance-table")
+                    .min_h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.diagnostics_ui.scroll)
                     .role(Role::Table)
                     .aria_label(tr!(PERFORMANCE_SUMMARY))
                     .track_focus(&self.diagnostics_ui.focus)
                     .tab_index(0)
-                    .key_context("DiagnosticsTable")
+                    .key_context("DiagnosticsTable RowList")
+                    .on_action(
+                        cx.listener(move |view, key: &super::list_keys::Move, _, cx| {
+                            let ui = &mut view.diagnostics_ui;
+                            let current = nav_rows
+                                .iter()
+                                .position(|(metric, _)| Some(*metric) == ui.anchor);
+                            let page = super::list_keys::scroll_page(&ui.scroll);
+                            if let Some(i) = key.target(current, nav_rows.len(), page) {
+                                ui.scroll.scroll_to_item(if i == 0 { 0 } else { i + 1 });
+                                ui.select(&nav_rows, nav_rows[i].0, false, false);
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .focus_visible(|table| table.border_color(rgb(theme().accent_border)))
                     .on_action(cx.listener(move |view, _: &CopyDiagnosticsRows, _, cx| {
                         view.diagnostics_ui.copy_rows(&keyboard_rows, cx);
@@ -7482,6 +7595,7 @@ fn diagnostics_values(metric: Metric, stats: Stats) -> [SharedString; 5] {
 
 fn diagnostics_row([operation, calls, last, mean, peak]: [SharedString; 5]) -> Div {
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .px(px(12.))

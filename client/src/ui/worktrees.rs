@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::git;
 use githalo::repo_admin::{
     LinkedWorktreeInfo, WorktreeMetrics, WorktreeOpState, WorktreeSyncStrategy,
@@ -42,6 +43,7 @@ pub(super) struct WorktreesUi {
     scroll: UniformListScrollHandle,
     filter_input: Entity<TextField>,
     match_index: usize,
+    keyboard_index: Option<(u64, usize)>,
 }
 
 impl WorktreesUi {
@@ -50,6 +52,7 @@ impl WorktreesUi {
             cx.new(|cx| TextField::search(msg::WORKTREE_FILTER_BRANCH_OR_FOLDER_ACTION, cx));
         cx.subscribe(&filter_input, |view, _, _: &text_field::Changed, cx| {
             view.worktrees_ui.match_index = 0;
+            view.worktrees_ui.keyboard_index = None;
             view.worktrees_ui
                 .scroll
                 .scroll_to_item(0, ScrollStrategy::Top);
@@ -62,6 +65,7 @@ impl WorktreesUi {
             scroll: UniformListScrollHandle::new(),
             filter_input,
             match_index: 0,
+            keyboard_index: None,
         }
     }
 }
@@ -101,6 +105,7 @@ impl DesktopView {
     pub(super) fn sync_worktrees_view(&mut self, cx: &mut Context<Self>) {
         if self.worktrees_ui.owner_id != self.workspace.selected {
             self.worktrees_ui.owner_id = self.workspace.selected;
+            self.worktrees_ui.keyboard_index = None;
             self.worktrees_ui.scroll = UniformListScrollHandle::new();
             self.worktrees_ui.filter_input.update(cx, TextField::reset);
         }
@@ -183,7 +188,22 @@ impl DesktopView {
 
         let list_view: AnyElement = match worktrees {
             Some(_) if !filtered.is_empty() => {
-                let items = filtered;
+                let items = filtered.clone();
+                let keyboard = self
+                    .worktrees_ui
+                    .keyboard_index
+                    .and_then(|(v, i)| (v == version && i < filtered.len()).then_some(i));
+                let cursor = keyboard.or_else(|| {
+                    if searching {
+                        Some(match_index)
+                    } else {
+                        filtered.iter().position(|&i| {
+                            worktrees
+                                .and_then(|rows| rows.get(i))
+                                .is_some_and(|wt| active_root.as_ref() == Some(&wt.path))
+                        })
+                    }
+                });
                 let count = items.len();
 
                 let active_path = active_root.clone();
@@ -207,7 +227,8 @@ impl DesktopView {
                                     WorktreeRowState {
                                         active: active_path.as_deref() == Some(wt.path.as_path()),
                                         writable,
-                                        matched: searching && idx == match_index,
+                                        matched: keyboard
+                                            .map_or(searching && idx == match_index, |i| idx == i),
                                     },
                                     &main_branch,
                                     cx,
@@ -217,6 +238,36 @@ impl DesktopView {
                     }),
                 )
                 .track_scroll(&self.worktrees_ui.scroll)
+                .tab_index(0)
+                .key_context("RowList RowOpen")
+                .on_action(cx.listener(move |v, key: &super::list_keys::Move, w, cx| {
+                    let state = &v.workspace.repo_ops;
+                    if state.worktrees_version != version {
+                        return;
+                    }
+                    let ui = &mut v.worktrees_ui;
+                    if let Some(i) = key.reveal(
+                        &ui.scroll,
+                        ui.keyboard_index
+                            .and_then(|(v, i)| (v == version).then_some(i))
+                            .or(cursor),
+                        count,
+                    ) {
+                        ui.match_index = i;
+                        ui.keyboard_index = Some((version, i));
+                        if *key == super::list_keys::Move::Open
+                            && let Some(wt) = state
+                                .worktrees
+                                .as_ref()
+                                .and_then(|(_, rows)| rows.get(filtered[i]))
+                            && !wt.bare
+                            && wt.prunable.is_none()
+                        {
+                            v.select_linked_worktree(Some(wt.path.clone()), false, w, cx);
+                        }
+                        cx.notify();
+                    }
+                }))
                 .flex_1()
                 .min_h_0()
                 .px(px(6.))
@@ -431,6 +482,7 @@ impl DesktopView {
                                     forward,
                                 ) {
                                     ui.match_index = i;
+                                    ui.keyboard_index = Some((ui.rows.borrow().version, i));
                                     ui.scroll.scroll_to_item(i, ScrollStrategy::Center);
                                     cx.notify();
                                 }
@@ -1561,7 +1613,8 @@ impl DesktopView {
                                                     .text_color(rgb(theme().subtle))
                                                     .child(c.author.clone()),
                                             )
-                                    })),
+                                    }))
+                                    .keyboard_scroll(),
                             ),
                     );
 
@@ -1907,8 +1960,7 @@ fn render_worktree_row(
         .group("wt-row")
         .role(Role::ListItem)
         .aria_label(format!("{branch_label} · {dir_name}"))
-        .aria_selected(is_active)
-        .tab_index(0)
+        .aria_selected(is_active || matched)
         .relative()
         .h(px(58.))
         .px(px(8.))
@@ -1972,6 +2024,8 @@ fn render_worktree_row(
         let click_path = wt_for_click.path.clone();
         card = card.on_click(
             cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                view.worktrees_ui.keyboard_index =
+                    Some((view.workspace.repo_ops.worktrees_version, idx));
                 let open_commit = event.click_count() >= 2 && click_has_dirty;
                 view.select_linked_worktree(Some(click_path.clone()), open_commit, window, cx);
             }),

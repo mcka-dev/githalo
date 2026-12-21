@@ -211,6 +211,36 @@ impl DesktopView {
                 .is_some_and(|active| Arc::ptr_eq(active, rows))
     }
 
+    pub(super) fn move_search_rows(
+        &mut self,
+        key: &super::list_keys::Move,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::{Move, page};
+        if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
+            return;
+        }
+        if *key == Move::Open {
+            self.open_search_hit(window, cx);
+            return;
+        }
+        let Some(rows) = self.workspace.file_search.results() else {
+            return;
+        };
+        let scroll = &self.file_search_ui.scroll;
+        let current = self.workspace.file_search.cursor();
+        let pos = (current < rows.len()).then(|| rows.hit_row(current));
+        if let Some(i) = key.selectable(pos, rows.row_count(), page(scroll), |i| {
+            matches!(rows.row(i), Some(FileRow::Hit(_)))
+        }) && let Some(FileRow::Hit(index)) = rows.row(i)
+        {
+            scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            self.workspace.file_search.select(index);
+            cx.notify();
+        }
+    }
+
     pub(super) fn step_file_search(&mut self, down: bool, cx: &mut Context<Self>) {
         if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
             return;
@@ -504,6 +534,9 @@ impl DesktopView {
                 },
             )
             .track_scroll(&ui.scroll)
+            .tab_index(0)
+            .key_context("RowList RowOpen")
+            .on_action(cx.listener(Self::move_search_rows))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -669,10 +702,6 @@ impl DesktopView {
                         if event.click_count() >= 2 {
                             view.open_search_hit(window, cx)
                         } else {
-                            view.file_viewer_ui
-                                .tree_filter
-                                .focus_handle(cx)
-                                .focus(window, cx);
                             cx.notify();
                         }
                     },

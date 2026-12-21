@@ -425,6 +425,8 @@ pub(super) struct Inspector {
     scroll: UniformListScrollHandle,
     log_scroll: UniformListScrollHandle,
     log_file_scroll: UniformListScrollHandle,
+    log_refs_scroll: UniformListScrollHandle,
+    log_ref_cursor: Option<usize>,
     message: String,
     pending: Option<gpui::Task<()>>,
 }
@@ -499,6 +501,8 @@ impl Inspector {
             scroll: UniformListScrollHandle::new(),
             log_scroll: UniformListScrollHandle::new(),
             log_file_scroll: UniformListScrollHandle::new(),
+            log_refs_scroll: UniformListScrollHandle::new(),
+            log_ref_cursor: None,
             message: tr!(LOG_NO_COMMITS_YET_REPOSITORY).into(),
             pending: None,
         }
@@ -1166,16 +1170,16 @@ impl Inspector {
         });
     }
 
-    fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn move_file(&mut self, key: super::list_keys::Move, cx: &mut Context<Self>) {
         let Some(log) = self.log.as_ref() else { return };
-        let next = match log.file {
-            Some(i) if forward => i + 1,
-            Some(i) => i.saturating_sub(1),
-            None => 0,
+        let Some(next) = key.reveal(&self.log_file_scroll, log.file, log.files().len()) else {
+            return;
         };
         if log.file != Some(next) {
             self.results.in_history = false;
             self.select_file(next, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -1519,16 +1523,18 @@ impl Inspector {
                             .key_context(if self.menu.is_some() {
                                 "InspectorFiles MenuOpen"
                             } else {
-                                "InspectorFiles"
+                                "InspectorFiles RowEdges"
                             })
                             .track_focus(&self.log_file_focus)
-                            .on_action(
-                                cx.listener(|v, _: &workflow::NextFile, _, cx| {
-                                    v.step_file(true, cx)
-                                }),
-                            )
+                            .tab_index(0)
+                            .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
+                                v.move_file(*key, cx)
+                            }))
+                            .on_action(cx.listener(|v, _: &workflow::NextFile, _, cx| {
+                                v.move_file(super::list_keys::Move::Down, cx)
+                            }))
                             .on_action(cx.listener(|v, _: &workflow::PreviousFile, _, cx| {
-                                v.step_file(false, cx)
+                                v.move_file(super::list_keys::Move::Up, cx)
                             }))
                             .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
                                 let Some(index) = v.log.as_ref().and_then(|l| l.file) else {
@@ -1694,13 +1700,16 @@ impl Render for Inspector {
                 && self.menu.is_none()
                 && self.popup.is_none()
             {
-                "Inspector DiffList"
+                "Inspector DiffList RowLines"
             } else {
                 "Inspector"
             })
             .track_focus(&self.focus)
             .when(!log && self.focus.is_focused(window), |root| {
-                root.on_action(cx.listener(|v, _: &ListPageUp, w, _| {
+                root.on_action(
+                    cx.listener(|v, key: &super::list_keys::Move, w, _| key.scroll(&v.scroll, w)),
+                )
+                .on_action(cx.listener(|v, _: &ListPageUp, w, _| {
                     history::scroll_diff_page(&v.scroll, false, w)
                 }))
                 .on_action(cx.listener(|v, _: &ListPageDown, w, _| {

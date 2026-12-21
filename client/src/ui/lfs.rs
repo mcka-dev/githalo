@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::list_keys::RowKeys;
 use githalo::branch_ops::lfs::{self, Operation, Options, Preview};
 use std::{path::Path, sync::Arc};
 
@@ -9,6 +10,7 @@ pub(super) struct Status {
 }
 
 pub(super) struct Form {
+    files_scroll: gpui::UniformListScrollHandle,
     operation: Operation,
     target: WorktreeTarget,
     preview: Option<Result<Arc<Preview>, String>>,
@@ -183,6 +185,7 @@ impl DesktopView {
         let subscription = cx.observe(&pattern, |_, _, cx| cx.notify());
         self.open_confirmation(
             Dialog::Lfs(Box::new(Form {
+                files_scroll: gpui::UniformListScrollHandle::new(),
                 operation,
                 target: target.clone(),
                 preview: None,
@@ -340,6 +343,8 @@ impl DesktopView {
                                 })
                                 .collect()
                         })
+                        .track_scroll(&form.files_scroll)
+                        .scroll_keys(&form.files_scroll)
                         .h(rems(1.5 * count.min(6) as f32))
                         .flex_shrink_0()
                         .w_full(),

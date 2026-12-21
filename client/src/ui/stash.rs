@@ -1,3 +1,4 @@
+use super::list_keys::RowKeys;
 use githalo::i18n::msg;
 use githalo::tr;
 use std::ops::Range;
@@ -441,6 +442,7 @@ impl DesktopView {
     }
 
     fn stash_entries(&self, snapshot: &Arc<StashSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+        let keyboard = snapshot.clone();
         let snapshot = snapshot.clone();
         div()
             .id("stash-entry-list")
@@ -463,7 +465,29 @@ impl DesktopView {
                 .min_h_0()
                 .px(px(6.))
                 .py(px(4.))
-                .track_scroll(&self.stash_ui.entries_scroll),
+                .track_scroll(&self.stash_ui.entries_scroll)
+                .row_keys(
+                    &self.stash_ui.entries_scroll,
+                    keyboard
+                        .entries()
+                        .iter()
+                        .position(|e| self.workspace.stashes.selected.as_ref() == Some(e)),
+                    keyboard.entries().len(),
+                    cx,
+                    move |v, i, _, cx| {
+                        v.dispatch_stash(
+                            StashAction::SelectEntry {
+                                snapshot: keyboard.clone(),
+                                entry: keyboard.entries()[i].clone(),
+                            },
+                            cx,
+                        );
+                        if v.workspace.stashes.selected.as_ref() == Some(&keyboard.entries()[i]) {
+                            v.task_workspace_active = true;
+                            v.preview_first_task_file();
+                        }
+                    },
+                ),
             )
             .into_any_element()
     }
@@ -490,7 +514,6 @@ impl DesktopView {
             .role(Role::ListItem)
             .aria_label(format!("{selector} {message}"))
             .aria_selected(selected)
-            .tab_index(0)
             .w_full()
             .min_w_0()
             .h(px(43.))
@@ -507,7 +530,6 @@ impl DesktopView {
                     theme().hover
                 }))
             })
-            .focus_visible(|row| row.bg(rgb(theme().active)))
             .child(elide(clean_title).font_weight(FontWeight::MEDIUM))
             .child(
                 elide(format!("{selector}  ·  {time}"))
@@ -1051,7 +1073,24 @@ impl DesktopView {
                 .min_h_0()
                 .px(px(6.))
                 .py(px(4.))
-                .track_scroll(&self.stash_ui.files_scroll),
+                .track_scroll(&self.stash_ui.files_scroll)
+                .row_keys(
+                    &self.stash_ui.files_scroll,
+                    self.stash_ui
+                        .files
+                        .iter()
+                        .position(|f| self.stash_ui.file.as_ref() == Some(f)),
+                    self.stash_ui.files.len(),
+                    cx,
+                    |v, i, _, cx| {
+                        if !v.stash_ui.holding
+                            && let Some(entry) = v.workspace.stashes.selected.clone()
+                            && let Some(file) = v.stash_ui.files.get(i).cloned()
+                        {
+                            v.dispatch_stash(StashAction::SelectFile { entry, file }, cx);
+                        }
+                    },
+                ),
             )
             .into_any_element()
     }
@@ -1074,7 +1113,6 @@ impl DesktopView {
             .aria_label(format!("{part} {path}"))
             .aria_description(file.change.status.clone())
             .aria_selected(selected)
-            .tab_index(0)
             .w_full()
             .min_w_0()
             .h(px(25.))
@@ -1091,7 +1129,6 @@ impl DesktopView {
                     theme().hover
                 }))
             })
-            .focus_visible(|row| row.bg(rgb(theme().active)))
             .child(icon(Icon::File, theme().muted))
             .child(elide(path).flex_1())
             .child(

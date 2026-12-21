@@ -256,6 +256,7 @@ impl DesktopView {
         };
         let count = rows.len();
         let selected = picker.selected.min(count.saturating_sub(1));
+        let grouped = !repositories && query.is_empty();
         let command = rows.get(selected).map(PickerRow::command);
         let scope = self.workspace.selected;
         let rem = window.rem_size();
@@ -289,7 +290,25 @@ impl DesktopView {
             } else {
                 tr!(TOOLBAR_MORE_ACTIONS)
             })
-            .key_context("ToolbarPicker")
+            .key_context("ToolbarPicker RowPages")
+            .on_action(cx.listener(move |v, key: &super::list_keys::Move, _, cx| {
+                if let Some(Overlay::Toolbar(p)) = &mut v.overlay
+                    && !p.input.read(cx).is_composing()
+                    && let Some(i) = key.target(
+                        Some(p.selected),
+                        count,
+                        if grouped {
+                            count
+                        } else {
+                            super::list_keys::page(&p.scroll)
+                        },
+                    )
+                {
+                    p.selected = i;
+                    p.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+            }))
             .track_focus(&self.overlay_focus)
             .tab_group()
             .occlude()
@@ -354,9 +373,11 @@ impl DesktopView {
                 }),
         );
 
-        if !repositories && query.is_empty() {
+        if grouped {
             let mut menu = div()
                 .id("toolbar-action-groups")
+                .tab_index(0)
+                .key_context("ToolbarPickerList RowList")
                 .role(Role::Menu)
                 .aria_label(tr!(TOOLBAR_AVAILABLE_ACTIONS))
                 .flex()
@@ -420,6 +441,8 @@ impl DesktopView {
             panel = panel.child(
                 div()
                     .id("toolbar-listbox")
+                    .tab_index(0)
+                    .key_context("ToolbarPickerList RowList")
                     .role(if repositories {
                         Role::ListBox
                     } else {

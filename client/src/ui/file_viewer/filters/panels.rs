@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::list_keys::RowKeys;
 
 impl DesktopView {
     pub(super) fn filter_side(&self, f: &FileFilters, cx: &Context<Self>) -> Div {
@@ -444,21 +445,41 @@ impl DesktopView {
                                 .child((r.line + 1).to_string()),
                         )
                         .child(text)
-                        .on_click(window.listener_for(&view, move |v, _, window, cx| {
-                            if let Some(ed) = v.active_editor()
-                                && Arc::ptr_eq(&ed.read(cx).filters.rows, &source)
-                            {
-                                ed.update(cx, |ed, cx| {
-                                    ed.filter_jump(source[i].clone(), window, cx)
-                                });
-                                ed.focus_handle(cx).focus(window, cx);
-                                cx.notify();
-                            }
-                        }))
+                        .on_click(window.listener_for(
+                            &view,
+                            move |v, event: &gpui::ClickEvent, window, cx| {
+                                if let Some(ed) = v.active_editor()
+                                    && Arc::ptr_eq(&ed.read(cx).filters.rows, &source)
+                                {
+                                    ed.update(cx, |ed, cx| {
+                                        ed.filter_jump(source[i].clone(), window, cx)
+                                    });
+                                    if event.click_count() >= 2 {
+                                        ed.focus_handle(cx).focus(window, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            },
+                        ))
                 })
                 .collect::<Vec<_>>()
         })
         .track_scroll(&f.scroll)
+        .row_keys(
+            &f.scroll,
+            f.rows
+                .binary_search_by_key(&selected, |row| row.line + 1)
+                .ok(),
+            f.rows.len(),
+            cx,
+            |v, i, w, cx| {
+                if let Some(ed) = v.active_editor()
+                    && let Some(row) = ed.read(cx).filters.rows.get(i).cloned()
+                {
+                    ed.update(cx, |ed, cx| ed.filter_jump(row, w, cx));
+                }
+            },
+        )
         .flex_1()
         .min_w_0()
         .h_full();

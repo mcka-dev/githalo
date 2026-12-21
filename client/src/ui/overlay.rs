@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::branch_ops::BranchSnapshot;
 use githalo::history_ops::RevertStatus;
 use githalo::i18n::{GROUP_NAME, GROUP_NAME_REQUIRED};
@@ -3401,7 +3402,8 @@ impl DesktopView {
                             .id("ignore-file-list")
                             .max_h(px(240.))
                             .overflow_y_scroll()
-                            .children(paths.iter().map(|path| elide(path.display().to_string()))),
+                            .children(paths.iter().map(|path| elide(path.display().to_string())))
+                            .keyboard_scroll(),
                     )
                     .child(buttons.child(
                         text_button("confirm-ignore", tr!(COMMIT_ADD_GITIGNORE), true).on_click(

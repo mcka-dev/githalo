@@ -445,6 +445,45 @@ impl Inspector {
         }
     }
 
+    fn move_log_ref(
+        &mut self,
+        key: &crate::ui::list_keys::Move,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::list_keys::{self, Move};
+        let Some(log) = self.log.as_ref() else { return };
+        let name = |i: usize| match &log.refs[i] {
+            BranchTreeRow::Folder { .. } | BranchTreeRow::Section { .. } => None,
+            BranchTreeRow::Head { .. } => Some(Some("HEAD")),
+            BranchTreeRow::AllBranches { .. } => Some(None),
+            BranchTreeRow::LocalBranch { ref_str, .. }
+            | BranchTreeRow::RemoteBranch { ref_str, .. }
+            | BranchTreeRow::Tag { ref_str, .. } => Some(Some(ref_str.as_str())),
+        };
+        let count = log.refs.len();
+        let current = self
+            .log_ref_cursor
+            .filter(|&i| i < count && name(i).is_some())
+            .or_else(|| (0..count).find(|&i| name(i).is_some_and(|r| log.ref_selected(r))));
+        let Some(i) = key.selectable(
+            current,
+            count,
+            list_keys::page(&self.log_refs_scroll),
+            |i| name(i).is_some(),
+        ) else {
+            return;
+        };
+        self.log_ref_cursor = Some(i);
+        self.log_refs_scroll
+            .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
+        if matches!(key, Move::Open | Move::Toggle) {
+            let reference = name(i).flatten().map(str::to_owned);
+            self.set_ref(reference.as_deref(), *key == Move::Toggle, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn ref_panel(&self, log: &Log, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -507,28 +546,32 @@ impl Inspector {
                                     } => (full_name.clone(), Some(ref_str.as_str())),
                                 };
                                 let selected = log.ref_selected(name);
+                                let focused = v.log_ref_cursor == Some(i);
                                 let name = name.map(str::to_owned);
                                 row.id(("log-ref", i))
                                     .role(Role::ListItem)
                                     .aria_selected(selected)
                                     .when(selected, |s| s.bg(rgb(theme().active)))
                                     .selectable_button_feedback(selected)
+                                    .when(focused, |s| {
+                                        s.border_1().border_color(rgb(theme().brand))
+                                    })
                                     .when_some(name.clone(), |row, r| {
                                         row.child(
                                             div()
                                                 .id(("log-ref-toggle", i))
                                                 .py(px(4.))
                                                 .child(admin::checkbox_mark(selected))
-                                                .on_click(cx.listener(move |v, _, w, cx| {
+                                                .on_click(cx.listener(move |v, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    v.log_graph_focus.focus(w, cx);
+                                                    v.log_ref_cursor = Some(i);
                                                     v.set_ref(Some(&r), true, cx);
                                                 })),
                                         )
                                     })
                                     .child(elide(label).flex_1())
-                                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                                        v.log_graph_focus.focus(w, cx);
+                                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
+                                        v.log_ref_cursor = Some(i);
                                         let m = e.modifiers();
                                         v.set_ref(name.as_deref(), m.control || m.platform, cx);
                                     }))
@@ -537,6 +580,10 @@ impl Inspector {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.log_refs_scroll)
+                .tab_index(0)
+                .key_context("RowList RowOpen RowCheck")
+                .on_action(cx.listener(Self::move_log_ref))
                 .flex_1()
                 .min_h_0(),
             )

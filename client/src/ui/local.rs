@@ -1,5 +1,7 @@
 use super::commands::Command;
 use super::*;
+use crate::ui::list_keys::RowKeys;
+use crate::ui::list_keys::ScrollKeys;
 use githalo::inspection::Verdict;
 use githalo::{
     branch_ops::{
@@ -12,6 +14,9 @@ use githalo::{
 use std::{path::Path, sync::Arc};
 
 pub(super) struct LocalForm {
+    files_scroll: gpui::UniformListScrollHandle,
+    trace_cursor: Option<usize>,
+    trace_scroll: gpui::ScrollHandle,
     pub command: Command,
     target: WorktreeTarget,
     input: Entity<TextField>,
@@ -34,6 +39,34 @@ enum Kind {
 }
 
 impl DesktopView {
+    fn open_trace_row(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::Local(form))) = &self.overlay else {
+            return;
+        };
+        let Kind::Trace {
+            path,
+            results: Some(results),
+            ..
+        } = &form.kind
+        else {
+            return;
+        };
+        if self.active_worktree() == Some(&form.target)
+            && let Some(row) = results.get(i)
+        {
+            let oid = row.oid.clone();
+            self.open_blame_commit(
+                form.target.clone(),
+                &oid,
+                oid.get(..8).unwrap_or(&oid),
+                path.clone(),
+                false,
+                window,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn local_snapshot(&self) -> Option<&Arc<ChangesSnapshot>> {
         let d = &self.workspace.daily;
         d.changes.as_ref().filter(|s| {
@@ -134,6 +167,9 @@ impl DesktopView {
         let subscription = cx.observe(&input, |_, _, cx| cx.notify());
         self.open_confirmation(
             Dialog::Local(LocalForm {
+                files_scroll: gpui::UniformListScrollHandle::new(),
+                trace_cursor: None,
+                trace_scroll: gpui::ScrollHandle::new(),
                 command,
                 target,
                 input: input.clone(),
@@ -404,6 +440,8 @@ impl DesktopView {
                             .collect()
                     }),
                 )
+                .track_scroll(&form.files_scroll)
+                .scroll_keys(&form.files_scroll)
                 .h(px(24. * paths.len().min(10) as f32));
                 body = body.child(info).child(rows);
                 if form.command == Command::StashSelection {
@@ -449,32 +487,60 @@ impl DesktopView {
                     if results.is_empty() {
                         body = body.child(tr!(LOCAL_TRACE_EMPTY));
                     } else {
-                        body = body.child(list().children(results.iter().enumerate().map(
-                            |(i, r)| {
-                                let (repo, oid, path) =
-                                    (form.target.clone(), r.oid.clone(), path.clone());
-                                div()
-                                    .id(("trace", i))
-                                    .cursor_pointer()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .hover(|s| s.bg(rgb(theme().border)))
-                                    .child(format!("{}  {}", &oid[..8], r.summary))
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        if v.active_worktree() == Some(&repo) {
-                                            v.open_blame_commit(
-                                                repo.clone(),
-                                                &oid,
-                                                &oid[..8],
-                                                path.clone(),
-                                                false,
-                                                w,
-                                                cx,
-                                            );
+                        body = body.child(
+                            list()
+                                .track_scroll(&form.trace_scroll)
+                                .tab_index(0)
+                                .key_context("RowList RowOpen")
+                                .on_action(cx.listener(
+                                    |view, key: &super::list_keys::Move, window, cx| {
+                                        let Some(Overlay::Dialog(Dialog::Local(form))) =
+                                            &mut view.overlay
+                                        else {
+                                            return;
+                                        };
+                                        let Kind::Trace {
+                                            results: Some(results),
+                                            ..
+                                        } = &form.kind
+                                        else {
+                                            return;
+                                        };
+                                        let page =
+                                            super::list_keys::scroll_page(&form.trace_scroll);
+                                        let Some(i) =
+                                            key.target(form.trace_cursor, results.len(), page)
+                                        else {
+                                            return;
+                                        };
+                                        form.trace_cursor = Some(i);
+                                        form.trace_scroll.scroll_to_item(i);
+                                        cx.notify();
+                                        if *key == super::list_keys::Move::Open {
+                                            view.open_trace_row(i, window, cx);
                                         }
-                                    }))
-                            },
-                        )));
+                                    },
+                                ))
+                                .children(results.iter().enumerate().map(|(i, r)| {
+                                    div()
+                                        .id(("trace", i))
+                                        .when(form.trace_cursor == Some(i), |r| {
+                                            r.bg(rgb(theme().active))
+                                        })
+                                        .cursor_pointer()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .hover(|s| s.bg(rgb(theme().border)))
+                                        .child(format!(
+                                            "{}  {}",
+                                            r.oid.get(..8).unwrap_or(&r.oid),
+                                            r.summary
+                                        ))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.open_trace_row(i, w, cx)
+                                        }))
+                                })),
+                        );
                     }
                 }
             }
@@ -483,7 +549,7 @@ impl DesktopView {
                 label = tr!(COMMON_SAVE);
                 body = body
                     .child(format!("{}  ·  {}", &oid[..8], tr!(LOCAL_REVIEW_INFO)))
-                    .child(list().child(text.clone()));
+                    .child(list().child(text.clone()).keyboard_scroll());
                 let mut options = div().flex().flex_wrap().gap(px(4.));
                 for (choice, title) in [
                     (Verdict::RequestReview, tr!(LOCAL_REVIEW_REQUEST)),

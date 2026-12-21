@@ -99,7 +99,7 @@ impl MarkdownPreview {
             worktree_root,
             source_text: initial_text,
             doc: Arc::new(MarkdownDocument::default()),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             selection: Selection::default(),
             edit_menu: None,
             has_loaded_once: false,
@@ -266,6 +266,30 @@ impl MarkdownPreview {
                 cx.notify();
             });
         }));
+    }
+
+    fn move_preview(
+        &mut self,
+        key: &super::list_keys::Move,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::Move;
+        let list = &self.list_state;
+        let row = window.rem_size() * 1.6;
+        let page = (list.viewport_bounds().size.height - row).max(row);
+        match key {
+            Move::First => list.scroll_to(ListOffset::default()),
+            Move::Last => list.scroll_to_end(),
+            Move::Up => list.scroll_by(-row),
+            Move::Down => list.scroll_by(row),
+            Move::PageUp => list.scroll_by(-page),
+            Move::PageDown => list.scroll_by(page),
+            _ => return,
+        }
+        self.scroll_sync.preview_input();
+        self.sync_active_toc_from_scroll(list.logical_scroll_top().item_ix, cx);
+        cx.notify();
     }
 
     fn sync_active_toc_from_scroll(&mut self, visible_start: usize, cx: &mut Context<Self>) {
@@ -1271,6 +1295,19 @@ fn render_toc_panel(
                 .child(
                     div()
                         .id("md-toc-scroll")
+                        .tab_index(0)
+                        .key_context("RowList")
+                        .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
+                            let entries = &view.doc.toc;
+                            let current = entries
+                                .iter()
+                                .position(|entry| Some(entry.block_index) == view.active_toc_block);
+                            let page = super::list_keys::scroll_page(&view.toc_scroll);
+                            if let Some(i) = key.target(current, entries.len(), page) {
+                                view.toc_scroll.scroll_to_item(i);
+                                view.scroll_to_block(entries[i].block_index, cx);
+                            }
+                        }))
                         .flex_1()
                         .min_h_0()
                         .min_w_0()

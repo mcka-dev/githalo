@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
 use githalo::project_files::{FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave};
@@ -2728,7 +2729,8 @@ impl DesktopView {
                                 .text_color(rgb(theme().subtle))
                                 .child(tr_format!(EditorMoreAddedLinesOmitted, new_omitted)),
                         )
-                    }),
+                    })
+                    .keyboard_scroll(),
             )
             .child(
                 div()

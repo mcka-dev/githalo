@@ -1,3 +1,4 @@
+use crate::ui::list_keys::RowKeys;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -5,6 +6,7 @@ use std::{
     rc::Rc,
 };
 
+use crate::ui::list_keys::ScrollKeys;
 use githalo::{
     history::{self, Commit},
     i18n::msg,
@@ -124,6 +126,8 @@ impl MessageLog {
 }
 
 pub(super) struct CommitDialog {
+    file_cursor: Option<usize>,
+    file_scroll: gpui::UniformListScrollHandle,
     target: WorktreeTarget,
     source: Option<Source>,
     selected: Option<Rc<WorkingSelection>>,
@@ -139,10 +143,24 @@ pub(super) struct CommitDialog {
 }
 
 impl CommitDialog {
+    fn toggle_file(&mut self, source: Source, path: &std::path::Path, checked: bool) {
+        if source == Source::Staged {
+            if checked {
+                self.excluded_staged.insert(path.to_owned());
+            } else {
+                self.excluded_staged.remove(path);
+            }
+        } else {
+            self.selection.insert(path.to_owned(), !checked);
+        }
+    }
+
     fn new(target: WorktreeTarget, options: CommitOptions) -> Self {
         Self {
             target,
             source: None,
+            file_cursor: None,
+            file_scroll: gpui::UniformListScrollHandle::new(),
             selected: None,
             selection: BTreeMap::new(),
             excluded_staged: BTreeSet::new(),
@@ -463,7 +481,8 @@ impl DesktopView {
             return;
         };
         let root = form.target.root.clone();
-        let filter = cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
+        let filter =
+            cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&filter, |_, _, _: &text_field::Changed, cx| cx.notify())
             .detach();
         filter.focus_handle(cx).focus(w, cx);
@@ -503,22 +522,28 @@ impl DesktopView {
     }
 
     fn step_message_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.navigate_message_log(forward, false, cx);
+        use super::list_keys::Move;
+        self.navigate_message_log(if forward { Move::Down } else { Move::Up }, true, cx);
     }
 
-    fn navigate_message_log(&mut self, forward: bool, page: bool, cx: &mut Context<Self>) {
+    fn navigate_message_log(
+        &mut self,
+        key: super::list_keys::Move,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(log) = self.commit_form_mut().and_then(|form| form.log.as_ref()) else {
             return;
         };
         let filter = log.filter.read(cx).text().trim().to_lowercase();
         let matches: Vec<_> = log.matching(&filter).map(|(i, _)| i).collect();
         let current = log.selected.and_then(|i| matches.binary_search(&i).ok());
-        let next = if page {
-            let height = f32::from(log.scroll.bounds().size.height);
-            let delta = super::scrollbar::page_rows(height, MESSAGE_ROW_HEIGHT, forward);
-            super::history::next_log_commit(current, matches.len(), delta, false)
+        let next = if wrap {
+            super::search_nav::next(current, matches.len(), key == super::list_keys::Move::Down)
         } else {
-            super::search_nav::next(current, matches.len(), forward)
+            let height = f32::from(log.scroll.bounds().size.height);
+            let page = super::scrollbar::page_rows(height, MESSAGE_ROW_HEIGHT, true);
+            key.target(current, matches.len(), page as usize)
         };
         if let Some(i) = next {
             log.scroll.scroll_to_item(i);
@@ -719,7 +744,8 @@ impl DesktopView {
                         .id("commit-spelling-results")
                         .max_h(height * 0.6)
                         .overflow_y_scroll()
-                        .children(super::spelling::items(report, cx)),
+                        .children(super::spelling::items(report, cx))
+                        .keyboard_scroll(),
                 )
                 .child(
                     text_button("commit-spelling-back", tr!(COMMON_CLOSE), false)
@@ -813,6 +839,9 @@ impl DesktopView {
                         Some(
                             div()
                                 .id(("commit-form-file", index))
+                                .when(form.file_cursor == Some(index), |r| {
+                                    r.bg(rgb(theme().active))
+                                })
                                 .h(px(28.))
                                 .px(px(8.))
                                 .flex()
@@ -821,7 +850,6 @@ impl DesktopView {
                                 .when(enabled, |row| {
                                     let toggle_path = path.to_owned();
                                     row.role(Role::CheckBox)
-                                        .tab_index(0)
                                         .aria_toggled(if checked {
                                             Toggled::True
                                         } else {
@@ -830,17 +858,8 @@ impl DesktopView {
                                         .button_feedback()
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(form) = view.commit_form_mut() {
-                                                if source == Source::Staged {
-                                                    if checked {
-                                                        form.excluded_staged
-                                                            .insert(toggle_path.clone());
-                                                    } else {
-                                                        form.excluded_staged.remove(&toggle_path);
-                                                    }
-                                                } else {
-                                                    form.selection
-                                                        .insert(toggle_path.clone(), !checked);
-                                                }
+                                                form.file_cursor = Some(index);
+                                                form.toggle_file(source, &toggle_path, checked);
                                                 cx.notify();
                                             }
                                         }))
@@ -860,6 +879,41 @@ impl DesktopView {
                     })
                     .collect()
             }),
+        )
+        .track_scroll(&form.file_scroll)
+        .check_keys(
+            &form.file_scroll,
+            form.file_cursor,
+            rows,
+            cx,
+            move |v, index, toggle, _| {
+                let Some(snapshot) = v.workspace.daily.changes.clone() else {
+                    return;
+                };
+                let Some(form) = v
+                    .commit_form_mut()
+                    .filter(|form| snapshot.worktree == form.target)
+                else {
+                    return;
+                };
+                form.file_cursor = Some(index);
+                if !toggle {
+                    return;
+                }
+                let file = match source {
+                    Source::Staged => snapshot.staged.get(index),
+                    Source::Local => snapshot.unstaged.get(index),
+                    Source::Selected => None,
+                };
+                if let Some(file) = file.filter(|f| !matches!(f.kind, ChangeKind::Conflicted(_))) {
+                    let checked = if source == Source::Staged {
+                        !form.excluded_staged.contains(&file.path)
+                    } else {
+                        form.includes_local(file)
+                    };
+                    form.toggle_file(source, &file.path, checked);
+                }
+            },
         )
         .h((height * 0.26).clamp(px(84.), px(280.)));
         let staged = snapshot.is_some_and(|s| !s.staged.is_empty());
@@ -881,6 +935,8 @@ impl DesktopView {
                 cx.listener(move |view, _, _, cx| {
                     if let Some(form) = view.commit_form_mut() {
                         form.source = Some(value);
+                        form.file_cursor = None;
+                        form.file_scroll = gpui::UniformListScrollHandle::new();
                         cx.notify();
                     }
                 }),
@@ -1157,7 +1213,6 @@ impl DesktopView {
                 div()
                     .id(("commit-log-row", index))
                     .role(Role::Button)
-                    .tab_index(0)
                     .aria_label(label.clone())
                     .aria_selected(log.is_selected(index))
                     .when(row.is_unpushed, |row| {
@@ -1215,16 +1270,19 @@ impl DesktopView {
             .child(
                 div()
                     .id("commit-log-files")
-                    .focusable()
-                    .key_context("MessageLog")
+                    .tab_index(0)
+                    .key_context("MessageLog RowArrows")
+                    .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
+                        view.navigate_message_log(*key, false, cx)
+                    }))
                     .on_action(cx.listener(|view, edge: &super::LogEdge, _, cx| {
                         view.jump_message_edge(edge, cx)
                     }))
                     .on_action(cx.listener(|view, _: &super::ListPageUp, _, cx| {
-                        view.navigate_message_log(false, true, cx)
+                        view.navigate_message_log(super::list_keys::Move::PageUp, false, cx)
                     }))
                     .on_action(cx.listener(|view, _: &super::ListPageDown, _, cx| {
-                        view.navigate_message_log(true, true, cx)
+                        view.navigate_message_log(super::list_keys::Move::PageDown, false, cx)
                     }))
                     .track_scroll(&log.scroll)
                     .h((height * 0.32).clamp(px(80.), px(360.)))
@@ -1246,7 +1304,8 @@ impl DesktopView {
                             .clone()
                             .or_else(|| log.message.clone())
                             .unwrap_or_else(|| status.to_owned()),
-                    ),
+                    )
+                    .keyboard_scroll(),
             )
             .child(
                 div()

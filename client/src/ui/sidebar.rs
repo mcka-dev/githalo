@@ -195,6 +195,7 @@ pub(super) struct SidebarBoardCache {
     pub(super) has_query: bool,
     project_tree_cache: RefCell<ProjectTreeCache>,
     search: RepoSearch,
+    keyboard_repo: Option<(WorktreeId, Option<GroupId>)>,
 }
 
 // Keep the keyboard cursor independent of the active worktree. Header rows,
@@ -555,6 +556,14 @@ impl DesktopView {
             prev.query != next_key.query || prev.filter_mode != next_key.filter_mode
         });
 
+        if filter_changed
+            || self.sidebar_board_cache.key.as_ref().is_some_and(|prev| {
+                prev.selected != next_key.selected
+                    || prev.preferred_group != next_key.preferred_group
+            })
+        {
+            self.sidebar_board_cache.keyboard_repo = None;
+        }
         if filter_changed {
             next_key.inspection = None;
         }
@@ -1320,6 +1329,79 @@ impl DesktopView {
             })
     }
 
+    fn board_cursor(&self) -> Option<usize> {
+        let cache = &self.sidebar_board_cache;
+        cache
+            .keyboard_repo
+            .and_then(|target| {
+                cache.rows.iter().position(|row|
+            matches!(row, SidebarRow::Repo { id, group, .. } if (*id, *group) == target))
+            })
+            .or_else(|| {
+                cache
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, SidebarRow::Repo { selected: true, .. }))
+            })
+    }
+
+    fn board_page(&self) -> usize {
+        let list = &self.sidebar_list_state;
+        let first = list.logical_scroll_top().item_ix;
+        let bottom = list.viewport_bounds().bottom();
+        (first..self.sidebar_board_cache.rows.len())
+            .take_while(|&i| {
+                list.bounds_for_item(i)
+                    .is_some_and(|b| b.bottom() <= bottom)
+            })
+            .count()
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    fn move_board(
+        &mut self,
+        key: &super::list_keys::Move,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::Move;
+        if self.overlay.is_some() {
+            return;
+        }
+        let current = self.board_cursor();
+        let page = if matches!(key, Move::PageUp | Move::PageDown) {
+            self.board_page()
+        } else {
+            1
+        };
+        let cache = &mut self.sidebar_board_cache;
+        let list = &self.sidebar_list_state;
+        let Some(index) = key.selectable(current, cache.rows.len(), page, |i| {
+            matches!(
+                cache.rows[i],
+                SidebarRow::Repo {
+                    matched_self: true,
+                    ..
+                }
+            )
+        }) else {
+            return;
+        };
+        let SidebarRow::Repo { id, group, .. } = cache.rows[index] else {
+            return;
+        };
+        cache.keyboard_repo = Some((id, group));
+        list.scroll_to_reveal_item(index);
+        if *key == Move::Open {
+            self.request_tab(id, Some(group), false, None, window, cx);
+            if self.overlay.is_none() {
+                self.board_focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn step_repo_search(&mut self, down: bool, cx: &mut Context<Self>) {
         if self.repo_filter.read(cx).is_composing() {
             return;
@@ -1458,7 +1540,31 @@ impl DesktopView {
         let search_bar =
             (total_repos > 0).then(|| {
                 div()
-                    .key_context("RepositorySearch")
+                    .key_context("RepositorySearch RowPages")
+                    .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
+                        if v.repo_filter.read(cx).is_composing() {
+                            return;
+                        }
+                        v.sync_sidebar_board_cache(cx);
+                        let page = v.board_page();
+                        let search = &mut v.sidebar_board_cache.search;
+                        if let Some((row, _, _)) = search.current() {
+                            search.cursor = if *key == super::list_keys::Move::PageDown {
+                                search
+                                    .hits
+                                    .partition_point(|hit| hit.0 < row.saturating_add(page))
+                                    .min(search.hits.len() - 1)
+                            } else {
+                                search
+                                    .hits
+                                    .partition_point(|hit| hit.0 <= row.saturating_sub(page))
+                                    .saturating_sub(1)
+                            };
+                            v.sidebar_list_state
+                                .scroll_to_reveal_item(search.hits[search.cursor].0);
+                            cx.notify();
+                        }
+                    }))
                     .px(px(6.))
                     .pt(px(5.))
                     .pb(px(3.))
@@ -1649,6 +1755,19 @@ impl DesktopView {
         let weak_view = cx.weak_entity();
         let board = div()
             .id("repository-board")
+            .track_focus(&self.board_focus)
+            .tab_index(0)
+            .key_context("RepositoryRow RowList RowOpen")
+            .on_action(cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
+                if view.overlay.is_none()
+                    && let Some(index) = view.board_cursor()
+                    && let SidebarRow::Repo { id, group, nested_parent, .. } = view.sidebar_board_cache.rows[index] {
+                    cx.stop_propagation();
+                    view.open_menu(MenuKind::Repository { id, group, nested_parent, submenu: None },
+                        gpui::point(px(100.), px(164.)), window, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::move_board))
             .role(Role::Tree)
             .aria_label(tr!(SIDEBAR_REPOSITORY_GROUPS))
             .flex()
@@ -1681,6 +1800,9 @@ impl DesktopView {
                             .current()
                             .is_some_and(|(row, _, _)| row == ix)
                             && view.repo_filter.focus_handle(cx).is_focused(window);
+                        let cursor = cursor || (view.board_focus.is_focused(window)
+                            && matches!(view.sidebar_board_cache.rows.get(ix), Some(SidebarRow::Repo {id,group,..})
+                                if view.sidebar_board_cache.keyboard_repo == Some((*id,*group))));
                         view.render_sidebar_row(ix, cursor, &entity, window)
                     })
                     .flex_1()
@@ -3203,7 +3325,6 @@ impl DesktopView {
             .aria_label(repo.name.clone())
             .aria_description(description)
             .aria_selected(selected)
-            .tab_index(0)
             .relative()
             .w_full()
             .min_w_0()
@@ -3312,30 +3433,13 @@ impl DesktopView {
                     theme().hover
                 }))
             })
-            .focus_visible(|s| s.bg(rgb(theme().active)))
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
+                    view.sidebar_board_cache.keyboard_repo = Some((id, group));
                     view.request_tab(id, Some(group), event.click_count() >= 2, None, window, cx);
-                },
-            ))
-            .key_context("RepositoryRow")
-            .on_action(window.listener_for(
-                entity,
-                move |view, _: &super::workflow::FilePopup, window, cx| {
                     if view.overlay.is_none() {
-                        cx.stop_propagation();
-                        view.open_menu(
-                            MenuKind::Repository {
-                                id,
-                                group,
-                                nested_parent,
-                                submenu: None,
-                            },
-                            gpui::point(px(100.), px(164.)),
-                            window,
-                            cx,
-                        );
+                        view.board_focus.focus(window, cx);
                     }
                 },
             ))
@@ -3919,6 +4023,62 @@ impl DesktopView {
         .detach();
     }
 
+    fn move_project_tree(
+        &mut self,
+        key: &super::list_keys::Move,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::list_keys::{Move, page};
+        if self.overlay.is_some() || self.file_search_ui.active() {
+            return;
+        }
+        let rows = &self.workspace.tree;
+        let current = self
+            .file_viewer_ui
+            .selected_tree_path
+            .as_ref()
+            .and_then(|path| rows.iter().position(|row| &row.path == path));
+        let Some(mut index) = key.target(current, rows.len(), page(&self.project_scroll)) else {
+            return;
+        };
+        let entry = &rows[index];
+        match key {
+            Move::Open if !entry.is_dir => {
+                self.open_project_file_tab(entry.path.clone(), true, window, cx);
+                return;
+            }
+            Move::Open | Move::Left | Move::Right
+                if entry.is_dir
+                    && (*key == Move::Open || entry.expanded == (*key == Move::Left)) =>
+            {
+                self.dispatch(Action::ToggleDir(entry.path.clone()), cx);
+                return;
+            }
+            Move::Left => {
+                let Some(parent) = rows[..index]
+                    .iter()
+                    .rposition(|row| row.depth < entry.depth)
+                else {
+                    return;
+                };
+                index = parent;
+            }
+            Move::Right
+                if rows
+                    .get(index + 1)
+                    .is_some_and(|row| row.depth > entry.depth) =>
+            {
+                index += 1
+            }
+            _ => {}
+        }
+        self.file_viewer_ui.selected_tree_path = Some(rows[index].path.clone());
+        self.project_scroll
+            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     fn project_files(&self, cx: &mut Context<Self>) -> Div {
         let Some(repo) = self
             .workspace
@@ -3933,7 +4093,9 @@ impl DesktopView {
         let weak_view = cx.weak_entity();
         let tree = div()
             .id("project-tree")
-            .key_context("ProjectFileTree")
+            .key_context("ProjectFileTree RowList RowTree")
+            .tab_index(0)
+            .on_action(cx.listener(Self::move_project_tree))
             .role(Role::Tree)
             .aria_label(tr!(SIDEBAR_PROJECT_FILES_CURRENT_REPOSITORY))
             .flex()
@@ -4014,7 +4176,6 @@ impl DesktopView {
                                     .aria_level(entry.depth + 1)
                                     .w_full()
                                     .aria_selected(is_selected)
-                                    .tab_index(0)
                                     .relative()
                                     .flex()
                                     .items_center()
@@ -4036,7 +4197,6 @@ impl DesktopView {
                                             theme().hover
                                         }))
                                     })
-                                    .focus_visible(|s| s.bg(rgb(theme().hover)))
                                     .child(optional_icon(
                                         folder.then_some(if expanded {
                                             Icon::ChevronDown
@@ -4255,16 +4415,19 @@ impl DesktopView {
                     .px(px(8.))
                     .py(px(6.))
                     .flex_shrink_0()
-                    .key_context("ProjectSearch")
-                    .on_action(cx.listener(|view, _: &PaletteUp, _, cx| {
-                        view.step_file_search(false, cx)
-                    }))
-                    .on_action(cx.listener(|view, _: &PaletteDown, _, cx| {
-                        view.step_file_search(true, cx)
-                    }))
-                    .on_action(cx.listener(|view, _: &Confirm, window, cx| {
-                        view.open_search_hit(window, cx)
-                    }))
+                    .key_context("ProjectSearch RowPages")
+                    .on_action(cx.listener(Self::move_search_rows))
+                    .on_action(
+                        cx.listener(|view, _: &PaletteUp, _, cx| view.step_file_search(false, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &PaletteDown, _, cx| view.step_file_search(true, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &Confirm, window, cx| {
+                            view.open_search_hit(window, cx)
+                        }),
+                    )
                     .child(self.file_viewer_ui.tree_filter.clone()),
             )
             .child(if filtering {
