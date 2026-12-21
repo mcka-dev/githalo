@@ -14,6 +14,9 @@ use syntect::highlighting::{
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
+mod log;
+pub use log::{is_log_path, try_highlight_log_line};
+
 /// Cap full-file syntax highlighting at 8,000 lines so huge logs/dumps stay instant.
 const MAX_HIGHLIGHT_LINES: usize = 8_000;
 /// Cap per-stream diff highlighting lines so massive patches stay responsive.
@@ -141,17 +144,11 @@ fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference 
     syntaxes.find_syntax_plain_text()
 }
 
-fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, hint: &str) -> &'a SyntaxReference {
-    let token = hint
-        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, token: &str) -> &'a SyntaxReference {
     if token.is_empty() {
         return syntaxes.find_syntax_plain_text();
     }
-    let mapped_path = match token.as_str() {
+    let mapped_path = match token {
         "rs" | "rust" => Some("a.rs"),
         "ts" | "typescript" | "mts" | "cts" => Some("a.ts"),
         "tsx" => Some("a.tsx"),
@@ -192,12 +189,15 @@ fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, hint: &str) -> &'a 
         }
     }
     syntaxes
-        .find_syntax_by_token(&token)
+        .find_syntax_by_token(token)
         .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
 }
 
 /// Human-readable display label for the detected language of `path`.
 pub fn language_label(path: &Path) -> &'static str {
+    if is_log_path(path) {
+        return "Log";
+    }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -404,6 +404,14 @@ pub fn highlight_document(path: &Path, text: &str) -> Vec<Vec<SyntaxSpan>> {
 
 /// Highlight an entire document with an explicit light/dark theme selection.
 pub fn highlight_document_for_theme(path: &Path, text: &str, light: bool) -> Vec<Vec<SyntaxSpan>> {
+    if is_log_path(path) {
+        return log::highlight(
+            text.split('\n'),
+            light,
+            MAX_HIGHLIGHT_LINES,
+            DOCUMENT_HIGHLIGHT_BUDGET,
+        );
+    }
     let eng = engine();
     let syntax = find_syntax(&eng.syntaxes, path);
     let theme = if light {
@@ -464,8 +472,17 @@ pub fn highlight_code_snippet_for_theme(
     light: bool,
     budget: Duration,
 ) -> Vec<Vec<SyntaxSpan>> {
+    let token = language_hint
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if token == "log" {
+        return log::highlight(code.split('\n'), light, MAX_HIGHLIGHT_LINES, budget);
+    }
     let eng = engine();
-    let syntax = find_syntax_by_language_hint(&eng.syntaxes, language_hint);
+    let syntax = find_syntax_by_language_hint(&eng.syntaxes, &token);
     let theme = if light {
         &eng.light_theme
     } else {
@@ -529,6 +546,14 @@ pub fn highlight_code_segments_for_theme(
     lines: &[(&str, bool)],
     light: bool,
 ) -> Vec<Vec<SyntaxSpan>> {
+    if is_log_path(path) {
+        return log::highlight(
+            lines.iter().map(|&(line, _)| line),
+            light,
+            MAX_DIFF_HIGHLIGHT_LINES,
+            DIFF_HIGHLIGHT_BUDGET,
+        );
+    }
     let eng = engine();
     let syntax = find_syntax(&eng.syntaxes, path);
     let theme = if light {

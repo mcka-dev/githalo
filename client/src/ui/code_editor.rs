@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -255,6 +256,74 @@ struct WrapHeightCache {
     total_height: Pixels,
 }
 
+#[derive(Default)]
+struct EditorHighlights {
+    rows: Vec<Vec<SyntaxSpan>>,
+    // Keep published positions independent of the range currently being fetched.
+    start: usize,
+    log_window: Option<Range<usize>>,
+    generation: u64,
+}
+
+impl EditorHighlights {
+    fn new(path: &Path) -> Self {
+        Self {
+            log_window: syntax::is_log_path(path).then_some(0..0),
+            ..Self::default()
+        }
+    }
+
+    fn request_log_window(&mut self, visible: Range<usize>, count: usize) -> bool {
+        let Some(window) = &mut self.log_window else {
+            return false;
+        };
+        let margin = visible.len().max(32);
+        // Start prefetching before scrolling runs out of cached rows.
+        let near_start = window.start > 0 && visible.start < window.start + margin / 2;
+        let near_end = window.end < count && visible.end.saturating_add(margin / 2) > window.end;
+        if window.start < window.end && !near_start && !near_end {
+            return false;
+        }
+        *window =
+            visible.start.saturating_sub(margin)..visible.end.saturating_add(margin).min(count);
+        true
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn sample(&self, text: &str, starts: &[usize]) -> (usize, String) {
+        match &self.log_window {
+            Some(range) => (range.start, log_window_text(text, starts, range.clone())),
+            None => (0, text.to_owned()),
+        }
+    }
+
+    fn publish(&mut self, generation: u64, start: usize, rows: Vec<Vec<SyntaxSpan>>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.start = start;
+        self.rows = rows;
+        true
+    }
+
+    fn line(&self, index: usize, text: &str, light: bool) -> Cow<'_, [SyntaxSpan]> {
+        if let Some(row) = index.checked_sub(self.start).and_then(|i| self.rows.get(i)) {
+            return Cow::Borrowed(row);
+        }
+        // A scrollbar jump can bypass the entire prefetch margin in one frame.
+        if self.log_window.is_some()
+            && let Some(spans) = syntax::try_highlight_log_line(text, light)
+        {
+            return Cow::Owned(spans);
+        }
+        Cow::Borrowed(&[])
+    }
+}
+
 pub(super) struct CodeEditor {
     focus: FocusHandle,
     path: PathBuf,
@@ -270,8 +339,7 @@ pub(super) struct CodeEditor {
     disk_version: Option<FileVersion>,
     text_version: u64,
     line_starts: Vec<usize>,
-    highlights: Vec<Vec<SyntaxSpan>>,
-    highlight_generation: u64,
+    highlights: EditorHighlights,
     highlight_task: Option<Task<()>>,
     anchor: usize,
     caret: usize,
@@ -327,6 +395,7 @@ impl CodeEditor {
 
         let mut editor = Self {
             focus: cx.focus_handle(),
+            highlights: EditorHighlights::new(&path),
             path,
             read_only,
             file_edit_menu_enabled: false,
@@ -340,8 +409,6 @@ impl CodeEditor {
             disk_version,
             text_version: 1,
             line_starts,
-            highlights: Vec::new(),
-            highlight_generation: 0,
             highlight_task: None,
             anchor: 0,
             caret: 0,
@@ -836,12 +903,22 @@ impl CodeEditor {
         cx.notify();
     }
 
-    /// Run `syntect` full-document highlighting off the UI thread with optional debounce during
-    /// rapid typing. Delays cloning the document buffer until after the debounce timer so rapid
-    /// keystrokes never allocate repeated megabyte copies on the UI thread.
     fn schedule_highlight(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        self.highlight_generation = self.highlight_generation.wrapping_add(1);
-        let generation = self.highlight_generation;
+        if let Some(window) = &mut self.highlights.log_window {
+            // The next layout will request only the visible portion of the new text/theme.
+            *window = 0..0;
+            self.highlights.rows.clear();
+            self.highlight_task = None;
+            self.highlights.next_generation();
+            return;
+        }
+        self.start_highlight(debounce, cx);
+    }
+
+    /// Delay copying the buffer until after the typing debounce. Logs are line-local,
+    /// so scrolling never needs to copy or tokenize the entire document.
+    fn start_highlight(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let generation = self.highlights.next_generation();
         let version = self.text_version;
         let light = githalo::theme::is_light();
         let executor = cx.background_executor().clone();
@@ -851,20 +928,25 @@ impl CodeEditor {
             }
             let payload = entity
                 .read_with(cx, |editor, _| {
-                    (editor.highlight_generation == generation && editor.text_version == version)
-                        .then(|| (editor.path.clone(), editor.text.clone()))
+                    (editor.highlights.generation == generation && editor.text_version == version)
+                        .then(|| {
+                            let (start, text) =
+                                editor.highlights.sample(&editor.text, &editor.line_starts);
+                            (editor.path.clone(), start, text)
+                        })
                 })
                 .ok()
                 .flatten();
-            let Some((path, text)) = payload else {
+            let Some((path, start, text)) = payload else {
                 return;
             };
             let spans = executor
                 .spawn(async move { syntax::highlight_document_for_theme(&path, &text, light) })
                 .await;
             let _ = entity.update(cx, |editor, cx| {
-                if editor.highlight_generation == generation && editor.text_version == version {
-                    editor.highlights = spans;
+                if editor.text_version == version
+                    && editor.highlights.publish(generation, start, spans)
+                {
                     cx.notify();
                 }
             });
@@ -885,13 +967,13 @@ impl CodeEditor {
     ) {
         self.text_version = self.text_version.wrapping_add(1);
         self.refresh_dirty();
-        if !self.highlights.is_empty() {
+        if self.highlights.log_window.is_none() && !self.highlights.rows.is_empty() {
             let caret_line = self.line_index_at(self.caret.min(self.text.len()));
             if self.line_starts.len() != prev_line_count {
                 // Keep highlights above the edited line intact to avoid flicker while background
                 // re-highlighting catches up on shifted lines below.
-                self.highlights.truncate(caret_line);
-            } else if let Some(slot) = self.highlights.get_mut(caret_line) {
+                self.highlights.rows.truncate(caret_line);
+            } else if let Some(slot) = self.highlights.rows.get_mut(caret_line) {
                 slot.clear();
             }
         }
@@ -1681,9 +1763,7 @@ impl CodeEditor {
 
         let syntax_spans = self
             .highlights
-            .get(line_idx)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .line(line_idx, line_str, githalo::theme::is_light());
 
         // Collect find matches intersecting this line via binary search
         let first_match = self.find_matches.partition_point(|r| r.end <= byte_start);
@@ -1706,7 +1786,7 @@ impl CodeEditor {
         let mut cuts: Vec<usize> = Vec::with_capacity(syntax_spans.len() * 2 + 8);
         cuts.push(0);
         cuts.push(line_len);
-        for span in syntax_spans {
+        for span in syntax_spans.iter() {
             let s = span.start.min(line_len);
             let e = span.end.min(line_len);
             if s < e && line_str.is_char_boundary(s) && line_str.is_char_boundary(e) {
@@ -1814,6 +1894,7 @@ impl CodeEditor {
         bounds: Bounds<Pixels>,
         focused: bool,
         window: &Window,
+        cx: &mut Context<Self>,
     ) -> EditorLayout {
         let blame_width = if self.show_inline_blame {
             px(BLAME_COL_WIDTH)
@@ -1901,6 +1982,12 @@ impl CodeEditor {
             )
         };
 
+        if self
+            .highlights
+            .request_log_window(first_line..last_line, self.line_starts.len())
+        {
+            self.start_highlight(false, cx);
+        }
         let style = window.text_style();
         let base_font = style.font();
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -2538,8 +2625,8 @@ impl Render for CodeEditor {
         let vertical_hover = self.v_scroll_hovered;
         let editor_canvas = canvas(
             move |bounds, window, cx| {
-                measure_entity.update(cx, |editor, _| {
-                    editor.compute_layout(bounds, focused, window)
+                measure_entity.update(cx, |editor, cx| {
+                    editor.compute_layout(bounds, focused, window, cx)
                 })
             },
             move |bounds, layout, window, cx| {
@@ -3064,6 +3151,18 @@ impl Render for CodeEditor {
     }
 }
 
+fn log_window_text(text: &str, starts: &[usize], lines: Range<usize>) -> String {
+    let mut sample = String::new();
+    for (offset, line) in lines.enumerate() {
+        if offset != 0 {
+            sample.push('\n');
+        }
+        let end = starts.get(line + 1).map_or(text.len(), |next| next - 1);
+        sample.push_str(clamp_shaped_line(&text[starts[line]..end]));
+    }
+    sample
+}
+
 fn clamp_shaped_line(line: &str) -> &str {
     if line.len() <= MAX_SHAPED_LINE_BYTES {
         return line;
@@ -3382,6 +3481,108 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_scroll_and_end_jump_keep_exact_spans_even_when_results_arrive_out_of_order() {
+        let path = Path::new("Default.log");
+        let records = [
+            "info: App.Start[1]",
+            "",
+            "   🔋 значение=42",
+            "2026-12-11 09:49:07,192 [Worker] WARN  App.Log - retry",
+            "2026-12-11 09:49:07.198|Debug|App.Log|ready",
+            "fail: System.IO.IOException",
+            "   at App.Main()",
+        ];
+        let text = records.join("\n") + "\n";
+        let text = text.repeat(9_000) + "crit: last";
+        let starts = compute_line_starts(&text);
+        let count = starts.len();
+        let lines: Vec<_> = text.split('\n').collect();
+        for light in [false, true] {
+            let mut cache = EditorHighlights::new(path);
+            let mut pending = Vec::new();
+            let check = |cache: &EditorHighlights, visible: Range<usize>| {
+                for index in visible {
+                    let line = lines[index];
+                    let expected = syntax::highlight_document_for_theme(path, line, light);
+                    assert_eq!(
+                        cache.line(index, line, light).as_ref(),
+                        expected[0],
+                        "line {index}"
+                    );
+                }
+            };
+            // Hold back all results after the first frame, including a reverse scroll.
+            for first in [0, 12_345, 43_215, 8_001, 4, count - 30] {
+                let visible = first..first + 30;
+                assert!(cache.request_log_window(visible.clone(), count));
+                let generation = cache.next_generation();
+                let (start, sample) = cache.sample(&text, &starts);
+                let rows = syntax::highlight_document_for_theme(path, &sample, light);
+                if first == 0 {
+                    assert!(cache.publish(generation, start, rows));
+                } else {
+                    pending.push((generation, start, rows));
+                }
+                check(&cache, visible);
+            }
+            let (generation, start, rows) = pending.pop().unwrap();
+            assert_eq!(start + rows.len(), count);
+            assert!(cache.publish(generation, start, rows));
+            for (stale, start, rows) in pending.into_iter().rev() {
+                assert!(!cache.publish(stale, start, rows));
+            }
+            assert!(!cache.request_log_window(count - 30..count, count));
+            assert!(matches!(
+                cache.line(count - 1, lines[count - 1], light),
+                Cow::Borrowed(_)
+            ));
+            check(&cache, count - 30..count);
+        }
+    }
+
+    #[test]
+    fn log_prefetch_preserves_overlapping_rows_and_final_blank_line() {
+        let path = Path::new("app.log.1");
+        let text = "warn: odd\ninfo: even\n".repeat(100);
+        let starts = compute_line_starts(&text);
+        let mut cache = EditorHighlights::new(path);
+        for first in [0, 24, 50, 80, 120, 151, 181, 125, 100, 0] {
+            let visible = first..first + 20;
+            if first == 181 {
+                assert!(!cache.request_log_window(visible, starts.len()));
+                assert!(matches!(cache.line(200, "", false), Cow::Borrowed([])));
+                continue;
+            }
+            assert!(cache.request_log_window(visible.clone(), starts.len()));
+            let generation = cache.next_generation();
+            let (start, sample) = cache.sample(&text, &starts);
+            let rows = syntax::highlight_document_for_theme(path, &sample, false);
+            for i in visible.clone() {
+                let line = &text[starts[i]..starts.get(i + 1).map_or(text.len(), |n| n - 1)];
+                assert_eq!(cache.line(i, line, false).as_ref(), rows[i - start]);
+            }
+            assert!(cache.publish(generation, start, rows));
+            assert!(!cache.request_log_window(visible, starts.len()));
+        }
+        let mut plain = EditorHighlights::new(Path::new("app.txt"));
+        assert!(!plain.request_log_window(0..20, starts.len()));
+        assert!(plain.line(0, "ERROR", false).is_empty());
+    }
+
+    #[test]
+    fn log_viewport_highlights_past_the_document_limit_and_keeps_empty_lines() {
+        let text = format!("{}dbug: 🚀\n\nfail: ошибка\n", "info: old\n".repeat(62_700));
+        let starts = compute_line_starts(&text);
+        let sample = log_window_text(&text, &starts, 62_700..starts.len());
+        assert_eq!(sample, "dbug: 🚀\n\nfail: ошибка\n");
+        let spans = syntax::highlight_document_for_theme(Path::new("Default.log"), &sample, false);
+        assert_eq!(spans.len(), 4);
+        assert_ne!(spans[0][0].color, spans[2][0].color);
+        assert!(spans[1].is_empty() && spans[3].is_empty());
+        assert_eq!(log_window_text(&text, &starts, 1..2), "info: old");
+    }
 
     #[test]
     fn incremental_line_offsets_handle_unicode_and_line_joins() {
