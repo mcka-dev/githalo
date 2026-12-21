@@ -21,7 +21,7 @@ pub fn choices() -> &'static [(&'static str, &'static str)] {
 }
 
 #[cfg(windows)]
-fn system_codec() -> &'static Encoding {
+pub(crate) fn system_codec() -> &'static Encoding {
     // GetACP has no preconditions and returns the process ANSI code page.
     match unsafe { windows::Win32::Globalization::GetACP() } {
         932 => encoding_rs::SHIFT_JIS,
@@ -34,7 +34,7 @@ fn system_codec() -> &'static Encoding {
     }
 }
 #[cfg(not(windows))]
-fn system_codec() -> &'static Encoding {
+pub(crate) fn system_codec() -> &'static Encoding {
     UTF_8
 }
 

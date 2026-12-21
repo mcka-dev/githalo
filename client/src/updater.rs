@@ -851,13 +851,38 @@ fn is_retryable_curl_failure(exit_code: Option<i32>, stderr: &str) -> bool {
             .any(|code| has_http_status_code(&lower, code))
 }
 
+fn schannel_certificate_error(lower: &str) -> Option<String> {
+    // Schannel's trailing explanation is localized. Its HRESULT and symbol are stable.
+    for (symbol, code) in [
+        ("crypt_e_revoked", "0x80092010"),
+        ("cert_e_revoked", "0x800b010c"),
+        ("crypt_e_revocation_offline", "0x80092013"),
+        ("crypt_e_no_revocation_check", "0x80092012"),
+        ("cert_e_revocation_failure", "0x800b010e"),
+    ] {
+        if lower.contains(symbol) || lower.contains(code) {
+            return Some(match symbol {
+                "crypt_e_revoked" | "cert_e_revoked" => tr_format!(UpdaterTlsRevoked, code),
+                "crypt_e_revocation_offline" => tr_format!(UpdaterTlsRevocationOffline, code),
+                _ => tr_format!(UpdaterTlsRevocationCheck, code),
+            });
+        }
+    }
+    None
+}
+
 fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
     let redacted = crate::git::redact_urls_in_text(stderr);
     let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = compact.to_ascii_lowercase();
 
-    let hint = if lower.contains("ssl_error_syscall") || exit_code == Some(35) {
+    if let Some(message) = schannel_certificate_error(&lower) {
+        return message;
+    }
+    let hint = if exit_code == Some(35) && lower.contains("connection reset") {
         Some(tr!(UPDATER_TLS_CONNECTION_RESET))
+    } else if lower.contains("ssl_error_syscall") || exit_code == Some(35) {
+        Some(tr!(UPDATER_TLS_HANDSHAKE_FAILED))
     } else if lower.contains("timed out") || exit_code == Some(28) {
         Some(tr!(UPDATER_NETWORK_REQUEST_TIMED_OUT))
     } else if lower.contains("could not resolve") || exit_code == Some(6) {
@@ -879,7 +904,9 @@ fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
         None
     };
 
-    let truncated = if compact.chars().count() > 180 {
+    let truncated = if compact.contains(char::REPLACEMENT_CHARACTER) {
+        String::new()
+    } else if compact.chars().count() > 180 {
         let mut s: String = compact.chars().take(180).collect();
         s.push('…');
         s
@@ -989,6 +1016,25 @@ pub(crate) fn fetch_small_image(url: &str, cancel: &Arc<AtomicBool>) -> Option<V
     (output.exit_code == Some(0) && output.stdout.len() <= LIMIT).then_some(output.stdout)
 }
 
+fn decode_curl_stderr(bytes: Vec<u8>, fallback: &'static encoding_rs::Encoding) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| {
+        fallback
+            .decode_without_bom_handling(err.as_bytes())
+            .0
+            .into_owned()
+    })
+}
+
+fn capture_curl_stderr(pipe: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = pipe {
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+        }
+        decode_curl_stderr(buf, crate::text_encoding::system_codec())
+    })
+}
+
 fn run_curl_capture(
     args: &[&str],
     extra_args: &[String],
@@ -1009,8 +1055,6 @@ fn run_curl_capture(
 
     let mut child = cmd.spawn().map_err(|e| format!("{e}"))?;
     let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(out) = stdout_pipe {
@@ -1018,13 +1062,7 @@ fn run_curl_capture(
         }
         buf
     });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(err) = stderr_pipe {
-            let _ = err.take(64 * 1024).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let stderr_handle = capture_curl_stderr(child.stderr.take());
 
     let status = if let Some(flag) = cancel {
         loop {
@@ -1178,14 +1216,7 @@ fn download_file_once(
     })?;
 
     // 独立后台线程排空 stderr（上限 64 KiB），避免 curl 输出诊断信息塞满管道导致死锁。
-    let stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(err) = stderr_pipe {
-            let _ = err.take(64 * 1024).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let stderr_handle = capture_curl_stderr(child.stderr.take());
 
     let mut last_reported = 0u64;
     loop {
@@ -2371,12 +2402,58 @@ mod tests {
     }
 
     #[test]
+    fn schannel_revocation_errors_show_the_reason_without_the_localized_dump() {
+        let detail = "curl: (35) schannel: next InitializeSecurityContext failed: CRYPT_E_NO_REVOCATION_CHECK (0x80092012) - ����";
+        for stderr in [
+            detail,
+            "crypt_e_no_revocation_check",
+            "Schannel: 0X80092012",
+        ] {
+            let summary = summarize_curl_error(Some(35), stderr);
+            assert_eq!(
+                summary,
+                tr_format!(UpdaterTlsRevocationCheck, code = "0x80092012")
+            );
+            assert!(summary.contains("proxy"));
+            assert!(!summary.contains(char::REPLACEMENT_CHARACTER));
+            assert!(!summary.contains("reset"));
+        }
+        assert_eq!(
+            summarize_curl_error(Some(60), "CRYPT_E_REVOCATION_OFFLINE"),
+            tr_format!(UpdaterTlsRevocationOffline, code = "0x80092013")
+        );
+        assert_eq!(
+            summarize_curl_error(Some(35), "schannel: CERT_E_REVOKED (0x800B010C)"),
+            tr_format!(UpdaterTlsRevoked, code = "0x800b010c")
+        );
+    }
+
+    #[test]
+    fn curl_diagnostics_prefer_utf8_and_fall_back_to_the_windows_code_page() {
+        let text = "curl: (35) schannel: Ошибка сертификата";
+        let codec = encoding_rs::WINDOWS_1251;
+        let (legacy, _, invalid) = codec.encode(text);
+        assert!(!invalid);
+        assert_eq!(decode_curl_stderr(legacy.into_owned(), codec), text);
+        assert_eq!(decode_curl_stderr(text.as_bytes().to_vec(), codec), text);
+        let damaged = decode_curl_stderr(vec![0xff, 0xfd], encoding_rs::UTF_8);
+        assert_eq!(
+            summarize_curl_error(Some(35), &damaged),
+            tr!(UPDATER_TLS_HANDSHAKE_FAILED)
+        );
+    }
+
+    #[test]
     fn summarizes_curl_errors_without_swallowing_details() {
         let tls = summarize_curl_error(
             Some(35),
             "curl: (35) LibreSSL SSL_connect:\n  SSL_ERROR_SYSCALL in connection to api.github.com:443",
         );
-        assert!(tls.contains("TLS connection reset"));
+        assert!(tls.contains(tr!(UPDATER_TLS_HANDSHAKE_FAILED)));
+        assert!(
+            summarize_curl_error(Some(35), "connection reset by peer")
+                .contains(tr!(UPDATER_TLS_CONNECTION_RESET))
+        );
         assert!(tls.contains("SSL_ERROR_SYSCALL"));
         assert!(!tls.contains('\n'));
 

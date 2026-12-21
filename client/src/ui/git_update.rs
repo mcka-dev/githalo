@@ -177,6 +177,8 @@ impl GitUpdate {
             } else {
                 tr_format!(GfwCurrent, latest)
             }
+        } else if matches!(self.message, Some(UpdateMessage::Error(_))) {
+            String::new()
         } else {
             tr!(GFW_CHECK_HINT).into()
         };
@@ -585,16 +587,18 @@ impl DesktopView {
                                 )),
                         )
                     })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(if state.show_configure {
-                                theme().error
-                            } else {
-                                theme().muted
-                            }))
-                            .child(state.summary),
-                    )
+                    .when(!state.summary.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(if state.show_configure {
+                                    theme().error
+                                } else {
+                                    theme().muted
+                                }))
+                                .child(state.summary),
+                        )
+                    })
                     .when_some(
                         match progress {
                             Some(InstallProgress::Downloading(percent)) => Some(percent),
@@ -772,6 +776,30 @@ mod tests {
         let row = update.row(Some(&old), false, false);
         assert_eq!(row.status, Some(VersionStatus::Unsupported));
         assert!(row.show_releases && !row.offer_install);
+    }
+
+    #[test]
+    fn failed_certificate_check_shows_the_reason_once_and_allows_retry() {
+        let probe = Ok(git_probe("git version 2.46.0.windows.1"));
+        let mut update = GitUpdate::default();
+        let error = tr_format!(
+            UpdaterUpdateCheckFailed,
+            value = tr_format!(UpdaterTlsRevocationCheck, code = "0x80092012")
+        );
+        assert!(update.begin_check(Check::Manual));
+        assert_eq!(
+            update.probe_completed(false, true, Instant::now()),
+            Some(Check::Manual)
+        );
+        update.finish_check(Check::Manual, false, Err(error.clone()));
+        let row = update.row(Some(&probe), false, false);
+        assert_eq!(row.hint, Some(error.as_str()));
+        assert!(row.summary.is_empty());
+        assert!(row.show_releases && !row.busy && !row.offer_install);
+        assert!(row.status.is_none() && row.installed.is_some());
+        assert!(update.begin_check(Check::Manual));
+        let row = update.row(Some(&probe), false, false);
+        assert!(row.busy && row.hint.is_none());
     }
 
     #[test]
