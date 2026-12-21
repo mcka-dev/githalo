@@ -1995,30 +1995,7 @@ impl DesktopView {
             )
             .child(toolbar)
             .when(self.working_patch_open(), |panel| {
-                panel.child(
-                    div()
-                        .h(px(26.))
-                        .px(px(12.))
-                        .flex_shrink_0()
-                        .flex()
-                        .gap(px(5.))
-                        .items_center()
-                        .text_color(rgb(theme().muted))
-                        .bg(rgb(theme().panel))
-                        .child(div().w(gpui::relative(0.39)).child(tr!(COMMIT_FORM_NAME)))
-                        .child(
-                            div()
-                                .w(px(100.))
-                                .flex_shrink_0()
-                                .child(tr!(WORKFLOW_FILE_STATE)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(tr!(WORKFLOW_RELATIVE_DIRECTORY)),
-                        ),
-                )
+                panel.child(working_files_header())
             })
             .children(self.commit_panel_ongoing_banner(cx))
             .child(
@@ -3687,18 +3664,13 @@ impl DesktopView {
                     }),
             )
             .when(table, |row| {
-                row.child(
-                    elide(description.clone())
-                        .w(px(100.))
-                        .flex_shrink_0()
-                        .text_color(rgb(color)),
-                )
-                .child(
-                    elide(parent_hint.unwrap_or_else(|| ".".into()))
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(theme().subtle)),
-                )
+                row.child(working_state_cell(description).text_color(rgb(color)))
+                    .child(
+                        elide(parent_hint.unwrap_or_else(|| ".".into()))
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(theme().subtle)),
+                    )
             })
             .when(!table, |row| {
                 row.child(
@@ -5822,6 +5794,47 @@ fn side_label(side: DiffSide) -> &'static str {
         DiffSide::Staged => tr!(COMMON_STAGED),
         DiffSide::Unstaged => tr!(COMMON_UNSTAGED),
     }
+}
+
+fn working_state_cell(text: impl Into<gpui::SharedString>) -> Div {
+    elide(text)
+        .w(px(100.))
+        .max_w(gpui::relative(0.32))
+        .flex_shrink_0()
+}
+
+fn working_files_header() -> Div {
+    let directory = tr!(WORKFLOW_RELATIVE_DIRECTORY);
+    let height = px(26.);
+    let header = div()
+        .h(height)
+        .px(px(12.))
+        .flex_shrink_0()
+        .flex()
+        .gap(px(5.))
+        .items_center()
+        .overflow_hidden()
+        .text_color(rgb(theme().muted))
+        .bg(rgb(theme().panel))
+        .child(elide(tr!(COMMIT_FORM_NAME)).w(gpui::relative(0.39)))
+        .child(working_state_cell(tr!(WORKFLOW_FILE_STATE)))
+        .child(
+            elide(directory)
+                .id("working-relative-directory")
+                .flex_1()
+                .tooltip(tooltip(directory.to_owned())),
+        );
+    #[cfg(all(test, windows))]
+    let header = header.on_children_prepainted(move |columns, _, _| {
+        // Allow one pixel for fractional DPI rounding.
+        assert!(
+            columns
+                .iter()
+                .all(|cell| cell.size.height <= height + px(1.)),
+            "Working Tree header wrapped: {columns:?}"
+        );
+    });
+    header
 }
 
 fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {
