@@ -637,8 +637,12 @@ impl Inspector {
             state.git_unavailable = !view.git_ready_for(&log.target.root);
             if view.overlay.is_none() && view.active_worktree() == Some(&log.target) {
                 state.active = true;
-                state.write = view.daily_can_write();
-                state.pick = view.can_start_cherry_pick();
+                let branch_commits = log
+                    .selection
+                    .iter()
+                    .all(|&index| log.commits.get(index).is_some_and(|c| c.stash.is_none()));
+                state.write = branch_commits && view.daily_can_write();
+                state.pick = branch_commits && view.can_start_cherry_pick();
                 state.compare_base = state.count == 1
                     && view.compare_base.as_ref().is_some_and(|(id, oid)| {
                         *id == log.target.id
@@ -802,6 +806,7 @@ mod tests {
                     timestamp: None,
                     refs: Vec::new(),
                     is_unpushed: false,
+                    stash: None,
                 })
                 .collect(),
         );
@@ -852,6 +857,31 @@ mod tests {
             Some(local)
         );
         assert_eq!(log.next_revision(None, false), None);
+    }
+
+    #[test]
+    fn detached_log_reuses_stashes_only_on_pages_with_their_base() {
+        use branches::test_git as git;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--initial-branch=main"]);
+        git(root, &["config", "user.name", "UI Test"]);
+        git(root, &["config", "user.email", "ui@example.test"]);
+        git(root, &["commit", "--allow-empty", "-m", "parent"]);
+        git(root, &["commit", "--allow-empty", "-m", "tip"]);
+        std::fs::write(root.join("note"), "new").unwrap();
+        git(root, &["stash", "push", "-u", "-m", "snapshot"]);
+        let mut log = fixture(&[]);
+        log.target.root = root.canonicalize().unwrap();
+        log.stashes = Arc::new(StashGraph::read(&read_stashes(&log.target).unwrap()).unwrap());
+        let commits = git_history::recent(root).unwrap();
+        log.set_page(Default::default(), commits[1..].to_vec());
+        assert!(Arc::ptr_eq(&log.branch_page, &log.commits));
+        log.set_page(Default::default(), commits);
+        assert_eq!(log.branch_page.len(), 2);
+        assert_eq!(log.commits.len(), 5);
+        assert!(log.commits[..3].iter().all(|c| c.stash.is_some()));
+        assert_eq!(log.commits[3].subject, "tip");
     }
 
     fn shared_tip() -> Log {

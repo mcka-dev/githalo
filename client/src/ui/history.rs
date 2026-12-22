@@ -775,7 +775,7 @@ impl DesktopView {
             .map(|c| c.visible());
         self.history_details
             .sync_log(&self.workspace, &mut self.log_scroll);
-        let Some((direction, start, len)) = shift else {
+        let Some((direction, start, previous)) = shift else {
             return;
         };
         match direction {
@@ -817,11 +817,17 @@ impl DesktopView {
                     .and_then(|v| v.get(old_row))
                     .copied()
                     .unwrap_or(old_row);
-                let new_source =
-                    (start + source).saturating_sub(self.workspace.history_window.start);
+                // Stash rows do not consume Git page offsets. Anchor overlapping pages by OID.
+                let new_source = previous
+                    .get(source)
+                    .and_then(|row| self.workspace.commit_position(&row.oid))
+                    .unwrap_or_else(|| {
+                        (start + source).saturating_sub(self.workspace.history_window.start)
+                    });
                 let visible = self.visible_commit_indices(cx);
                 let new_row = visible.partition_point(|i| *i < new_source);
-                let old_count = old_compact.as_ref().map_or(len, |v| v.len()) + old_offset;
+                let old_count =
+                    old_compact.as_ref().map_or(previous.len(), |v| v.len()) + old_offset;
                 if top >= old_offset {
                     preserve_top(
                         &self.log_scroll,
@@ -1183,7 +1189,10 @@ impl DesktopView {
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
             (false, _) if count < total => tr_format!(LogCompactCount, count, total),
             (false, _)
-                if let Some(range) = history_range(&self.workspace.history_window, total) =>
+                if let Some(range) = history_range(
+                    &self.workspace.history_window,
+                    self.workspace.branch_history().len(),
+                ) =>
             {
                 range
             }
@@ -4306,6 +4315,15 @@ impl LogColumns {
             .when(commit.is_unpushed, |row| {
                 row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
             })
+            .when_some(commit.stash, |row, part| {
+                use githalo::stash::StashPart;
+                let part = match part {
+                    StashPart::Unstaged => tr!(COMMIT_WORKING_TREE),
+                    StashPart::Staged => tr!(COMMIT_INDEX),
+                    StashPart::Untracked => tr!(COMMON_UNTRACKED),
+                };
+                row.aria_description(format!("{} · {part}", tr!(BRANCH_MENU_STASHES)))
+            })
             .tab_index(0)
             .relative()
             .when(selected, |row| {
@@ -4319,7 +4337,12 @@ impl LogColumns {
                 }))
             })
             .focus_visible(|s| s.bg(rgb(theme().active)))
-            .child(graph::cell(self.graph.clone(), source, self.graph_width))
+            .child(graph::cell(
+                self.graph.clone(),
+                source,
+                self.graph_width,
+                commit.stash.is_some(),
+            ))
             .child(self.commit_columns(commit, source, refs, exact_time, bind_branch, open_more))
     }
 
@@ -4490,6 +4513,11 @@ impl LogColumns {
 }
 
 pub(super) fn commit_subject(commit: &Commit) -> Div {
+    if commit.stash == Some(githalo::stash::StashPart::Unstaged) {
+        return elide(subject(commit).to_owned())
+            .flex_1()
+            .text_color(rgb(theme().muted));
+    }
     render_styled_subject(subject(commit)).when(commit.is_unpushed, |title| {
         title.font_weight(FontWeight::SEMIBOLD)
     })
@@ -9982,6 +10010,7 @@ mod tests {
             timestamp: None,
             refs: vec![],
             is_unpushed: false,
+            stash: None,
         };
         let names = [
             (Head, "dev", "refs/heads/dev"),

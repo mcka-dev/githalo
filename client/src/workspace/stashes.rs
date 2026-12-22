@@ -3,6 +3,7 @@ use crate::tr_format;
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{Event, Panel, Workspace, browse_cache::Recent, daily::Effect, runtime::LatestRead};
+use crate::stash::StashGraph;
 use crate::stash::{
     self, StashEntry, StashFile, StashRestoreMode, StashRestoreOutcome, StashSaveOptions,
     StashSaveOutcome, StashSnapshot,
@@ -50,6 +51,7 @@ fn entry_key(entry: &StashEntry) -> EntryKey {
 
 #[derive(Default)]
 pub struct StashState {
+    pub graph: Arc<StashGraph>,
     // State is discarded on checkout switches. Reflog indices are never cache keys.
     lists: Recent<EntryKey, Arc<Vec<StashFile>>, 8>,
     patches: Recent<FileKey, Arc<str>, 16>,
@@ -88,12 +90,40 @@ impl StashState {
 }
 
 pub(super) enum StashEvent {
-    List(u64, Result<StashSnapshot, String>),
+    List(u64, Result<(StashSnapshot, Arc<StashGraph>), String>),
     Files(u64, Result<Vec<StashFile>, String>),
     Diff(u64, Result<String, String>),
 }
 
 impl Workspace {
+    fn replace_stash_graph(&mut self, graph: Arc<StashGraph>) {
+        if Arc::ptr_eq(&self.stashes.graph, &graph) {
+            return;
+        }
+        self.stashes.graph = graph;
+        self.rebuild_log_rows();
+        if self
+            .selected_commits
+            .iter()
+            .any(|id| self.commit_position(id).is_none())
+        {
+            // A dropped stash cannot remain the target of an operation.
+            if let Some(oid) = self
+                .selected_commit
+                .clone()
+                .filter(|id| self.commit_position(id).is_some())
+                .or_else(|| {
+                    self.commits
+                        .iter()
+                        .find(|c| c.stash.is_none())
+                        .map(|c| c.oid.clone())
+                })
+            {
+                self.select_commit(&oid);
+            }
+        }
+    }
+
     pub(super) fn load_stashes(&mut self) {
         let Some(target) = self
             .current_target()
@@ -112,10 +142,24 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
+        let previous = self.stashes.snapshot.clone();
+        let graph = self.stashes.graph.clone();
         pool.read_latest(latest, request, move || {
             Event::Stash(Box::new(StashEvent::List(
                 request,
-                stash::read_stashes(&target),
+                stash::read_stashes(&target).map(|snapshot| {
+                    let graph = if (snapshot.entries().is_empty() || !graph.is_empty())
+                        && previous
+                            .as_ref()
+                            .is_some_and(|s| s.entries() == snapshot.entries())
+                    {
+                        graph
+                    } else {
+                        // Missing objects must not disable the stash list or normal history.
+                        Arc::new(StashGraph::read(&snapshot).unwrap_or_default())
+                    };
+                    (snapshot, graph)
+                }),
             )))
         });
     }
@@ -342,11 +386,12 @@ impl Workspace {
             StashEvent::List(serial, result) if serial == self.stashes.list_request => {
                 self.stashes.loading = false;
                 self.browse.indicators.current.stash =
-                    result.as_ref().ok().map(|s| s.entries().len());
-                let snapshot = match result {
+                    result.as_ref().ok().map(|(s, _)| s.entries().len());
+                let (snapshot, graph) = match result {
                     Ok(snapshot) => snapshot,
                     Err(err) => {
                         self.stashes.snapshot = None;
+                        self.replace_stash_graph(Arc::default());
                         self.stashes.lists = Default::default();
                         self.stashes.patches = Default::default();
                         self.read_stash_files(None, false);
@@ -388,6 +433,7 @@ impl Workspace {
                 let keep_file = keep.is_some();
                 let selected = keep.or_else(|| entries.first()).cloned();
                 self.stashes.snapshot = Some(Arc::new(snapshot));
+                self.replace_stash_graph(graph);
                 if self.panel == Panel::Stash {
                     self.read_stash_files(selected, keep_file);
                 } else {

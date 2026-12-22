@@ -1209,6 +1209,7 @@ mod tests {
                 })
                 .collect(),
             is_unpushed: false,
+            stash: None,
         };
         let hidden = history::HiddenRefs::new(&target, &commit, commit.refs.iter(), 3).unwrap();
         let mut popup = Popup::for_hidden_refs(Default::default(), hidden);
@@ -1257,6 +1258,7 @@ mod tests {
             })
             .collect(),
             is_unpushed: false,
+            stash: None,
         };
         let mut a = Availability::default();
         a.graph.active = true;

@@ -52,7 +52,28 @@ fn test_repo(count: usize) -> (tempfile::TempDir, PathBuf) {
 #[test]
 #[ignore = "Requires a Windows desktop and a separate GPUI process"]
 fn native_graph_page_keys() {
-    let (_temp, root) = test_repo(120);
+    // Keep 120 visible rows, with the index snapshot at the selection anchor (row 2).
+    let (_temp, root) = test_repo(116);
+    for args in [
+        &["stash", "push", "-u", "-m", "graph navigation"][..],
+        &["commit", "--allow-empty", "-m", "tip"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=UI Test",
+                    "-c",
+                    "user.email=ui@example.test"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(root.join("example.txt"), "working tree\n").unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let finished = done.clone();
     gpui_platform::application()
@@ -130,6 +151,10 @@ fn native_graph_page_keys() {
                                         cx,
                                     ),
                                     1 | 4 | 7 if v.workspace.commits.len() == 120 => {
+                                        assert_eq!(
+                                            v.workspace.commits[2].stash,
+                                            Some(githalo::stash::StashPart::Staged)
+                                        );
                                         if step > 1 {
                                             assert_eq!(
                                                 v.workspace.selected_commit.as_ref(),

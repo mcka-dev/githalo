@@ -461,7 +461,7 @@ pub struct Workspace {
     pub history_window: crate::history::HistoryWindow,
     pub history_page_failed: bool,
     history_move: Option<crate::history::HistoryMove>,
-    pub history_scroll: Option<(crate::history::HistoryMove, usize, usize)>,
+    pub history_scroll: Option<(crate::history::HistoryMove, usize, Arc<Vec<Commit>>)>,
     pub selected_commit: Option<String>,
     pub selected_commits: Vec<String>,
     pub selection_anchor: Option<String>,

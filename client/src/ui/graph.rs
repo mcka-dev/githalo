@@ -10,6 +10,7 @@ use std::{
 
 use githalo::{
     history::FileLogEntry,
+    stash::StashPart,
     workspace::{Commit, CommitRefKind},
 };
 use gpui::{
@@ -66,6 +67,7 @@ fn is_head(commit: &Commit) -> bool {
 
 struct GraphRow {
     node: usize,
+    incoming_lane: usize,
     color: LaneColor,
     is_head: bool,
     incoming: Option<LaneColor>,
@@ -77,11 +79,20 @@ struct GraphRow {
 struct LaneColor {
     index: usize,
     is_unpushed: bool,
+    stash: bool,
 }
 
 impl LaneColor {
+    const STASH: Self = Self {
+        index: 0,
+        is_unpushed: false,
+        stash: true,
+    };
+
     fn resolve(self, palette: &ThemePalette) -> u32 {
-        if self.is_unpushed {
+        if self.stash {
+            palette.subtle
+        } else if self.is_unpushed {
             palette.graph_unpushed
         } else {
             palette.graph_colors[self.index % palette.graph_colors.len()]
@@ -138,26 +149,59 @@ impl Graph {
             let color = LaneColor {
                 index: sequence.next().unwrap(),
                 is_unpushed: head.is_unpushed,
+                stash: false,
             };
             lanes.push(Some((head.oid.as_str(), color)));
             color
         });
         let mut width = 1;
+        let mut stash_lane: Option<usize> = None;
         let rows = rows
             .map(|(commit, parents)| {
                 let is_head = is_head(commit);
+                let stash = commit.stash.is_some();
+                // Reserve the original branch first, even when its tip is the stash base.
+                let new_base = if commit.stash == Some(StashPart::Unstaged)
+                    && let Some(base) = parents.first()
+                    && !lanes.iter().flatten().any(|(id, _)| *id == base)
+                {
+                    let lane = free_lane(&mut lanes);
+                    lanes[lane] = Some((base.as_str(), LaneColor::STASH));
+                    Some(lane)
+                } else {
+                    None
+                };
                 let existing = lanes
                     .iter()
                     .position(|lane| lane.is_some_and(|(oid, _)| oid == commit.oid));
-                let node = existing.unwrap_or_else(|| free_lane(&mut lanes));
-                let incoming = lanes[node].take().map(|(_, color)| color);
-                let color = LaneColor {
-                    index: incoming.map_or_else(|| sequence.next().unwrap(), |color| color.index),
-                    is_unpushed: commit.is_unpushed,
+                let incoming_lane = existing.unwrap_or_else(|| free_lane(&mut lanes));
+                let incoming = lanes[incoming_lane].take().map(|(_, color)| color);
+                // Bring the third parent's curve back to the same column as the index.
+                let node = if commit.stash == Some(StashPart::Untracked) {
+                    stash_lane
+                        .filter(|&lane| lanes.get(lane).is_none_or(Option::is_none))
+                        .unwrap_or(incoming_lane)
+                } else {
+                    incoming_lane
+                };
+                if commit.stash == Some(StashPart::Unstaged) {
+                    stash_lane = Some(node);
+                }
+                let color = if stash {
+                    LaneColor::STASH
+                } else {
+                    LaneColor {
+                        index: incoming
+                            .filter(|c| !c.stash)
+                            .map_or_else(|| sequence.next().unwrap(), |color| color.index),
+                        is_unpushed: commit.is_unpushed,
+                        stash: false,
+                    }
                 };
                 let through = lanes
                     .iter()
                     .enumerate()
+                    .filter(|(index, _)| Some(*index) != new_base)
                     .filter_map(|(index, lane)| lane.map(|(_, idx)| (index, idx)))
                     .collect();
                 let parents = parents
@@ -178,7 +222,9 @@ impl Graph {
                                 },
                             );
                         }
-                        let (lane, parent_color) = if index == 0 {
+                        let (lane, parent_color) = if stash {
+                            (free_lane(&mut lanes), LaneColor::STASH)
+                        } else if index == 0 {
                             (node, color)
                         } else {
                             (
@@ -199,6 +245,7 @@ impl Graph {
                 }
                 GraphRow {
                     node,
+                    incoming_lane,
                     color,
                     is_head,
                     incoming,
@@ -467,7 +514,12 @@ pub(super) fn working_tree_cell(
     .flex_shrink_0()
 }
 
-pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl IntoElement {
+pub(super) fn cell(
+    graph: Option<Graph>,
+    row_index: usize,
+    width: f32,
+    stash: bool,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
@@ -475,6 +527,10 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
             let colors = t.graph_colors;
             let mid = bounds.center().y;
             let Some(graph) = &graph else {
+                if stash {
+                    paint_stash(window, point(bounds.left() + px(INSET), mid), t);
+                    return;
+                }
                 dot(
                     window,
                     point(bounds.left() + px(INSET), mid),
@@ -519,7 +575,17 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
                     }
                 };
             if let Some(color) = graph.incoming(row_index) {
-                vertical(window, top, mid, color.resolve(t), above);
+                if row.incoming_lane == row.node {
+                    vertical(window, top, mid, color.resolve(t), above);
+                } else {
+                    stroke.paint_branch(
+                        window,
+                        cx,
+                        point(at(row.incoming_lane), top),
+                        point(x, mid),
+                        color.resolve(t),
+                    );
+                }
             }
             for &(lane, color) in &row.parents {
                 let color = color.resolve(t);
@@ -530,7 +596,9 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
                     stroke.paint_branch(window, cx, point(x, mid), point(parent_x, bottom), color);
                 }
             }
-            if row.is_head {
+            if stash {
+                paint_stash(window, point(x, mid), t);
+            } else if row.is_head {
                 dot(window, point(x, mid), px(10.5), rgb(row_color).into());
                 dot(window, point(x, mid), px(7.0), rgb(t.panel).into());
                 dot(window, point(x, mid), px(3.8), rgb(row_color).into());
@@ -548,9 +616,69 @@ pub(super) fn cell(graph: Option<Graph>, row_index: usize, width: f32) -> impl I
     .flex_shrink_0()
 }
 
+fn paint_stash(window: &mut Window, center: Point<Pixels>, t: &ThemePalette) {
+    let stroke = LaneStroke::new(window.scale_factor());
+    let x = stroke.snap(center.x - px(4.5));
+    for offset in [-3., 0., 3.] {
+        let y = stroke.snap(center.y + px(offset) - stroke.width / 2.);
+        window.paint_quad(fill(
+            Bounds::new(point(x, y), size(px(9.), stroke.width)),
+            rgb(t.warning),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stash_layers_share_a_side_lane_without_changing_the_head_or_branch_color() {
+        let rows = [
+            (
+                "work",
+                vec!["head", "index", "files"],
+                Some(StashPart::Unstaged),
+            ),
+            ("index", vec!["head"], Some(StashPart::Staged)),
+            ("files", vec![], Some(StashPart::Untracked)),
+            ("head", vec!["base"], None),
+            ("base", vec![], None),
+        ];
+        let mut commits = rows.map(|(oid, parents, stash)| Commit {
+            oid: oid.into(),
+            parents: parents.into_iter().map(String::from).collect(),
+            subject: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            gravatar: None,
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+            is_unpushed: false,
+            stash,
+        });
+        commits[3].refs.push(githalo::workspace::CommitRef {
+            name: "main".into(),
+            kind: CommitRefKind::Head,
+        });
+        for with_worktree in [false, true] {
+            let graph = CommitGraphs::default()
+                .get(&commits, with_worktree)
+                .unwrap();
+            let rows = &graph.rows;
+            assert!(rows[..3].iter().all(|r| r.node == 1 && r.color.stash));
+            assert_eq!(rows[0].parents.len(), 3);
+            assert_eq!(rows[1].parents[0].0, 0);
+            assert!(rows[2].parents.is_empty());
+            assert_ne!(rows[2].incoming_lane, rows[2].node);
+            assert_eq!(rows[3].node, 0);
+            assert!(rows[3].is_head && !rows[3].color.stash);
+            assert_eq!(rows[3].color.index, 0);
+            assert_eq!(rows[3].incoming.unwrap().stash, !with_worktree);
+            assert_eq!(rows[0].through.len(), usize::from(with_worktree));
+        }
+    }
 
     #[test]
     fn working_tree_connects_only_to_visible_head_even_when_another_branch_is_first() {
@@ -565,6 +693,7 @@ mod tests {
             timestamp: None,
             refs: Vec::new(),
             is_unpushed: oid == "head",
+            stash: None,
         });
         commits[1].refs.push(githalo::workspace::CommitRef {
             name: "develop".into(),
@@ -622,6 +751,7 @@ mod tests {
             timestamp: None,
             refs: Vec::new(),
             is_unpushed,
+            stash: None,
         });
         let graph = Graph::from_commits(&commits);
         assert!(graph.rows[1].color.is_unpushed);

@@ -4,6 +4,7 @@ use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit, HistoryMove, HistoryWindow};
 use githalo::staging::DiffSide;
+use githalo::stash::{StashGraph, read_stashes};
 use githalo::worktree::WorktreeTarget;
 use gpui::{TitlebarOptions, WindowOptions, size, uniform_list};
 use std::sync::Arc;
@@ -249,7 +250,9 @@ impl DesktopView {
             log.revision = self.workspace.branch_filter.clone();
             log.limit = self.workspace.history_limit;
             // The main list may still show the previous branch while a read is pending.
-            if !self.workspace.history_loading {
+            if !self.workspace.history_loading && !self.workspace.stashes.loading {
+                log.branch_page = self.workspace.branch_history().clone();
+                log.stashes = self.workspace.stashes.graph.clone();
                 log.commits = self.workspace.commits.clone();
                 log.window = self.workspace.history_window.clone();
                 log.graph = self.cached_commit_graph(false);
@@ -337,7 +340,7 @@ enum Source {
 
 enum LoadedHistory {
     File(Vec<git_history::FileLogEntry>),
-    Repository((HistoryWindow, Vec<Commit>)),
+    Repository(HistoryWindow, Vec<Commit>, Arc<StashGraph>),
 }
 
 const LOG_REFS_FRACTION: f32 = 0.20;
@@ -360,6 +363,8 @@ struct Log {
     target: WorktreeTarget,
     selected_file: Option<CommitChangeFileTarget>,
     commits: Arc<Vec<Commit>>,
+    branch_page: Arc<Vec<Commit>>,
+    stashes: Arc<StashGraph>,
     graph: Option<graph::Graph>,
     selected: Option<usize>,
     files: Vec<ChangedFile>,
@@ -370,6 +375,17 @@ struct Log {
 }
 
 impl Log {
+    fn set_page(&mut self, window: HistoryWindow, commits: Vec<Commit>) {
+        self.window = window;
+        self.branch_page = Arc::new(commits);
+        self.commits = self
+            .stashes
+            .insert_into(&self.branch_page)
+            .map(Arc::new)
+            .unwrap_or_else(|| self.branch_page.clone());
+        self.graph = Some(graph::Graph::from_commits(&self.commits));
+    }
+
     fn files(&self) -> &[ChangedFile] {
         self.parents
             .get(self.parent)
@@ -394,6 +410,8 @@ impl Log {
             file_paths: None,
             visible: None,
             commits: Arc::default(),
+            branch_page: Arc::default(),
+            stashes: Arc::default(),
             graph: None,
             selected: None,
             files: Vec::new(),
@@ -535,7 +553,7 @@ impl Inspector {
         let token = Arc::new(());
         let cancel = Arc::downgrade(&token);
         let window = log.window.clone();
-        let commits = log.commits.clone();
+        let commits = log.branch_page.clone();
         let root = log.target.root.clone();
         let branch = log.revision.clone();
         let task = cx.background_spawn(async move {
@@ -560,14 +578,12 @@ impl Inspector {
                             return;
                         }
                     };
-                    let old_count = log.commits.len();
+                    let previous = log.commits.clone();
                     let old_start = log.window.start;
                     let mark = log.bookmark();
                     log.page_failed = false;
-                    log.window = window;
                     log.limit = commits.len();
-                    log.graph = Some(graph::Graph::from_commits(&commits));
-                    log.commits = Arc::new(commits);
+                    log.set_page(window, commits);
                     match direction {
                         HistoryMove::First => v.select_commit(0, cx),
                         HistoryMove::Last => {
@@ -580,8 +596,13 @@ impl Inspector {
                                 return;
                             }
                             let top = v.log_scroll.0.borrow().base_handle.logical_scroll_top().0;
-                            let new_top = (top + old_start).saturating_sub(log.window.start);
-                            history::preserve_top(&v.log_scroll, old_count, new_top);
+                            let new_top = previous
+                                .get(top)
+                                .and_then(|row| log.commits.iter().position(|c| c.oid == row.oid))
+                                .unwrap_or_else(|| {
+                                    (top + old_start).saturating_sub(log.window.start)
+                                });
+                            history::preserve_top(&v.log_scroll, previous.len(), new_top);
                             log.selected = None;
                             log.selection.clear();
                             log.anchor = None;
@@ -611,6 +632,7 @@ impl Inspector {
         log.page_failed = false;
         log.window = Default::default();
         log.commits = Arc::default();
+        log.branch_page = Arc::default();
         log.graph = None;
         log.file_paths = None;
         self.filter_log(cx);
@@ -623,8 +645,14 @@ impl Inspector {
                     git_history::file_log_at(&root, branch.as_deref().unwrap_or("HEAD"), &path)
                         .map(LoadedHistory::File)
                 }
-                None => HistoryWindow::first(&root, branch.as_deref(), limit)
-                    .map(LoadedHistory::Repository),
+                None => HistoryWindow::first(&root, branch.as_deref(), limit).map(
+                    |(window, commits)| {
+                        let stashes = read_stashes(&target)
+                            .and_then(|snapshot| StashGraph::read(&snapshot))
+                            .unwrap_or_default();
+                        LoadedHistory::Repository(window, commits, Arc::new(stashes))
+                    },
+                ),
             };
             (refs, history)
         });
@@ -646,11 +674,10 @@ impl Inspector {
                         log.file_paths = Some(paths);
                         v.filter_log_at(Some(&preferred), cx);
                     }
-                    Ok(LoadedHistory::Repository((window, commits))) => {
+                    Ok(LoadedHistory::Repository(window, commits, stashes)) => {
                         let log = v.log.as_mut().unwrap();
-                        log.window = window;
-                        log.graph = Some(graph::Graph::from_commits(&commits));
-                        log.commits = Arc::new(commits);
+                        log.stashes = stashes;
+                        log.set_page(window, commits);
                         v.filter_log_at(Some(&preferred), cx);
                     }
                     Err(e) => v.message = e,

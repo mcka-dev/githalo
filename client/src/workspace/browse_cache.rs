@@ -15,13 +15,19 @@ pub(super) struct Page {
 }
 
 impl Page {
+    pub fn index_rows(commits: &[Commit]) -> Arc<CommitIndex> {
+        Arc::new(
+            commits
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.oid.clone(), i))
+                .collect(),
+        )
+    }
+
     // Computed on the history worker, never on a repaint or navigation event.
     pub fn new(commits: Vec<Commit>) -> Self {
-        let index = commits
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.oid.clone(), i))
-            .collect();
+        let index = Self::index_rows(&commits);
         let cacheable = !commits.is_empty()
             && commits.len() <= 1000
             && commits
@@ -46,7 +52,7 @@ impl Page {
         Self {
             window: Default::default(),
             commits: Arc::new(commits),
-            index: Arc::new(index),
+            index,
             selected: None,
             cacheable,
         }
@@ -176,6 +182,8 @@ pub(super) enum TipSelection {
 
 #[derive(Default)]
 pub(super) struct BrowseCache {
+    // Keep Git's page offsets independent of the extra rows in the displayed graph.
+    pub branch_page: Option<Page>,
     pub indicators: super::indicators::IndicatorCache,
     pages: Recent<(WorktreeTarget, Option<String>), Page, 8>,
     pub wanted: Option<String>,
@@ -202,19 +210,20 @@ impl BrowseCache {
         }
     }
 
-    pub fn remember_selection(
-        &mut self,
-        target: &WorktreeTarget,
-        commits: &Arc<Vec<Commit>>,
-        oid: Option<&String>,
-    ) {
+    pub fn remember_selection(&mut self, target: &WorktreeTarget, oid: &str) {
+        let Some(active) = &self.branch_page else {
+            return;
+        };
+        if !active.index.contains_key(oid) {
+            return;
+        }
         if let Some((_, page)) = self
             .pages
             .0
             .iter_mut()
-            .find(|((t, _), p)| t == target && Arc::ptr_eq(&p.commits, commits))
+            .find(|((t, _), p)| t == target && Arc::ptr_eq(&p.commits, &active.commits))
         {
-            page.selected = oid.cloned();
+            page.selected = Some(oid.to_owned());
         }
     }
 

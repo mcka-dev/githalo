@@ -220,6 +220,132 @@ fn append_main(root: &Path, line: &str) -> String {
 }
 
 #[test]
+fn log_page_offsets_ignore_stash_rows() {
+    use std::io::Write;
+    let mut case = Harness::new();
+    let root = case.directory.path().join("paging");
+    git(
+        case.directory.path(),
+        &["init", "-q", "-b", "main", "paging"],
+    );
+    let root = root.canonicalize().unwrap();
+    git(&root, &["config", "user.name", "Graph"]);
+    git(&root, &["config", "user.email", "graph@example.test"]);
+    let mut import = git_command(&root)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for i in 0..235 {
+        writeln!(input, "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 3\n{i:03}\n", 1700000000 + i).unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    fs::write(root.join("new"), "new").unwrap();
+    git(&root, &["stash", "push", "-u", "-m", "tip"]);
+    let id = case.register(&root);
+    case.workspace.dispatch(Action::Select(id));
+    case.wait("first page", |w| !w.history_loading && !w.stashes.loading);
+    assert_eq!(case.workspace.commits.len(), 203);
+    let selected = case.workspace.commits[1].oid.clone();
+    case.workspace
+        .dispatch(Action::SelectCommit(selected.clone()));
+    case.workspace.dispatch(Action::LoadMoreHistory);
+    case.wait("append history", |w| !w.history_loading);
+    let w = &case.workspace;
+    assert_eq!(w.selected_commit.as_ref(), Some(&selected));
+    assert_eq!(w.commits.len(), 238);
+    assert_eq!(w.branch_history().len(), 235);
+    for (i, row) in w.commits[3..].iter().enumerate() {
+        assert_eq!(row.subject, format!("{:03}", 234 - i));
+    }
+    assert!(!w.history_window.more);
+}
+
+#[test]
+fn log_places_every_stash_at_its_base_and_updates_without_reloading_branches() {
+    let mut case = Harness::new();
+    let root = case.directory.path().join("graph");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Graph"]);
+    git(&root, &["config", "user.email", "graph@example.test"]);
+    fs::write(root.join("file"), "original").unwrap();
+    git(&root, &["add", "file"]);
+    git(&root, &["commit", "-qm", "index on main: ordinary commit"]);
+    git(&root, &["branch", "other"]);
+    fs::write(root.join("file"), "base").unwrap();
+    git(&root, &["commit", "-qam", "base"]);
+    let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    for label in ["older", "newer"] {
+        fs::write(root.join("file"), label).unwrap();
+        git(&root, &["add", "file"]);
+        fs::write(root.join("file"), "work").unwrap();
+        if label == "newer" {
+            fs::write(root.join("new"), "untracked").unwrap();
+            git(&root, &["stash", "push", "-u", "-m", label]);
+        } else {
+            git(&root, &["stash", "push", "-m", label]);
+        }
+    }
+    let id = case.register(&root);
+    case.workspace.dispatch(Action::Select(id));
+    case.wait("read graph and stash list", |w| {
+        !w.history_loading && !w.stashes.loading && w.stashes.snapshot.is_some()
+    });
+    let w = &case.workspace;
+    let rows = &w.commits;
+    use StashPart::{Staged, Unstaged, Untracked};
+    assert_eq!(
+        rows.iter().map(|c| c.stash).collect::<Vec<_>>(),
+        [
+            Some(Unstaged),
+            Some(Staged),
+            Some(Untracked),
+            Some(Unstaged),
+            Some(Staged),
+            None,
+            None
+        ]
+    );
+    assert_eq!(w.branch_history().len(), 2);
+    assert_eq!(w.selected_commit.as_deref(), Some(base.as_str()));
+    assert_eq!(
+        rows[0].parents,
+        [base.clone(), rows[1].oid.clone(), rows[2].oid.clone()]
+    );
+    assert_eq!(rows[3].parents, [base.clone(), rows[4].oid.clone()]);
+    assert_eq!(rows[5].oid, base);
+    assert!(rows[..5].iter().all(|c| !c.is_unpushed));
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(w.commit_position(&row.oid), Some(i));
+    }
+    case.workspace
+        .dispatch(Action::SetBranchFilter(Some("refs/heads/other".into())));
+    case.wait("filter out stash base", |w| !w.history_loading);
+    assert_eq!(case.workspace.commits.len(), 1);
+    assert!(case.workspace.commits[0].stash.is_none());
+    case.workspace
+        .dispatch(Action::SetBranchFilter(Some("HEAD".into())));
+    case.wait("restore stash base", |w| !w.history_loading);
+    assert_eq!(case.workspace.commits.len(), 7);
+    let removed = case.workspace.commits[0].oid.clone();
+    case.workspace
+        .dispatch(Action::SelectCommit(removed.clone()));
+    git(&root, &["stash", "drop", "stash@{0}"]);
+    case.action(StashAction::Reload);
+    case.wait("remove obsolete graph rows", |w| !w.stashes.loading);
+    assert_eq!(case.workspace.commits.len(), 4);
+    assert_eq!(case.workspace.commit_position(&removed), None);
+    assert_eq!(
+        case.workspace.selected_commit.as_deref(),
+        Some(base.as_str())
+    );
+}
+
+#[test]
 fn dropping_and_renaming_stashes_keep_branches_and_working_changes_available() {
     let mut case = Harness::new();
     let (id, root) = case.clone_worktree("stash-only");
@@ -263,10 +389,17 @@ fn dropping_and_renaming_stashes_keep_branches_and_working_changes_available() {
     assert_eq!(case.entry().oid, older);
     assert_eq!(case.entry().index, 0);
     run(&mut case, Some("renamed"));
+    assert!(
+        case.workspace
+            .commits
+            .iter()
+            .any(|c| c.oid == older && c.subject == "renamed")
+    );
     assert_eq!(case.entry().message, "renamed");
     assert_eq!(case.entry().oid, older);
     run(&mut case, None);
     assert!(case.snapshot().entries().is_empty());
+    assert!(case.workspace.commits.iter().all(|c| c.stash.is_none()));
     assert!(case.workspace.stashes.selected.is_none());
     assert!(git(&root, &["stash", "list"]).is_empty());
 }

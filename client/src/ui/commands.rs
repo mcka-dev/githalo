@@ -468,6 +468,14 @@ impl<'a> Availability<'a> {
         let history = v.workspace.panel == Panel::Repositories
             && v.workspace.selected_commit.is_some()
             && v.workspace.selected_commits.len() <= 1;
+        let branch_commit = || {
+            history
+                && v.workspace
+                    .selected_commit
+                    .as_deref()
+                    .and_then(|oid| v.workspace.commit_position(oid))
+                    .is_some_and(|i| v.workspace.commits[i].stash.is_none())
+        };
         match c {
             Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,
             Sync => v.can_start_repo_op() && v.has_sync_upstream(),
@@ -492,8 +500,8 @@ impl<'a> Availability<'a> {
             Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
                 v.active_worktree().is_some()
             }
-            Pick => history && v.can_start_cherry_pick(),
-            Revert | ResetCommit => history && v.can_start_repo_op(),
+            Pick => branch_commit() && v.can_start_cherry_pick(),
+            Revert | ResetCommit => branch_commit() && v.can_start_repo_op(),
             UndoLastCommit => v.active_worktree().is_some() && v.can_start_repo_op(),
             Stage if v.selected_conflict().is_some() => {
                 v.conflict_action_enabled(githalo::conflict_ops::ConflictAction::Stage)

@@ -19,11 +19,13 @@ use crate::{
 };
 
 mod content;
+mod graph;
 mod obstructions;
 mod removal;
 mod save;
 
 pub use content::{StashFile, StashPart, diff, diff_with_context, diff_with_options, files};
+pub use graph::StashGraph;
 pub use save::save_stash;
 
 const STASH_REF: &str = "refs/stash";

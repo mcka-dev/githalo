@@ -30,7 +30,9 @@ impl Compact {
         for i in 1..page.len() {
             let prev = &page[i - 1];
             let next = &page[i];
-            let connected = prev.parents.len() == 1
+            let connected = prev.stash.is_none()
+                && next.stash.is_none()
+                && prev.parents.len() == 1
                 && prev.parents[0] == next.oid
                 && children.get(next.oid.as_str()) == Some(&1)
                 && prev.is_unpushed == next.is_unpushed;
@@ -128,6 +130,7 @@ mod tests {
                 timestamp: None,
                 refs: vec![],
                 is_unpushed: false,
+                stash: None,
             })
             .collect()
     }

@@ -231,7 +231,7 @@ impl DesktopView {
         items.push(menu_rule());
         let is_head = super::branches::GraphBranch::allows_undo(branch, &commit.refs);
         let can_undo = can_pick && is_head && !commit.parents.is_empty();
-        if can_pick {
+        if can_pick && commit.stash.is_none() {
             let pick_oid = commit.oid.clone();
             items.push(menu_item(
                 "context-cherry-pick",
@@ -294,7 +294,7 @@ impl DesktopView {
                     },
                 ));
             }
-        } else {
+        } else if commit.stash.is_none() {
             let reason = if self.has_ongoing_operation() {
                 tr!(CHERRY_PICK_DIALOG_BUSY)
             } else {
@@ -313,8 +313,10 @@ impl DesktopView {
                     .into_any_element(),
             );
         }
-        items.push(menu_rule());
-        if self.daily_can_write() && branch.is_none() {
+        if commit.stash.is_none() {
+            items.push(menu_rule());
+        }
+        if self.daily_can_write() && branch.is_none() && commit.stash.is_none() {
             let push_oid = commit.oid.clone();
             let push_subject = commit.subject.clone();
             items.push(menu_item(
@@ -328,7 +330,7 @@ impl DesktopView {
                 },
             ));
         }
-        if self.daily_can_write() {
+        if self.daily_can_write() && commit.stash.is_none() {
             let branch_oid = commit.oid.clone();
             let branch_subject = commit.subject.clone();
             items.push(menu_item(
@@ -576,7 +578,8 @@ impl DesktopView {
             ));
             items.push(menu_rule());
         }
-        if can_pick {
+        let contains_stash = selected.iter().any(|c| c.stash.is_some());
+        if can_pick && !contains_stash {
             let pick_oids: Vec<String> = selected.iter().map(|c| c.oid.clone()).collect();
             items.push(menu_item(
                 "multi-context-cherry-pick",
@@ -602,7 +605,7 @@ impl DesktopView {
                     view.open_batch_revert_dialog(revert_oids.clone(), window, cx);
                 },
             ));
-        } else {
+        } else if !contains_stash {
             let reason = if self.has_ongoing_operation() {
                 tr!(CHERRY_PICK_DIALOG_BUSY)
             } else {
@@ -621,7 +624,9 @@ impl DesktopView {
                     .into_any_element(),
             );
         }
-        items.push(menu_rule());
+        if !contains_stash {
+            items.push(menu_rule());
+        }
         let all_oids = selected
             .iter()
             .map(|c| c.oid.as_str())

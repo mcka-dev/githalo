@@ -60,6 +60,8 @@ pub struct Commit {
     pub refs: Vec<CommitRef>,
     /// True when no locally known remote-tracking branch contains this commit.
     pub is_unpushed: bool,
+    /// Only set on rows inserted from the active stash reflog.
+    pub stash: Option<crate::stash::StashPart>,
 }
 
 impl Commit {
@@ -92,6 +94,7 @@ impl Commit {
             author_email,
             refs: Vec::new(),
             is_unpushed: false,
+            stash: None,
         })
     }
 }
@@ -563,21 +566,44 @@ fn read_log(root: &Path, mut cmd: Command, endpoints: Vec<u8>) -> Result<Vec<Com
         (data, refs.join().unwrap_or_default())
     });
     let data = data?;
+    let mut commits = parse_commit_log(&data)?;
+    for commit in &mut commits {
+        commit.refs = refs_by_oid.remove(&commit.oid).unwrap_or_default();
+    }
+    mark_unpushed(root, &mut commits);
+    Ok(commits)
+}
+
+// Read the snapshots in one process without walking their ancestry or decorating refs.
+pub(crate) fn snapshot_commits(root: &Path, revisions: &[u8]) -> Result<Vec<Commit>, String> {
+    let mut cmd = read_command(root);
+    cmd.args([
+        "log",
+        "--no-walk=unsorted",
+        "--no-show-signature",
+        "--no-color",
+        "--no-notes",
+        "-z",
+        COMMIT_LOG_FORMAT,
+        "--stdin",
+    ]);
+    parse_commit_log(&run_with_stdin(&mut cmd, revisions)?)
+}
+
+fn parse_commit_log(data: &[u8]) -> Result<Vec<Commit>, String> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut iter = fields(&data);
+    let mut iter = fields(data);
     let mut commits = Vec::new();
     while let Some(oid) = iter.next() {
-        let mut commit = Commit::from_log_fields(
+        let commit = Commit::from_log_fields(
             String::from_utf8_lossy(oid).into_owned(),
             &mut iter,
             tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD),
         )?;
-        commit.refs = refs_by_oid.remove(&commit.oid).unwrap_or_default();
         commits.push(commit);
     }
-    mark_unpushed(root, &mut commits);
     Ok(commits)
 }
 
@@ -2747,6 +2773,7 @@ mod tests {
             timestamp: Some(authored.timestamp()),
             refs: vec![],
             is_unpushed: false,
+            stash: None,
         };
         let exact = authored.format("%Y-%m-%d %H:%M:%S").to_string();
         let minutes = authored.format("%Y-%m-%d %H:%M").to_string();

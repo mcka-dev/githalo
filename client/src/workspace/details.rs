@@ -243,6 +243,7 @@ impl Workspace {
         self.selected_commit_refs = Arc::default();
         self.commit_refs_loading = false;
         self.commits = Arc::default();
+        self.browse.branch_page = None;
         self.history_window = Default::default();
         self.history_scroll = None;
         self.commit_index = Arc::default();
@@ -329,6 +330,40 @@ impl Workspace {
         self.commit_index.get(oid).copied()
     }
 
+    /// The Git page without extra stash rows, used for navigation and detached logs.
+    pub fn branch_history(&self) -> &Arc<Vec<Commit>> {
+        self.browse
+            .branch_page
+            .as_ref()
+            .map_or(&self.commits, |page| &page.commits)
+    }
+
+    fn display_history_page(&mut self, page: Page) {
+        self.history_window = page.window.clone();
+        let unchanged = self
+            .browse
+            .branch_page
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.commits, &page.commits));
+        self.browse.branch_page = Some(page);
+        if !unchanged {
+            self.rebuild_log_rows();
+        }
+    }
+
+    pub(super) fn rebuild_log_rows(&mut self) {
+        let Some(page) = &self.browse.branch_page else {
+            return;
+        };
+        if let Some(rows) = self.stashes.graph.insert_into(&page.commits) {
+            self.commit_index = Page::index_rows(&rows);
+            self.commits = Arc::new(rows);
+        } else {
+            self.commits = page.commits.clone();
+            self.commit_index = page.index.clone();
+        }
+    }
+
     fn restore_history(&mut self) {
         let Some(page) = self
             .browse_target()
@@ -336,13 +371,11 @@ impl Workspace {
         else {
             return;
         };
-        self.commits = page.commits;
-        self.history_window = page.window;
-        self.commit_index = page.index;
         self.history_limit = self
             .history_limit
-            .max(self.commits.len().div_ceil(history::RECENT_LIMIT) * history::RECENT_LIMIT);
-        let tip = self.commits[0].oid.clone();
+            .max(page.commits.len().div_ceil(history::RECENT_LIMIT) * history::RECENT_LIMIT);
+        let tip = page.commits[0].oid.clone();
+        self.display_history_page(page.clone());
         let selected = self
             .browse
             .wanted
@@ -402,7 +435,7 @@ impl Workspace {
         self.history_loading = true;
         let latest = self.latest_history_request.clone();
         let generation = latest.clone();
-        let previous = self.commits.clone();
+        let previous = self.branch_history().clone();
         self.runtime.detail.read_latest(latest, tag, move || {
             let _timer =
                 crate::git::performance::Timer::start(crate::git::performance::Metric::History);
@@ -460,15 +493,15 @@ impl Workspace {
         }
         self.browse
             .store_page(target.clone(), self.branch_filter.clone(), &page);
-        self.history_scroll = direction.map(|d| (d, self.history_window.start, self.commits.len()));
-        self.history_window = page.window;
-        self.commits = page.commits;
-        self.commit_index = page.index;
+        self.history_scroll =
+            direction.map(|d| (d, self.history_window.start, self.commits.clone()));
+        let tip = page.commits.first().map(|c| c.oid.clone());
+        self.display_history_page(page);
         if let Some(direction) = direction {
             use history::HistoryMove::*;
-            self.history_limit = self.commits.len().max(history::RECENT_LIMIT);
+            self.history_limit = self.branch_history().len().max(history::RECENT_LIMIT);
             let edge = match direction {
-                First => self.commits.first(),
+                First => self.commits.iter().find(|c| c.stash.is_none()),
                 Last => self.commits.last(),
                 Older | Newer => None,
             };
@@ -492,7 +525,7 @@ impl Workspace {
                 self.select_commit(&oid);
                 return;
             }
-            if let Some(oid) = self.commits.first().map(|commit| commit.oid.clone()) {
+            if let Some(oid) = tip.clone() {
                 self.select_commit(&oid);
                 return;
             }
@@ -526,11 +559,10 @@ impl Workspace {
             {
                 self.select_commits(&kept, primary.as_deref(), anchor.as_deref());
             } else if let [oid] = kept.as_slice() {
-                self.browse
-                    .remember_selection(&target, &self.commits, Some(oid));
+                self.browse.remember_selection(&target, oid);
                 self.request_commit_refs(&target, oid, true);
             }
-        } else if let Some(oid) = self.commits.first().map(|c| c.oid.clone()) {
+        } else if let Some(oid) = tip {
             self.select_commit(&oid);
         } else {
             self.selected_commit = None;
@@ -623,8 +655,7 @@ impl Workspace {
         self.latest_changes_request.store(tag, Ordering::Relaxed);
         let key = self.detail_key(&target);
         if let Some(key) = &key {
-            self.browse
-                .remember_selection(&target, &self.commits, Some(&key.oid));
+            self.browse.remember_selection(&target, &key.oid);
             self.request_commit_refs(&target, &key.oid, same_selection);
             if let Some(snapshot) = self.browse.details(key) {
                 self.display_changes(snapshot);

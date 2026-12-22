@@ -1426,8 +1426,13 @@ impl DesktopView {
                             }))
                     })
                     .when(!git_ready, |item| item.opacity(0.52))
-                    .when(filter.is_empty(), |row| {
-                        row.child(super::graph::cell(log.graph.clone(), index, graph_width))
+                    .when(filter.is_empty(), |item| {
+                        item.child(super::graph::cell(
+                            log.graph.clone(),
+                            index,
+                            graph_width,
+                            row.stash.is_some(),
+                        ))
                     })
                     .child(elide(label).flex_1().min_w_0())
                     .into_any_element()
