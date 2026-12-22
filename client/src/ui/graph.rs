@@ -22,7 +22,7 @@ use super::components::{ThemePalette, dot, theme};
 
 const COLOR_COUNT: usize = 8;
 const SPACING: f32 = 12.;
-const INSET: f32 = 8.;
+pub(super) const INSET: f32 = 8.;
 
 #[derive(Clone)]
 pub(super) struct Graph {

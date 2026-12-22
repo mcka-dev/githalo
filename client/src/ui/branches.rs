@@ -409,9 +409,19 @@ pub(super) struct CheckoutAndRebaseDialog {
     pub(super) autostash: bool,
 }
 
-const STASH_SECTION: &str = "section:stashes";
+pub(super) const STASH_SECTION: &str = "section:stashes";
 
-fn append_stash_rows(
+pub(super) fn stash_row_labels(entry: &StashEntry) -> (String, String) {
+    let time = entry
+        .saved_at_secs()
+        .map(saved_at_label)
+        .unwrap_or_default();
+    let hint = format!("stash@{{{}}} · {time}\n{}", entry.index, entry.message);
+    let short = time.split_whitespace().last().unwrap_or_default();
+    (format!("{short}  {}", entry.message), hint)
+}
+
+pub(super) fn append_stash_rows(
     rows: &mut Vec<BranchTreeRow>,
     entries: &[StashEntry],
     query: &str,
@@ -3872,20 +3882,11 @@ fn render_branch_row(
     };
     match row {
         BranchTreeRow::Stash { key, entry } => {
-            let time = entry
-                .saved_at_secs()
-                .map(saved_at_label)
-                .unwrap_or_default();
-            let hint = format!("stash@{{{}}} · {time}\n{}", entry.index, entry.message);
-            let short_time = time.split_whitespace().last().unwrap_or_default();
+            let (label, hint) = stash_row_labels(&entry);
             base.aria_label(hint.clone())
                 .tooltip(tooltip(hint))
                 .child(icon(Icon::Stack, theme().warning))
-                .child(
-                    elide(format!("{short_time}  {}", entry.message))
-                        .flex_1()
-                        .text_size(rems(0.8125)),
-                )
+                .child(elide(label).flex_1().text_size(rems(0.8125)))
                 .on_click(
                     window.listener_for(entity, move |v, e: &gpui::ClickEvent, w, cx| {
                         v.handle_branch_row_click(&click_row, e.click_count(), false, w, cx);

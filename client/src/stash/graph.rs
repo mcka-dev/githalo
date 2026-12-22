@@ -7,6 +7,7 @@ use std::fmt::Write;
 #[derive(Default)]
 pub struct StashGraph {
     groups: HashMap<String, Vec<Commit>>,
+    owners: HashMap<String, Vec<usize>>,
 }
 
 impl StashGraph {
@@ -30,6 +31,21 @@ impl StashGraph {
         let commits = history::snapshot_commits(&snapshot.worktree().root, revisions.as_bytes())?;
         let mut objects: HashMap<_, _> = commits.into_iter().map(|c| (c.oid.clone(), c)).collect();
         let mut graph = Self::default();
+        // Keep the actual reflog positions, including all owners of a shared snapshot.
+        for entry in snapshot.entries() {
+            if let Some(work) = objects.get(&entry.oid)
+                && matches!(work.parents.len(), 2 | 3)
+                && work.parents[0] == entry.base_oid
+            {
+                for oid in std::iter::once(&work.oid).chain(&work.parents[1..]) {
+                    graph
+                        .owners
+                        .entry(oid.clone())
+                        .or_default()
+                        .push(entry.index);
+                }
+            }
+        }
         // Two stashes can share an index object. Emit it once, below both children.
         for entry in entries.into_iter().rev() {
             let Some(mut work) = objects.remove(&entry.oid) else {
@@ -63,8 +79,22 @@ impl StashGraph {
         self.groups.is_empty()
     }
 
+    /// Reflog positions in this snapshot, newest first. Only for display.
+    pub fn indices_for(&self, oid: &str) -> &[usize] {
+        self.owners.get(oid).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns decorated rows only when the current history page contains a stash base.
     pub fn insert_into(&self, commits: &[Commit]) -> Option<Vec<Commit>> {
+        self.insert_visible_into(commits, |_| true)
+    }
+
+    /// Keep a shared index or untracked snapshot while any owning stash is visible.
+    pub fn insert_visible_into(
+        &self,
+        commits: &[Commit],
+        visible: impl Fn(usize) -> bool,
+    ) -> Option<Vec<Commit>> {
         if self.groups.is_empty() || !commits.iter().any(|c| self.groups.contains_key(&c.oid)) {
             return None;
         }
@@ -76,11 +106,12 @@ impl StashGraph {
                     group
                         .iter()
                         .filter(|c| !existing.contains(c.oid.as_str()))
+                        .filter(|c| self.indices_for(&c.oid).iter().copied().any(&visible))
                         .cloned(),
                 );
             }
             rows.push(base.clone());
         }
-        Some(rows)
+        (rows.len() > commits.len()).then_some(rows)
     }
 }

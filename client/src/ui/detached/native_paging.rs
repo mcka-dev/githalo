@@ -236,6 +236,22 @@ fn native_graph_page_keys() {
                                     }
                                     match step {
                                         11 => {
+                                            use crate::ui::list_keys::Move;
+                                            assert!(matches!(
+                                                log.refs.last(),
+                                                Some(branches::BranchTreeRow::Stash { .. })
+                                            ));
+                                            let page = log.branch_page.clone();
+                                            v.move_log_ref(&Move::Last, w, cx);
+                                            v.move_log_ref(&Move::Toggle, w, cx);
+                                            assert!(Arc::ptr_eq(
+                                                &page,
+                                                &v.log.as_ref().unwrap().commits
+                                            ));
+                                            v.move_log_ref(&Move::Open, w, cx);
+                                            let log = v.log.as_ref().unwrap();
+                                            assert_eq!(log.commits.len(), 120);
+                                            assert_eq!(log.selected, Some(1));
                                             v.select_nodes(2, false, false, cx);
                                             v.log_graph_focus.focus(w, cx);
                                         }

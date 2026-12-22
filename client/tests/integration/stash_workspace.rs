@@ -318,6 +318,12 @@ fn log_places_every_stash_at_its_base_and_updates_without_reloading_branches() {
     );
     assert_eq!(rows[3].parents, [base.clone(), rows[4].oid.clone()]);
     assert_eq!(rows[5].oid, base);
+    for (row, expected) in
+        rows.iter()
+            .zip([Some(0), Some(0), Some(0), Some(1), Some(1), None, None])
+    {
+        assert_eq!(w.stashes.graph.indices_for(&row.oid), expected.as_slice());
+    }
     assert!(rows[..5].iter().all(|c| !c.is_unpushed));
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(w.commit_position(&row.oid), Some(i));
@@ -339,6 +345,16 @@ fn log_places_every_stash_at_its_base_and_updates_without_reloading_branches() {
     case.wait("remove obsolete graph rows", |w| !w.stashes.loading);
     assert_eq!(case.workspace.commits.len(), 4);
     assert_eq!(case.workspace.commit_position(&removed), None);
+    assert!(
+        case.workspace
+            .stashes
+            .graph
+            .indices_for(&removed)
+            .is_empty()
+    );
+    for row in &case.workspace.commits[..2] {
+        assert_eq!(case.workspace.stashes.graph.indices_for(&row.oid), &[0]);
+    }
     assert_eq!(
         case.workspace.selected_commit.as_deref(),
         Some(base.as_str())
@@ -351,18 +367,45 @@ fn dropping_and_renaming_stashes_keep_branches_and_working_changes_available() {
     let (id, root) = case.clone_worktree("stash-only");
     for label in ["older", "newer"] {
         append_main(&root, &format!("\n// {label}\n"));
-        git(&root, &["stash", "push", "-m", label]);
+        // Identical index trees and timestamps produce one shared index commit.
+        run_git(
+            git_command(&root)
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(["stash", "push", "-m", label]),
+        );
     }
     case.select_stashes(id);
+    let index_oid = git(&root, &["rev-parse", "stash@{0}^2"]);
+    assert_eq!(
+        case.workspace.stashes.graph.indices_for(index_oid.trim()),
+        &[0, 1]
+    );
     case.wait("load branches and working changes", |w| {
         w.daily.branches.is_some()
             && w.daily.changes.is_some()
+            && !w.history_loading
+            && !w.branch_history().is_empty()
             && !w.daily.branches_loading
             && !w.daily.changes_loading
     });
     let branches = case.workspace.daily.branches.clone().unwrap();
     let changes = case.workspace.daily.changes.clone().unwrap();
     let older = case.snapshot().entries()[1].oid.clone();
+    let graph = &case.workspace.stashes.graph;
+    let page = case.workspace.branch_history();
+    for entry in case.snapshot().entries() {
+        let rows = graph
+            .insert_visible_into(page, |i| i == entry.index)
+            .unwrap();
+        let layers = rows
+            .iter()
+            .filter(|c| c.stash.is_some())
+            .map(|c| c.oid.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(layers, [entry.oid.as_str(), index_oid.trim()]);
+    }
+    assert!(graph.insert_visible_into(page, |_| false).is_none());
     let run = |case: &mut Harness, rename: Option<&str>| {
         let snapshot = case.snapshot();
         let entry = case.entry();
@@ -396,6 +439,10 @@ fn dropping_and_renaming_stashes_keep_branches_and_working_changes_available() {
             .any(|c| c.oid == older && c.subject == "renamed")
     );
     assert_eq!(case.entry().message, "renamed");
+    assert_eq!(
+        case.workspace.stashes.graph.indices_for(index_oid.trim()),
+        &[0]
+    );
     assert_eq!(case.entry().oid, older);
     run(&mut case, None);
     assert!(case.snapshot().entries().is_empty());

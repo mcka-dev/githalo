@@ -59,13 +59,55 @@ pub(super) struct StashSaveForm {
     keep_index: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StashOperation {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StashOperation {
     Apply,
     Pop,
     Rename,
     Drop,
     Branch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StashMenuAction {
+    CopyMessage,
+    CompareHead,
+    CompareCommit,
+    Review(StashOperation),
+}
+
+impl StashMenuAction {
+    pub(super) const ALL: [Self; 8] = [
+        Self::CopyMessage,
+        Self::CompareHead,
+        Self::CompareCommit,
+        Self::Review(StashOperation::Apply),
+        Self::Review(StashOperation::Rename),
+        Self::Review(StashOperation::Pop),
+        Self::Review(StashOperation::Branch),
+        Self::Review(StashOperation::Drop),
+    ];
+
+    pub(super) fn separator(self) -> bool {
+        matches!(
+            self,
+            Self::Review(StashOperation::Apply | StashOperation::Drop)
+        )
+    }
+
+    pub(super) fn description(self) -> (&'static str, &'static str) {
+        use StashOperation::*;
+        match self {
+            Self::CopyMessage => ("stash-copy-message", tr!(STASH_PANEL_COPY_MESSAGE)),
+            Self::CompareHead => ("stash-compare-head", tr!(STASH_PANEL_COMPARE_HEAD)),
+            Self::CompareCommit => ("stash-compare-commit", tr!(STASH_PANEL_COMPARE_COMMIT)),
+            Self::Review(Apply) => ("stash-apply", tr!(STASH_PANEL_APPLY_STASH)),
+            Self::Review(Rename) => ("stash-rename", tr!(STASH_PANEL_RENAME)),
+            Self::Review(Pop) => ("stash-pop", tr!(STASH_PANEL_APPLY_REMOVE_ACTION)),
+            Self::Review(Branch) => ("stash-branch", tr!(STASH_PANEL_RESTORE_NEW_BRANCH_ACTION)),
+            Self::Review(Drop) => ("stash-drop", tr!(STASH_PANEL_DELETE_STASH_ACTION)),
+        }
+    }
 }
 
 pub(super) struct StashReview {
@@ -1020,86 +1062,82 @@ impl DesktopView {
         if self.workspace.stashes.selected.as_ref() != Some(entry) {
             return vec![];
         }
-        let message = entry.message.clone();
-        let mut items = vec![menu_item(
-            "stash-copy-message",
-            tr!(STASH_PANEL_COPY_MESSAGE),
-            None,
-            cx,
-            move |v, _, w, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(message.clone()));
-                v.close_overlay(w, cx);
-            },
-        )];
-        let head = self
-            .stash_snapshot()
-            .and_then(|s| s.head_oid())
-            .map(str::to_owned);
-        for (id, label, from) in [
-            ("stash-compare-head", tr!(STASH_PANEL_COMPARE_HEAD), head),
-            (
-                "stash-compare-commit",
-                tr!(STASH_PANEL_COMPARE_COMMIT),
-                self.workspace.selected_commit.clone(),
-            ),
-        ] {
-            if let Some(from) = from {
-                let expected = entry.clone();
-                items.push(menu_item(id, label, None, cx, move |v, _, w, cx| {
-                    v.close_overlay(w, cx);
-                    if v.workspace.stashes.selected.as_ref() == Some(&expected) {
-                        v.open_compare_revisions_labeled(
-                            from.clone(),
-                            expected.oid.clone(),
-                            None,
-                            Some(stash_selector(&expected)),
-                            w,
-                            cx,
-                        );
-                    }
-                }));
+        let mut items = Vec::new();
+        for action in StashMenuAction::ALL {
+            if action == StashMenuAction::CompareHead
+                && self.stash_snapshot().and_then(|s| s.head_oid()).is_none()
+                || action == StashMenuAction::CompareCommit
+                    && self.workspace.selected_commit.is_none()
+            {
+                continue;
             }
-        }
-        items.push(menu_rule());
-        for (key, label, op) in [
-            (
-                "stash-apply",
-                tr!(STASH_PANEL_APPLY_STASH),
-                StashOperation::Apply,
-            ),
-            (
-                "stash-rename",
-                tr!(STASH_PANEL_RENAME),
-                StashOperation::Rename,
-            ),
-            (
-                "stash-pop",
-                tr!(STASH_PANEL_APPLY_REMOVE_ACTION),
-                StashOperation::Pop,
-            ),
-            (
-                "stash-branch",
-                tr!(STASH_PANEL_RESTORE_NEW_BRANCH_ACTION),
-                StashOperation::Branch,
-            ),
-            (
-                "stash-drop",
-                tr!(STASH_PANEL_DELETE_STASH_ACTION),
-                StashOperation::Drop,
-            ),
-        ] {
-            if op == StashOperation::Drop {
+            if action.separator() {
                 items.push(menu_rule());
             }
+            let (key, label) = action.description();
             let expected = entry.clone();
             items.push(menu_item(key, label, None, cx, move |v, _, w, cx| {
                 v.close_overlay(w, cx);
                 if v.workspace.stashes.selected.as_ref() == Some(&expected) {
-                    v.open_stash_review(op, w, cx);
+                    v.run_stash_menu_action(
+                        action,
+                        &expected,
+                        v.workspace.selected_commit.clone(),
+                        w,
+                        cx,
+                    );
                 }
             }));
         }
         items
+    }
+
+    pub(super) fn run_stash_menu_action(
+        &mut self,
+        action: StashMenuAction,
+        entry: &StashEntry,
+        selected: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self
+            .stash_snapshot()
+            .filter(|s| s.entries().get(entry.index) == Some(entry))
+        else {
+            return;
+        };
+        match action {
+            StashMenuAction::CopyMessage => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.message.clone()))
+            }
+            StashMenuAction::CompareHead | StashMenuAction::CompareCommit => {
+                let from = if action == StashMenuAction::CompareHead {
+                    snapshot.head_oid().map(str::to_owned)
+                } else {
+                    selected
+                };
+                if let Some(from) = from {
+                    self.open_compare_revisions_labeled(
+                        from,
+                        entry.oid.clone(),
+                        None,
+                        Some(stash_selector(entry)),
+                        w,
+                        cx,
+                    );
+                }
+            }
+            StashMenuAction::Review(op) => {
+                // A detached log may target the remembered entry while the main window
+                // is on another panel. The confirmation belongs to the active Stash tab.
+                if (self.stash_patch_available()
+                    && self.workspace.stashes.selected.as_ref() == Some(entry))
+                    || self.select_tree_stash(entry, cx)
+                {
+                    self.open_stash_review(op, w, cx);
+                }
+            }
+        }
     }
 
     fn stash_files(&self, entry: &StashEntry, cx: &mut Context<Self>) -> AnyElement {

@@ -1,4 +1,5 @@
 use super::change_menu::{FileAction, FileState};
+use super::stash::StashMenuAction;
 use super::*;
 use Item::*;
 use workflow::APPLICATION_BAR_HEIGHT;
@@ -138,6 +139,7 @@ pub(super) enum Item {
     LogUndo,
     LogPush,
     LogRef(commands::Command, bool),
+    LogStash(StashMenuAction, bool),
     HiddenRef(usize),
     Changed(FileAction),
     Previous,
@@ -179,6 +181,7 @@ impl Item {
             return false;
         }
         match self {
+            LogStash(_, enabled) => enabled,
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
             LogRef(action, enabled) => {
                 enabled
@@ -249,6 +252,7 @@ impl Item {
             CopyHash => (tr!(EDITOR_COPY_COMMIT_HASH), "Ctrl+C"),
             CopyMessage => (tr!(CHERRY_PICK_DIALOG_COPY_COMMIT_MESSAGE), ""),
             LogAt => (tr!(WORKFLOW_HISTORY), commands::FILE_LOG_SHORTCUT),
+            LogStash(action, _) => (action.description().1, ""),
             LogWorking => (tr!(COMMIT_WORKING_TREE), ""),
             LogPick => (tr!(CHERRY_PICK_DIALOG_CHERRY_PICK_COMMIT_ACTION), ""),
             LogRevert => (tr!(CHERRY_PICK_DIALOG_REVERT_COMMIT_ACTION), ""),
@@ -346,6 +350,7 @@ pub(super) struct Popup {
     items: Rc<[Item]>,
     commit: Option<Rc<CommitContext>>,
     hidden: Option<Rc<history::HiddenRefs>>,
+    pub(super) stash: Option<Rc<githalo::stash::StashEntry>>,
     selected: Option<usize>,
 }
 
@@ -389,6 +394,7 @@ impl Popup {
             position: Default::default(),
             items: sections(kind)[section].1.into(),
             hidden: None,
+            stash: None,
             commit: None,
             selected: None,
         }
@@ -406,6 +412,7 @@ impl Popup {
             position,
             items: items.into(),
             hidden: None,
+            stash: None,
             commit: None,
             selected: None,
         }
@@ -420,6 +427,7 @@ impl Popup {
                 TakeLeft, TakeRight, Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Save,
             ]),
             hidden: None,
+            stash: None,
             commit: None,
             selected: None,
         }
@@ -484,6 +492,7 @@ impl Popup {
             selected: items.iter().position(|i| i.enabled(availability)),
             items,
             hidden: None,
+            stash: None,
             commit: commit.map(Rc::new),
         }
     }
@@ -498,6 +507,7 @@ impl Popup {
             position,
             items: (0..hidden.len()).map(HiddenRef).collect(),
             hidden: Some(hidden),
+            stash: None,
             commit: None,
             selected: Some(0),
         }
@@ -516,6 +526,30 @@ impl Popup {
         Some((self.position, hidden.choice(index)?))
     }
 
+    pub(super) fn for_stash(
+        position: Point<Pixels>,
+        entry: &githalo::stash::StashEntry,
+        enabled: impl Fn(StashMenuAction) -> bool,
+    ) -> Self {
+        let mut items = Vec::new();
+        for action in StashMenuAction::ALL {
+            if action.separator() {
+                items.push(Changed(FileAction::Rule));
+            }
+            items.push(LogStash(action, enabled(action)));
+        }
+        Self {
+            scroll: Default::default(),
+            section: None,
+            position,
+            items: items.into(),
+            hidden: None,
+            stash: Some(Rc::new(entry.clone())),
+            commit: None,
+            selected: Some(0),
+        }
+    }
+
     pub(super) fn for_log_file(position: Point<Pixels>, state: FileState) -> Self {
         const ITEMS: [Item; FileAction::MENU.len()] = {
             let mut list = [Changed(FileAction::Rule); FileAction::MENU.len()];
@@ -532,6 +566,7 @@ impl Popup {
             position,
             items: Rc::new(ITEMS),
             hidden: None,
+            stash: None,
             commit: None,
             selected: FileAction::MENU.iter().position(|a| a.enabled(state)),
         }
@@ -1078,6 +1113,50 @@ mod tests {
     }
 
     #[test]
+    fn stash_popup_keeps_the_clicked_entry_and_disables_unavailable_actions() {
+        use super::super::stash::StashOperation;
+        use branches::test_git as git;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--initial-branch=main"]);
+        git(root, &["config", "user.name", "UI Test"]);
+        git(root, &["config", "user.email", "ui@example.test"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        std::fs::write(root.join("note"), "changed").unwrap();
+        git(root, &["stash", "push", "-u", "-m", "note"]);
+        let snapshot = githalo::stash::read_stashes(&githalo::worktree::WorktreeTarget {
+            id: githalo::worktree::WorktreeId::new(1).unwrap(),
+            root: root.canonicalize().unwrap(),
+            path_revision: 0,
+        })
+        .unwrap();
+        let entry = &snapshot.entries()[0];
+        let popup = Popup::for_stash(Default::default(), entry, |a| {
+            a == StashMenuAction::CopyMessage
+        });
+        assert_eq!(popup.stash.as_deref(), Some(entry));
+        let actions = popup
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                LogStash(action, _) => Some(*action),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actions, StashMenuAction::ALL);
+        assert_eq!(
+            actions.last(),
+            Some(&StashMenuAction::Review(StashOperation::Drop))
+        );
+        assert!(popup.items[0].enabled(Default::default()));
+        assert!(
+            popup.items[1..]
+                .iter()
+                .all(|i| !i.enabled(Default::default()))
+        );
+    }
+
+    #[test]
     fn graph_commands_require_the_right_selection_and_worktree() {
         let mut a = Availability {
             has_commit: true,
@@ -1264,7 +1343,8 @@ mod tests {
         a.graph.active = true;
         a.graph.count = 1;
         let menus = RefCell::new(Vec::new());
-        let columns = history::LogColumns::new(px(1200.), None, Default::default());
+        let columns =
+            history::LogColumns::new(px(1200.), None, Default::default(), Default::default());
         let _row = columns.row(
             &commit,
             0,

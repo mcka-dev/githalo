@@ -4,7 +4,7 @@ use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit, HistoryMove, HistoryWindow};
 use githalo::staging::DiffSide;
-use githalo::stash::{StashGraph, read_stashes};
+use githalo::stash::{StashGraph, StashSnapshot, read_stashes};
 use githalo::worktree::WorktreeTarget;
 use gpui::{TitlebarOptions, WindowOptions, size, uniform_list};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ mod find;
 mod graph_view;
 #[cfg(all(test, windows))]
 mod native_paging;
+mod stashes;
 
 pub(super) fn options(
     title: String,
@@ -253,6 +254,7 @@ impl DesktopView {
             if !self.workspace.history_loading && !self.workspace.stashes.loading {
                 log.branch_page = self.workspace.branch_history().clone();
                 log.stashes = self.workspace.stashes.graph.clone();
+                log.stash_tree.snapshot = self.stash_snapshot().cloned();
                 log.commits = self.workspace.commits.clone();
                 log.window = self.workspace.history_window.clone();
                 log.graph = self.cached_commit_graph(false);
@@ -340,7 +342,11 @@ enum Source {
 
 enum LoadedHistory {
     File(Vec<git_history::FileLogEntry>),
-    Repository(HistoryWindow, Vec<Commit>, Arc<StashGraph>),
+    Repository(
+        HistoryWindow,
+        Vec<Commit>,
+        Option<(Arc<StashSnapshot>, Arc<StashGraph>)>,
+    ),
 }
 
 const LOG_REFS_FRACTION: f32 = 0.20;
@@ -365,6 +371,7 @@ struct Log {
     commits: Arc<Vec<Commit>>,
     branch_page: Arc<Vec<Commit>>,
     stashes: Arc<StashGraph>,
+    stash_tree: stashes::StashTree,
     graph: Option<graph::Graph>,
     selected: Option<usize>,
     files: Vec<ChangedFile>,
@@ -378,9 +385,13 @@ impl Log {
     fn set_page(&mut self, window: HistoryWindow, commits: Vec<Commit>) {
         self.window = window;
         self.branch_page = Arc::new(commits);
+        self.rebuild_graph();
+    }
+
+    fn rebuild_graph(&mut self) {
         self.commits = self
             .stashes
-            .insert_into(&self.branch_page)
+            .insert_visible_into(&self.branch_page, |i| self.stash_tree.visible(i))
             .map(Arc::new)
             .unwrap_or_else(|| self.branch_page.clone());
         self.graph = Some(graph::Graph::from_commits(&self.commits));
@@ -412,6 +423,7 @@ impl Log {
             commits: Arc::default(),
             branch_page: Arc::default(),
             stashes: Arc::default(),
+            stash_tree: Default::default(),
             graph: None,
             selected: None,
             files: Vec::new(),
@@ -472,6 +484,12 @@ impl Inspector {
                 |_, _, _: &super::git_access::GitAccessChanged, cx| cx.notify(),
             )
             .detach();
+            if log.as_ref().is_some_and(|log| log.path.is_none()) {
+                cx.observe(&view, |inspector, owner, cx| {
+                    inspector.sync_stashes(owner, cx);
+                })
+                .detach();
+            }
         }
         let focus = cx.focus_handle();
         let log_graph_focus = cx.focus_handle().tab_index(0).tab_stop(true);
@@ -555,7 +573,7 @@ impl Inspector {
         let window = log.window.clone();
         let commits = log.branch_page.clone();
         let root = log.target.root.clone();
-        let branch = log.revision.clone();
+        let branch = log.history_revision().map(str::to_owned);
         let task = cx.background_spawn(async move {
             window.load(&root, branch.as_deref(), &commits, direction, || {
                 cancel.strong_count() == 0
@@ -626,7 +644,9 @@ impl Inspector {
         let preferred = log.bookmark();
         let target = log.target.clone();
         let path = log.path.clone();
-        let branch = log.revision.clone();
+        let branch = log.history_revision().map(str::to_owned);
+        let previous = log.stash_tree.snapshot.clone();
+        let read_list = refresh_refs || previous.is_none();
         let limit = log.limit;
         log.paging = None;
         log.page_failed = false;
@@ -647,10 +667,13 @@ impl Inspector {
                 }
                 None => HistoryWindow::first(&root, branch.as_deref(), limit).map(
                     |(window, commits)| {
-                        let stashes = read_stashes(&target)
-                            .and_then(|snapshot| StashGraph::read(&snapshot))
-                            .unwrap_or_default();
-                        LoadedHistory::Repository(window, commits, Arc::new(stashes))
+                        let stashes = read_list.then(|| read_stashes(&target).ok()).flatten().map(
+                            |snapshot| {
+                                let graph = StashGraph::read(&snapshot).unwrap_or_default();
+                                (Arc::new(snapshot), Arc::new(graph))
+                            },
+                        );
+                        LoadedHistory::Repository(window, commits, stashes)
                     },
                 ),
             };
@@ -676,9 +699,19 @@ impl Inspector {
                     }
                     Ok(LoadedHistory::Repository(window, commits, stashes)) => {
                         let log = v.log.as_mut().unwrap();
-                        log.stashes = stashes;
+                        if let Some((snapshot, graph)) = stashes
+                            && log.stash_tree.snapshot == previous
+                        {
+                            log.install_stashes(snapshot, graph);
+                        }
                         log.set_page(window, commits);
-                        v.filter_log_at(Some(&preferred), cx);
+                        let mark = log
+                            .stash_tree
+                            .jump
+                            .take()
+                            .map(graph_view::Bookmark::single)
+                            .unwrap_or(preferred);
+                        v.filter_log_at(Some(&mark), cx);
                     }
                     Err(e) => v.message = e,
                 }
@@ -1305,7 +1338,7 @@ impl Inspector {
         } else {
             None
         };
-        let mut columns = history::LogColumns::new(width, graph, format);
+        let mut columns = history::LogColumns::new(width, graph, format, log.stashes.clone());
         columns.tag_groups = Some(log.tag_groups.clone());
         let header = columns.header(cx, |view, format, cx| {
             let _ = view
@@ -1594,6 +1627,12 @@ impl MenuHost for Inspector {
         cx: &mut Context<Self>,
     ) {
         match item {
+            Item::LogStash(action, true) => {
+                if let Some(entry) = menu.as_ref().and_then(|m| m.stash.as_deref()) {
+                    self.run_stash_action(entry, action, cx);
+                }
+            }
+            Item::LogStash(_, false) => {}
             Item::HiddenRef(index) => {
                 if let (Some(menu), Some(log)) = (menu, &self.log)
                     && let Some((position, reference)) = log.hidden_menu_target(&menu, index)
@@ -1986,7 +2025,7 @@ impl Render for Inspector {
                         if log.paging.is_some() {
                             Some(tr!(COMMON_LOADING_ACTION).to_owned())
                         } else {
-                            history::history_range(&log.window, log.commits.len())
+                            history::history_range(&log.window, log.branch_page.len())
                         },
                         |row, status| {
                             row.child(
@@ -1996,7 +2035,7 @@ impl Render for Inspector {
                             )
                         },
                     )
-                    .when_some(log.revision.as_deref(), |row, refs| {
+                    .when_some(log.history_revision(), |row, refs| {
                         let names = refs
                             .lines()
                             .map(branches::short_branch_display)

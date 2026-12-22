@@ -1265,7 +1265,12 @@ impl DesktopView {
                 graph
             })
         };
-        let mut columns = LogColumns::new(width, graph, self.commit_time_format);
+        let mut columns = LogColumns::new(
+            width,
+            graph,
+            self.commit_time_format,
+            self.workspace.stashes.graph.clone(),
+        );
         columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
         let graph_width = columns.graph_width;
         let header_row = (count > 0).then(|| columns.header(cx, Self::set_commit_time_format));
@@ -1348,7 +1353,9 @@ impl DesktopView {
                                 div()
                                     .id(("compact-node", source))
                                     .absolute()
-                                    .left(px(10. + graph.node_x(source, graph_width) - 8.))
+                                    .left(px(
+                                        LOG_ROW_PADDING + graph.node_x(source, graph_width) - 8.
+                                    ))
                                     .w(px(16.))
                                     .h_full()
                                     .cursor_pointer()
@@ -4082,6 +4089,8 @@ pub(super) fn next_log_commit(
         .checked_sub(offset)
 }
 
+const LOG_ROW_PADDING: f32 = 10.;
+
 fn log_entry() -> Div {
     div()
         .flex()
@@ -4089,7 +4098,7 @@ fn log_entry() -> Div {
         .w_full()
         .min_w_0()
         .h(rems(LOG_ROW_REMS))
-        .px(px(10.))
+        .px(px(LOG_ROW_PADDING))
         .gap(px(8.))
 }
 
@@ -4200,7 +4209,23 @@ impl HiddenRefs {
     }
 }
 
+fn stash_tooltip(part: githalo::stash::StashPart, indices: &[usize]) -> String {
+    use githalo::stash::StashPart;
+    let label = match part {
+        StashPart::Unstaged => tr!(COMMIT_WORKING_TREE),
+        StashPart::Staged => tr!(COMMIT_INDEX),
+        StashPart::Untracked => tr!(LOG_STASH_UNTRACKED_FILES),
+    };
+    let refs = indices
+        .iter()
+        .map(|i| format!("stash@{{{i}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{refs} · {label}")
+}
+
 pub(super) struct LogColumns {
+    stashes: Arc<githalo::stash::StashGraph>,
     pub(super) tag_groups: Option<Arc<BTreeMap<String, githalo::repository_settings::TagDisplay>>>,
     width: Pixels,
     graph: Option<graph::Graph>,
@@ -4215,9 +4240,11 @@ impl LogColumns {
         width: Pixels,
         graph: Option<graph::Graph>,
         time_format: CommitTimeFormat,
+        stashes: Arc<githalo::stash::StashGraph>,
     ) -> Self {
         let natural_width = graph.as_ref().map_or(18., |g| g.width);
         Self {
+            stashes,
             width,
             graph,
             graph_width: natural_width.min(f32::from(width) / 3.2).max(38.),
@@ -4315,15 +4342,6 @@ impl LogColumns {
             .when(commit.is_unpushed, |row| {
                 row.aria_description(tr!(LOG_UNPUSHED_COMMIT))
             })
-            .when_some(commit.stash, |row, part| {
-                use githalo::stash::StashPart;
-                let part = match part {
-                    StashPart::Unstaged => tr!(COMMIT_WORKING_TREE),
-                    StashPart::Staged => tr!(COMMIT_INDEX),
-                    StashPart::Untracked => tr!(COMMON_UNTRACKED),
-                };
-                row.aria_description(format!("{} · {part}", tr!(BRANCH_MENU_STASHES)))
-            })
             .tab_index(0)
             .relative()
             .when(selected, |row| {
@@ -4343,6 +4361,21 @@ impl LogColumns {
                 self.graph_width,
                 commit.stash.is_some(),
             ))
+            .when_some(commit.stash, |row, part| {
+                let hint = stash_tooltip(part, self.stashes.indices_for(&commit.oid));
+                let x = self
+                    .graph
+                    .as_ref()
+                    .map_or(graph::INSET, |g| g.node_x(source, self.graph_width));
+                row.aria_description(hint.clone()).child(
+                    div()
+                        .id(("stash-node", source))
+                        .absolute()
+                        .left(px(LOG_ROW_PADDING + x - 8.))
+                        .size(px(16.))
+                        .tooltip(tooltip(hint)),
+                )
+            })
             .child(self.commit_columns(commit, source, refs, exact_time, bind_branch, open_more))
     }
 
@@ -9992,6 +10025,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stash_marker_names_the_reflog_entry_and_snapshot() {
+        use githalo::stash::StashPart::*;
+        assert_eq!(stash_tooltip(Unstaged, &[0]), "stash@{0} · Working Tree");
+        assert_eq!(stash_tooltip(Staged, &[0]), "stash@{0} · Index");
+        assert_eq!(
+            stash_tooltip(Untracked, &[12]),
+            "stash@{12} · Untracked Files"
+        );
+        assert_eq!(
+            stash_tooltip(Staged, &[0, 3]),
+            "stash@{0}, stash@{3} · Index"
+        );
+    }
+
+    #[test]
     fn overflow_menu_routes_every_action_to_the_chosen_branch_on_a_shared_commit() {
         use CommitRefKind::*;
         let target = WorktreeTarget {
@@ -10035,7 +10083,7 @@ mod tests {
             name: "dev".into(),
         });
         for (width, visible) in [(400., 0), (500., 1), (750., 2), (1200., 3)] {
-            let columns = LogColumns::new(px(width), None, Default::default());
+            let columns = LogColumns::new(px(width), None, Default::default(), Default::default());
             assert_eq!(columns.badge_slots(), visible);
             let hidden =
                 HiddenRefs::new(&target, &commit, commit.refs.iter(), columns.badge_slots())

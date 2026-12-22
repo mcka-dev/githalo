@@ -1849,6 +1849,7 @@ log-show-local-changes = Show Local Changes
 log-showing-absolute-time-switch-relative-time = Showing absolute time. Switch to relative time.
 log-showing-relative-time-switch-absolute-time = Showing relative time. Switch to absolute time.
 log-start-file = · Start of file
+log-stash-untracked-files = Untracked Files
 log-subject = Subject
 log-summary = Summary
 log-tags =

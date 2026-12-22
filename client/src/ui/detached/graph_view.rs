@@ -12,6 +12,17 @@ pub(super) struct Bookmark {
     range: bool,
 }
 
+impl Bookmark {
+    pub(super) fn single(oid: String) -> Self {
+        Self {
+            cursor: Some(oid.clone()),
+            anchor: Some(oid.clone()),
+            selection: [oid].into(),
+            ..Default::default()
+        }
+    }
+}
+
 impl Log {
     // A log opened at a commit starts from its SHA. It is not a checked
     // branch and must not silently remain an endpoint after the first click.
@@ -137,6 +148,7 @@ impl Log {
     }
 
     pub(super) fn restore_selection(&mut self, mark: &Bookmark) -> bool {
+        self.selection.clear();
         let mut cursor = None;
         let mut anchor = None;
         for (i, c) in self.commits.iter().enumerate() {
@@ -180,6 +192,8 @@ impl Log {
                 collapsed: &Default::default(),
             },
         );
+        self.stash_tree.branch_rows = self.refs.len();
+        self.update_stash_rows();
     }
 
     pub(super) fn oids(&self) -> Vec<String> {
@@ -437,7 +451,8 @@ impl Inspector {
             return;
         }
         let revision = log.next_revision(reference, toggle);
-        if log.revision != revision {
+        if log.stash_tree.focus.take().is_some() || log.revision != revision {
+            log.stash_tree.jump = None;
             log.revision = revision;
             log.limit = 1000;
             let refresh_refs = log.refs.is_empty();
@@ -445,7 +460,7 @@ impl Inspector {
         }
     }
 
-    fn move_log_ref(
+    pub(super) fn move_log_ref(
         &mut self,
         key: &crate::ui::list_keys::Move,
         _: &mut Window,
@@ -464,15 +479,16 @@ impl Inspector {
             | BranchTreeRow::Tag { ref_str, .. } => Some(Some(ref_str.as_str())),
         };
         let count = log.refs.len();
+        let selectable = |i| name(i).is_some() || i >= log.stash_tree.branch_rows;
         let current = self
             .log_ref_cursor
-            .filter(|&i| i < count && name(i).is_some())
+            .filter(|&i| i < count && selectable(i))
             .or_else(|| (0..count).find(|&i| name(i).is_some_and(|r| log.ref_selected(r))));
         let Some(i) = key.selectable(
             current,
             count,
             list_keys::page(&self.log_refs_scroll),
-            |i| name(i).is_some(),
+            selectable,
         ) else {
             return;
         };
@@ -480,8 +496,16 @@ impl Inspector {
         self.log_refs_scroll
             .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
         if matches!(key, Move::Open | Move::Toggle) {
-            let reference = name(i).flatten().map(str::to_owned);
-            self.set_ref(reference.as_deref(), *key == Move::Toggle, cx);
+            match &log.refs[i] {
+                BranchTreeRow::Stash { entry, .. } => {
+                    self.activate_stash(entry.clone(), *key == Move::Toggle, cx)
+                }
+                BranchTreeRow::Section { .. } => self.toggle_stash_section(i, cx),
+                _ => {
+                    let reference = name(i).flatten().map(str::to_owned);
+                    self.set_ref(reference.as_deref(), *key == Move::Toggle, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -520,8 +544,35 @@ impl Inspector {
                                     .px(px(8.));
                                 let (label, name) = match &log.refs[i] {
                                     BranchTreeRow::Stash { entry, .. } => {
+                                        return v.stash_row(row, log, i, entry, cx);
+                                    }
+                                    BranchTreeRow::Section {
+                                        key,
+                                        title,
+                                        count,
+                                        expanded,
+                                        ..
+                                    } if key == branches::STASH_SECTION => {
                                         return row
-                                            .child(elide(entry.message.clone()))
+                                            .id("log-stashes")
+                                            .role(Role::Button)
+                                            .aria_expanded(*expanded)
+                                            .selectable_button_feedback(false)
+                                            .when(v.log_ref_cursor == Some(i), |s| {
+                                                s.border_1().border_color(rgb(theme().brand))
+                                            })
+                                            .child(icon(
+                                                if *expanded {
+                                                    Icon::ChevronDown
+                                                } else {
+                                                    Icon::ChevronRight
+                                                },
+                                                theme().muted,
+                                            ))
+                                            .child(elide(format!("{title} ({count})")))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.toggle_stash_section(i, cx)
+                                            }))
                                             .into_any_element();
                                     }
                                     BranchTreeRow::Head { branch_label, .. } => {
