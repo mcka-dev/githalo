@@ -747,3 +747,172 @@ fn workflow_reflog_graph_and_paging_reach_old_revisions() {
     let commits = history::recent_for_branch(&root, 10, Some(history::REFLOG_HISTORY)).unwrap();
     assert!(commits.iter().any(|c| c.oid == lost));
 }
+
+#[test]
+fn root_split_replaces_empty_base_and_allows_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "root");
+    fs::write(root.join("a"), "A").unwrap();
+    git(&root, &["add", "a"]);
+    let first = commit_file(&root, "b", "B", "pair");
+    let last = commit_file(&root, "c", "C", "last");
+    let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    for abort in [true, false] {
+        let preview = rebase_ops::preview_interactive(&target, &first).unwrap();
+        assert!(!preview.flattens_merges);
+        let plan = [
+            RebaseTodoItem {
+                oid: first.clone(),
+                action: RebaseTodoAction::Split,
+            },
+            RebaseTodoItem {
+                oid: last.clone(),
+                action: RebaseTodoAction::Pick,
+            },
+        ];
+        let RebaseOutcome::Stopped { status, .. } =
+            rebase_ops::execute_interactive(&preview, &plan, false).unwrap()
+        else {
+            panic!()
+        };
+        assert!(status.incomplete());
+        assert!(rebase_ops::continue_edit(&status, true).is_err());
+        if abort {
+            rebase_ops::abort_rebase(&status).unwrap();
+            assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+            assert!(git(&root, &["status", "--porcelain"]).is_empty());
+            continue;
+        }
+        for file in ["a", "b"] {
+            git(&root, &["add", file]);
+            let state = rebase_ops::read_state(&target).unwrap().unwrap();
+            rebase_ops::commit_edit(
+                &state,
+                &githalo::staging::changes(&target).unwrap(),
+                file,
+                false,
+            )
+            .unwrap();
+        }
+        let status = rebase_ops::read_state(&target).unwrap().unwrap();
+        rebase_ops::continue_rebase(&status).unwrap();
+        assert_eq!(
+            git(&root, &["log", "--reverse", "--format=%s"]),
+            "a\nb\nlast"
+        );
+        assert_eq!(git(&root, &["rev-parse", "HEAD^{tree}"]), tree);
+    }
+}
+#[test]
+fn flatten_warning_and_autosquash_key_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "flatten");
+    let first = commit_file(&root, "a", "a", "base");
+    git(&root, &["switch", "-c", "side"]);
+    commit_file(&root, "b", "b", "side");
+    git(&root, &["switch", "main"]);
+    commit_file(&root, "c", "c", "main");
+    git(&root, &["merge", "--no-edit", "side"]);
+    let merge = git(&root, &["rev-parse", "HEAD"]);
+    let preview = || rebase_ops::preview_interactive(&target, &first).unwrap();
+    assert!(preview().flattens_merges);
+    assert!(
+        rebase_ops::preview_interactive(&target, &merge)
+            .unwrap()
+            .flattens_merges
+    );
+    for (key, value) in [
+        ("rebase.autoSquash", "true"),
+        ("git.rebaseInteractive.autoSquash", "false"),
+        ("git.rebaseInteractive.autoSquash", "true"),
+        ("githalo.autofixup", "false"),
+    ] {
+        git(&root, &["config", key, value]);
+        assert_eq!(preview().auto_fixup, value == "true");
+    }
+}
+#[test]
+fn interrupted_partial_clone_retries_only_the_requested_file() {
+    use githalo::{
+        history,
+        repo_admin::{CloneLimits, clone_repository_with_options},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (_, server) = init_repo(&dir, "upload");
+    let data = (0..180_000)
+        .map(|i| format!("{i:06}\n"))
+        .collect::<String>();
+    let first = commit_file(&server, "large file", &data, "large");
+    commit_file(&server, "large file", "small", "small");
+    git(&server, &["config", "uploadpack.allowFilter", "true"]);
+    let root = clone_repository_with_options(
+        server.to_str().unwrap(),
+        &dir.path().join("partial"),
+        None,
+        None,
+        false,
+        CloneLimits::parse("", "1", false).unwrap(),
+    )
+    .unwrap();
+    let original_url = git(&root, &["remote", "get-url", "origin"]);
+    let read = || history::file_content_at_revision(&root, &first, Path::new("large file"));
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            dir.path().join("offline").to_str().unwrap(),
+        ],
+    );
+    assert!(read().unwrap_err().contains("reopen"));
+    git(&root, &["remote", "set-url", "origin", &original_url]);
+    // Interrupt the first pack stream after negotiation. The second attempt must start cleanly.
+    let script = dir.path().join("interrupted-upload-pack");
+    fs::write(
+        &script,
+        br#"#!/bin/sh
+gate=${0%/*}
+if test -f "$gate/partial.pack"; then
+    echo retry > "$gate/retry"
+    exec git-upload-pack "$@"
+fi
+git-upload-pack "$@" | dd bs=1 count=2048 2>/dev/null | tee "$gate/partial.pack"
+exit 1
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(
+        git_cmd(&root)
+            .args(["config", "remote.origin.uploadpack"])
+            .arg(githalo::platform::git_path(&script))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let history_data = read().unwrap();
+    assert!(
+        fs::read(dir.path().join("partial.pack"))
+            .unwrap()
+            .windows(4)
+            .any(|s| s == b"PACK")
+    );
+    assert!(dir.path().join("retry").exists());
+    let githalo::project_files::ProjectFileContent::Text {
+        content,
+        total_bytes,
+        ..
+    } = history_data
+    else {
+        panic!()
+    };
+    assert_eq!(total_bytes, data.len() as u64);
+    assert!(data.starts_with(&content) && !content.is_empty());
+    assert_eq!(fs::read(root.join("large file")).unwrap(), b"small");
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+}

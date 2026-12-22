@@ -147,7 +147,23 @@ impl Values {
     }
 
     pub(crate) fn auto_fixup(root: &Path) -> bool {
-        Self::read_keys(root, &[AutoFixup]).is_ok_and(|v| v.enabled(AutoFixup))
+        let Ok(values) = Self::read_keys(root, &[AutoFixup]) else {
+            return false;
+        };
+        if values.get(AutoFixup).is_some() {
+            return values.enabled(AutoFixup);
+        }
+        for key in ["git.rebaseInteractive.autoSquash", "rebase.autoSquash"] {
+            let Ok(out) =
+                git::run(git::read_command(root).args(["config", "--bool", "--get", key]))
+            else {
+                return false;
+            };
+            if out.status.code() != Some(1) {
+                return out.status.success() && out.stdout.starts_with(b"true");
+            }
+        }
+        false
     }
     pub(crate) fn checkout_auto_stash(root: &Path) -> bool {
         Self::read_keys(root, &[CheckoutAutoStash]).is_ok_and(|v| v.enabled(CheckoutAutoStash))

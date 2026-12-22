@@ -2603,7 +2603,17 @@ impl Workspace {
                 match result {
                     Ok(preview) => {
                         if let RepoOpPreview::Review(target, review, result) = &preview
-                            && let (Some(details), Some(summary)) = (&result.details, &result.ci)
+                            && let Some(summary) = &result.ci
+                            && let Some((head, label)) = result
+                                .details
+                                .as_ref()
+                                .map(|d| (&d.head, format!("#{}", d.number)))
+                                .or_else(|| {
+                                    result
+                                        .branch
+                                        .as_ref()
+                                        .map(|(name, oid)| (oid, name.clone()))
+                                })
                         {
                             let (previous, cache) = self
                                 .repo_ops
@@ -2614,8 +2624,8 @@ impl Workspace {
                                 *cache = Default::default();
                             }
                             Arc::make_mut(cache).insert(
-                                details.head.clone(),
-                                format!("{} · {} #{}", summary, review.project, details.number),
+                                head.clone(),
+                                format!("{} · {} {}", summary, review.project, label),
                             );
                         }
                         self.repo_ops.preview = Some(preview);

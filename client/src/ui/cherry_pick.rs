@@ -241,6 +241,19 @@ impl DesktopView {
             items.push(self.log_context_item(cx));
         }
         items.push(menu_rule());
+        if commit.parents.len() == 2 && commit.subject.starts_with("GitHalo preview · ") {
+            let oid = commit.oid.clone();
+            items.push(menu_item(
+                "preview-reviews",
+                tr!(TOOLS_REVIEW),
+                Some(commit.subject.clone()),
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.preview_reviews(oid.clone(), window, cx);
+                },
+            ));
+        }
         let is_head = super::branches::GraphBranch::allows_undo(branch, &commit.refs);
         let allow_commands = commit.allows_commit_commands(self.allow_stash_commands);
         let can_undo = can_pick && is_head && !commit.parents.is_empty();

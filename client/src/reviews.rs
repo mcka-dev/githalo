@@ -1,7 +1,9 @@
 //! Explicit project selection. Authentication and credential storage stay in gh/glab.
 use crate::{git, tr};
 mod actions;
+mod discussion;
 pub use actions::{Details, ResultView};
+pub use discussion::{Discussion, Note, NoteAction, Position, ReviewRow};
 mod virtual_merge;
 use std::{
     num::NonZeroU32,
@@ -16,6 +18,12 @@ pub enum Provider {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    BranchChecks(String),
+    Discuss {
+        number: NonZeroU32,
+        head: String,
+        action: NoteAction,
+    },
     Incoming,
     Outgoing,
     Diff(NonZeroU32),

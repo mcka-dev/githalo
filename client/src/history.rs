@@ -3,13 +3,13 @@ use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use crate::git::{is_oid, os_string, read_command};
+use crate::git::{self, is_oid, os_string, read_command};
 use crate::i18n::CommitTimeFormat;
 use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
@@ -2142,11 +2142,63 @@ pub fn file_content_at_revision(
     }
     let spec = git_path_spec_arg(oid, path)?;
     // Check object size first to avoid buffering gigantic blobs.
-    let size_out = read_command(root)
+    let mut size_out = read_command(root)
         .args(["cat-file", "-s"])
         .arg(&spec)
         .git_output()
         .map_err(|e| e.to_string())?;
+    // Only explicit file opens may contact a promisor. Keep background scans local.
+    if !size_out.status.success() {
+        let entry = git::run(
+            read_command(root)
+                .args(["ls-tree", "-z", oid, "--"])
+                .arg(path),
+        )?;
+        let mut fields = entry.stdout.split(|b| b.is_ascii_whitespace());
+        let mode = fields.next();
+        if entry.status.success()
+            && matches!(mode, Some(b"100644" | b"100755" | b"120000"))
+            && fields.next() == Some(b"blob".as_slice())
+            && let Some(id) = fields.next().filter(|id| git::is_oid(id))
+            && let Some(remote) = git::run(read_command(root).args([
+                "config",
+                "--get-regexp",
+                r"^remote\..+\.promisor$",
+            ]))?
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|row| {
+                std::str::from_utf8(row)
+                    .ok()?
+                    .strip_prefix("remote.")?
+                    .strip_suffix(".promisor true")
+            })
+            .next()
+        {
+            let identity = git::worktree_identity(root)?;
+            let id = git::object_id(id)?;
+            for attempt in 0..2 {
+                let mut cmd =
+                    git::worktree_command_for_remote(root, &identity.git_dir, OsStr::new(remote))?;
+                size_out = git::run(
+                    cmd.env("GIT_NO_LAZY_FETCH", "0")
+                        .args(["cat-file", "-s", &id]),
+                )?;
+                if size_out.status.success() {
+                    break;
+                }
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            if !size_out.status.success() {
+                return Err(git::redact_urls_in_text(&git::failure(
+                    tr!(TOOLS_BLOB_RETRY),
+                    &size_out,
+                )));
+            }
+        }
+    }
     if !size_out.status.success() {
         let task = tr_format!(
             RevisionDoesNotContainFile,

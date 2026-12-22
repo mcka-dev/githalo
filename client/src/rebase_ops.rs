@@ -45,6 +45,17 @@ pub struct RebaseStatus {
 }
 
 impl RebaseStatus {
+    fn pending_root(&self) -> bool {
+        self.splitting()
+            && self.head.oid.as_ref() == Some(&self.onto_oid)
+            && self
+                .identity
+                .git_dir
+                .join(MSG_DIR_NAME)
+                .join("root-base")
+                .is_file()
+    }
+
     pub fn editing(&self) -> bool {
         self.editing
     }
@@ -130,6 +141,8 @@ impl RebasePreview {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InteractiveRebasePreview {
+    pub from_oid: String,
+    pub flattens_merges: bool,
     pub auto_fixup: bool,
     worktree: WorktreeTarget,
     identity: WorktreeIdentity,
@@ -422,7 +435,19 @@ pub fn preview_interactive(
         return Err(tr!(REBASE_NO_COMMITS_AVAILABLE_REWRITE).into());
     }
     checkout.verify_head(&head)?;
+    let range = base_oid
+        .as_ref()
+        .map_or_else(|| head_oid.to_owned(), |base| format!("{base}..{head_oid}"));
+    let flattens_merges = !checked(
+        checkout
+            .command()
+            .args(["rev-list", "--merges", "-1", &range, "--"]),
+        tr!(REBASE_FAILED_READ_LIST_COMMITS_REBASE),
+    )?
+    .is_empty();
     Ok(InteractiveRebasePreview {
+        from_oid: from_commit_oid.to_owned(),
+        flattens_merges,
         auto_fixup: crate::repository_settings::Values::auto_fixup(&target.root),
         worktree: target.clone(),
         identity: checkout.identity,
@@ -459,9 +484,6 @@ pub fn execute_interactive(
             return Err(tr!(REBASE_PLAN_CONTAINS_DUPLICATE_COMMITS).into());
         }
         match &item.action {
-            RebaseTodoAction::Split if preview.base_oid.is_none() && !has_prior_commit => {
-                return Err(tr!(TOOLS_ROOT).into());
-            }
             RebaseTodoAction::Modify | RebaseTodoAction::Split | RebaseTodoAction::Pick => {
                 has_prior_commit = true
             }
@@ -644,7 +666,7 @@ pub fn continue_edit(
     status: &RebaseStatus,
     allow_incomplete: bool,
 ) -> Result<RebaseOutcome, String> {
-    if status.incomplete && !allow_incomplete {
+    if status.pending_root() || (status.incomplete && !allow_incomplete) {
         return Err(tr!(TOOLS_INCOMPLETE).into());
     }
     let checkout = Checkout::read(&status.worktree)?;
@@ -793,10 +815,44 @@ fn finish_rebase_command(
                 tree,
             )
             .map_err(|e| e.to_string())?;
+            // A --root rebase provides an empty, parentless base. Replace it on the first commit.
+            let parents = checked(
+                checkout
+                    .command()
+                    .args(["rev-list", "--parents", "-1", "HEAD"]),
+                tr!(TOOLS_FAILED),
+            )?;
+            let parent = if line_content(&parents)?.contains(&b' ') {
+                "HEAD^"
+            } else {
+                let base = status.onto_oid();
+                if !is_oid(base.as_bytes())
+                    || !checked(checkout.command().args(["ls-tree", base]), tr!(TOOLS_ROOT))?
+                        .is_empty()
+                    || line_content(&checked(
+                        checkout
+                            .command()
+                            .args(["rev-list", "--parents", "-1", base]),
+                        tr!(TOOLS_ROOT),
+                    )?)? != base.as_bytes()
+                {
+                    return Err(tr!(TOOLS_ROOT).into());
+                }
+                fs::write(
+                    checkout
+                        .identity
+                        .git_dir
+                        .join(MSG_DIR_NAME)
+                        .join("root-base"),
+                    base,
+                )
+                .map_err(|e| e.to_string())?;
+                base
+            };
             checked(
                 checkout
                     .write_command()
-                    .args(["reset", "--mixed", "-N", "HEAD^", "--"]),
+                    .args(["reset", "--mixed", "-N", parent, "--"]),
                 tr!(TOOLS_FAILED),
             )?;
             status = read_state(target)?.ok_or(STALE_REBASE.get())?;
@@ -1223,6 +1279,8 @@ pub fn commit_edit(
             return Err(STALE_REBASE.get().into());
         }
         cmd.arg("--amend");
+    } else if status.pending_root() {
+        cmd.args(["--amend", "--reset-author"]);
     }
     git::checked_with_input(cmd.args(["-F", "-"]), message.as_bytes(), tr!(TOOLS_FAILED))?;
     Ok(())

@@ -5,7 +5,7 @@ use super::{
 };
 use githalo::{
     i18n::msg,
-    reviews::{Provider, Request, Review},
+    reviews::{Discussion, Note, NoteAction, Position, Provider, Request, Review},
     tr,
     workflows::{Depth, Operation, Page},
     workspace::{RepoOpAction, RepoOpPreview},
@@ -31,12 +31,22 @@ enum ReviewAction {
     Merge,
     Close,
     Inline,
+    Reply,
+    Edit,
+    Delete,
+    BranchChecks,
 }
 impl ReviewAction {
     fn pins_head(self) -> bool {
         matches!(
             self,
-            Self::Approve | Self::Merge | Self::Close | Self::Inline
+            Self::Approve
+                | Self::Merge
+                | Self::Close
+                | Self::Inline
+                | Self::Reply
+                | Self::Edit
+                | Self::Delete
         )
     }
     fn confirm(self) -> bool {
@@ -60,6 +70,10 @@ pub(super) struct Form {
     line: Entity<TextField>,
     message: Entity<TextField>,
     confirm: Option<Review>,
+    sync: Option<gpui::Task<()>>,
+    scroll: gpui::UniformListScrollHandle,
+    selected_line: Option<Position>,
+    note: Option<Note>,
     error: Option<String>,
 }
 
@@ -71,12 +85,57 @@ fn form_mut(view: &mut DesktopView) -> Option<&mut Form> {
 }
 
 impl DesktopView {
+    pub(super) fn preview_reviews(
+        &mut self,
+        oid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_worktree().cloned() else {
+            return;
+        };
+        let worktree = target.clone();
+        let seq = self.popup_menu_seq;
+        cx.spawn_in(window, async move |weak, cx| {
+            let review = cx
+                .background_executor()
+                .spawn(async move { Review::from_preview(&target, &oid) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    if v.active_worktree() != Some(&worktree)
+                        || v.overlay.is_some()
+                        || v.popup_menu_seq != seq
+                    {
+                        return;
+                    }
+                    match review {
+                        Ok(review) => v.open_tools_for(Some(review), window, cx),
+                        Err(error) => {
+                            v.notice = Some(error.into());
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tools_for(None, window, cx)
+    }
+    fn open_tools_for(
+        &mut self,
+        review: Option<Review>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
         let mut field = |key| cx.new(|cx| TextField::new(key, String::new(), false, cx));
-        let form = Form {
+        let mut form = Form {
             target: target.clone(),
             page: Page::Recovery,
             selected: None,
@@ -93,8 +152,26 @@ impl DesktopView {
             line: field(msg::TOOLS_LINE),
             message: cx.new(|cx| TextField::multiline(msg::TOOLS_COMMENT, cx)),
             confirm: None,
+            sync: None,
+            scroll: gpui::UniformListScrollHandle::new(),
+            selected_line: None,
+            note: None,
             error: None,
         };
+        if let Some(Review {
+            provider,
+            project,
+            request: Request::Diff(id),
+        }) = review
+        {
+            form.page = Page::Reviews;
+            form.provider = provider;
+            form.project
+                .update(cx, |field, cx| field.set_text(project, cx));
+            form.number
+                .update(cx, |field, cx| field.set_text(id.to_string(), cx));
+        }
+        let page = form.page;
         for input in [
             &form.branch,
             &form.branches,
@@ -117,8 +194,32 @@ impl DesktopView {
             })
             .detach();
         }
+        for input in [
+            &form.project,
+            &form.number,
+            &form.source,
+            &form.file,
+            &form.line,
+        ] {
+            cx.subscribe(input, |view, _, _: &super::text_field::Changed, cx| {
+                if let Some(f) = form_mut(view) {
+                    f.sync = None;
+                    f.note = None;
+                    f.selected_line = None;
+                    cx.notify()
+                }
+            })
+            .detach();
+        }
         self.open_confirmation(Dialog::Tools(Box::new(form)), window, cx);
-        self.dispatch_repo_op(RepoOpAction::LoadTools(target, Page::Recovery), cx);
+        self.dispatch_repo_op(
+            if page == Page::Reviews {
+                RepoOpAction::CancelPreview
+            } else {
+                RepoOpAction::LoadTools(target, Page::Recovery)
+            },
+            cx,
+        );
     }
 
     fn tools_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -126,6 +227,9 @@ impl DesktopView {
             return;
         }
         let Some(form) = form_mut(self) else { return };
+        form.sync = None;
+        form.note = None;
+        form.selected_line = None;
         form.page = page;
         form.selected = None;
         form.error = None;
@@ -216,7 +320,13 @@ impl DesktopView {
             col = col.child(div().text_color(rgb(theme().error)).child(error.clone()));
         }
         if f.page == Page::Reviews {
-            return col.child(self.reviews(f, height, cx));
+            return col.child(
+                div()
+                    .id("review-content")
+                    .max_h((height - px(168.)).max(px(180.)))
+                    .overflow_y_scroll()
+                    .child(self.reviews(f, height, cx)),
+            );
         }
         let Some(RepoOpPreview::Tools(data)) = &state.preview else {
             return col;
@@ -551,6 +661,9 @@ impl DesktopView {
                         command_button(("provider", i), label, f.provider == p, true).on_click(
                             cx.listener(move |v, _, _, cx| {
                                 if let Some(form) = form_mut(v) {
+                                    form.sync = None;
+                                    form.note = None;
+                                    form.selected_line = None;
                                     form.provider = p;
                                     form.confirm = None;
                                     form.error = None;
@@ -579,7 +692,38 @@ impl DesktopView {
                     .child(div().flex_1().child(f.file.clone()))
                     .child(div().w(px(180.)).child(f.line.clone())),
             )
-            .child(f.message.clone());
+            .child(f.message.clone())
+            .when_some(f.selected_line.as_ref(), |row, p| {
+                row.child(elide(format!(
+                    "{} · {} {}{}",
+                    tr!(TOOLS_PICKED),
+                    p.path(),
+                    if p.removed { "−" } else { "+" },
+                    p.line
+                )))
+            })
+            .when_some(f.note.as_ref(), |row, n| {
+                row.child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(elide(format!("#{} · {} · {}", n.id, n.author, n.body)).flex_1())
+                        .when(n.own, |row| {
+                            row.child(
+                                command_button("fill-note", tr!(TOOLS_LOAD_COMMENT), false, true)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(f) = form_mut(v)
+                                            && let Some(note) = &f.note
+                                        {
+                                            f.message.update(cx, |field, cx| {
+                                                field.set_text(note.body.clone(), cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+            });
         col = col.child(
             div().flex().flex_wrap().gap(px(4.)).children(
                 [
@@ -597,6 +741,10 @@ impl DesktopView {
                     (ReviewAction::Merge, tr!(TOOLS_MERGE)),
                     (ReviewAction::Close, tr!(TOOLS_REJECT)),
                     (ReviewAction::Inline, tr!(TOOLS_INLINE)),
+                    (ReviewAction::Reply, tr!(TOOLS_REPLY)),
+                    (ReviewAction::Edit, tr!(TOOLS_EDIT)),
+                    (ReviewAction::Delete, tr!(TOOLS_DELETE)),
+                    (ReviewAction::BranchChecks, tr!(TOOLS_BRANCH_CI)),
                 ]
                 .into_iter()
                 .enumerate()
@@ -611,6 +759,34 @@ impl DesktopView {
                                 | (Request::Merge(..), ReviewAction::Merge)
                                 | (Request::Close(..), ReviewAction::Close)
                                 | (Request::Inline { .. }, ReviewAction::Inline)
+                                | (
+                                    Request::Discuss {
+                                        action: NoteAction::Post(..),
+                                        ..
+                                    },
+                                    ReviewAction::Inline
+                                )
+                                | (
+                                    Request::Discuss {
+                                        action: NoteAction::Edit(..),
+                                        ..
+                                    },
+                                    ReviewAction::Edit
+                                )
+                                | (
+                                    Request::Discuss {
+                                        action: NoteAction::Delete(..),
+                                        ..
+                                    },
+                                    ReviewAction::Delete
+                                )
+                                | (
+                                    Request::Discuss {
+                                        action: NoteAction::Reply(..),
+                                        ..
+                                    },
+                                    ReviewAction::Reply
+                                )
                         )
                     });
                     command_button(
@@ -634,12 +810,30 @@ impl DesktopView {
                 }),
             ),
         );
+        col = col.child(
+            command_button(
+                "review-sync",
+                if f.sync.is_some() {
+                    tr!(TOOLS_SYNC_ACTIVE)
+                } else {
+                    tr!(TOOLS_SYNC)
+                },
+                f.sync.is_some(),
+                true,
+            )
+            .on_click(cx.listener(|v, _, _, cx| v.toggle_review_sync(cx))),
+        );
         if f.confirm.is_some() {
             col = col.child(tr!(TOOLS_PREVIEW));
         }
         if let Some(RepoOpPreview::Review(target, review, text)) = &self.workspace.repo_ops.preview
             && target == &f.target
             && review.provider == f.provider
+            && review.project == f.project.read(cx).text().trim()
+            && text
+                .details
+                .as_ref()
+                .is_none_or(|d| Some(d.number) == f.number.read(cx).text().trim().parse().ok())
         {
             col = col.child(
                 div()
@@ -650,8 +844,15 @@ impl DesktopView {
                     .when_some(text.details.as_ref(), |row, d| {
                         row.child(format!("#{} · {} · {}", d.number, d.branch, d.head))
                     })
+                    .when_some(text.branch.as_ref(), |row, (name, oid)| {
+                        row.child(format!("{name} · {oid}"))
+                    })
+                    .when_some(text.ci.as_ref(), |row, label| row.child(label.clone()))
                     .child(text.text.clone()),
             );
+            if let Some(data) = &text.discussion {
+                col = col.child(self.review_diff(f, data, height, cx));
+            }
         }
         col
     }
@@ -660,6 +861,10 @@ impl DesktopView {
         if self.workspace.repo_ops.preparing {
             return;
         }
+        let diff = match &self.workspace.repo_ops.preview {
+            Some(RepoOpPreview::Review(_, _, result)) => result.discussion.clone(),
+            _ => None,
+        };
         let viewed = match &self.workspace.repo_ops.preview {
             Some(RepoOpPreview::Review(target, review, result)) => {
                 result.details.as_ref().map(|d| {
@@ -709,6 +914,37 @@ impl DesktopView {
             ReviewAction::Approve => id.zip(head).map(|(n, h)| Request::Approve(n, h)),
             ReviewAction::Merge => id.zip(head).map(|(n, h)| Request::Merge(n, h)),
             ReviewAction::Close => id.zip(head).map(|(n, h)| Request::Close(n, h)),
+            ReviewAction::BranchChecks => Some(Request::BranchChecks(text(&f.source))),
+            ReviewAction::Reply | ReviewAction::Edit | ReviewAction::Delete => {
+                let note = f.note.clone().filter(|n| {
+                    (n.own || action == ReviewAction::Reply)
+                        && diff.as_ref().is_some_and(|d| d.notes.contains(n))
+                });
+                id.zip(head)
+                    .zip(note)
+                    .map(|((number, head), note)| Request::Discuss {
+                        number,
+                        head,
+                        action: match action {
+                            ReviewAction::Reply => NoteAction::Reply(note, text(&f.message)),
+                            ReviewAction::Edit => NoteAction::Edit(note, text(&f.message)),
+                            _ => NoteAction::Delete(note),
+                        },
+                    })
+            }
+            ReviewAction::Inline if f.selected_line.is_some() => {
+                let position = f.selected_line.clone().filter(|p| {
+                    diff.as_ref()
+                        .is_some_and(|d| d.rows.iter().any(|r| r.position.as_ref() == Some(p)))
+                });
+                id.zip(head)
+                    .zip(position)
+                    .map(|((number, head), p)| Request::Discuss {
+                        number,
+                        head,
+                        action: NoteAction::Post(p, text(&f.message)),
+                    })
+            }
             ReviewAction::Inline => {
                 id.zip(head)
                     .zip(text(&f.line).parse().ok())
@@ -722,7 +958,14 @@ impl DesktopView {
             }
         };
         let Some(request) = request else {
-            f.error = Some(tr!(TOOLS_INVALID).into());
+            f.error = Some(
+                if action.pins_head() {
+                    tr!(TOOLS_NO_LINE)
+                } else {
+                    tr!(TOOLS_INVALID)
+                }
+                .into(),
+            );
             cx.notify();
             return;
         };
@@ -738,6 +981,11 @@ impl DesktopView {
             return;
         }
         f.confirm = None;
+        if action.confirm() {
+            f.sync = None;
+        }
+        f.note = None;
+        f.selected_line = None;
         let target = f.target.clone();
         self.dispatch_repo_op(RepoOpAction::Review(target, review), cx);
     }
@@ -813,16 +1061,223 @@ fn native_workflow_pages_and_review_confirmation() {
                             v.submit_review(ReviewAction::Merge,cx);
                             assert!(form_mut(v).unwrap().error.is_some());
                             assert!(!v.workspace.repo_ops.preparing);
+                            let f=form_mut(v).unwrap();
+                            let number=std::num::NonZeroU32::new(123).unwrap();
+                            let pos=Position{old_path:"before".into(),new_path:"after".into(),line:number,removed:true};
+                            let note=Note{id:9,thread:"17".into(),author:"tester".into(),body:"comment".into(),position:Some(pos.clone()),own:true};
+                            f.selected_line=Some(pos.clone());
+                            f.note=Some(note.clone());
+                            let target=f.target.clone();
+                            let review=Review{project:"owner/repo".into(),provider:Provider::GitHub,request:Request::Diff(number)};
+                            let rows=vec![githalo::reviews::ReviewRow{text:"-removed".into(),position:Some(pos)}];
+                            let result=githalo::reviews::ResultView{
+                                discussion:Some(Arc::new(Discussion{rows,notes:vec![note]})),
+                                details:Some(githalo::reviews::Details{number,head:"a".repeat(40),branch:"main".into(),base:"b".repeat(40),start:String::new()}),
+                                ..Default::default()
+                            };
+                            v.workspace.repo_ops.preview=Some(RepoOpPreview::Review(target,review,result));
+                            cx.notify();
+                        }
+                        8=>{
+                            for action in [ReviewAction::Inline,ReviewAction::Reply,ReviewAction::Edit,ReviewAction::Delete]{
+                                v.submit_review(action,cx);
+                                let review=form_mut(v).unwrap().confirm.take().unwrap();
+                                assert!(matches!(review.request,Request::Discuss{..}));
+                                assert!(!v.workspace.repo_ops.preparing);
+                            }
+                            let f=form_mut(v).unwrap();
+                            f.number.update(cx,|field,cx|field.set_text("124".into(),cx));
+                        }
+                        9=>{
+                            assert!(form_mut(v).unwrap().note.is_none());
+                            v.submit_review(ReviewAction::Delete,cx);
+                            assert!(form_mut(v).unwrap().error.is_some());
+                            assert!(!v.workspace.repo_ops.preparing);
                             v.close_overlay(w,cx);
                         }
                         _=>return,
                     }
                     finished.fetch_add(1,Ordering::Relaxed);
                 }).unwrap();
-                if finished.load(Ordering::Relaxed)==8{break}
+                if finished.load(Ordering::Relaxed)==10{break}
             }
             cx.update(|cx|cx.quit());
         }).detach();
     });
-    assert_eq!(done.load(Ordering::Relaxed), 8);
+    assert_eq!(done.load(Ordering::Relaxed), 10);
+}
+
+impl DesktopView {
+    fn review_diff(
+        &self,
+        f: &Form,
+        data: &std::sync::Arc<Discussion>,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let scroll = f.scroll.clone();
+        let data = data.clone();
+        let notes = data.clone();
+        let selected = f.selected_line.clone();
+        let selected_note = f.note.as_ref().map(|n| n.id);
+        let mut row = div()
+            .flex()
+            .gap(px(8.))
+            .h((height * 0.28).max(px(112.)))
+            .min_h(px(112.));
+        if !notes.notes.is_empty() {
+            row = row.child(
+                gpui::uniform_list(
+                    "review-notes",
+                    notes.notes.len(),
+                    cx.processor(move |_v, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|index| {
+                                let note = &notes.notes[index];
+                                let notes = notes.clone();
+                                div()
+                                    .id(("review-note", index))
+                                    .h(px(28.))
+                                    .cursor_pointer()
+                                    .when(selected_note == Some(note.id), |r| {
+                                        r.text_color(rgb(theme().link))
+                                    })
+                                    .child(elide(format!(
+                                        "#{} · {} · {}",
+                                        note.id, note.author, note.body
+                                    )))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(f) = form_mut(v) {
+                                            let n = notes.notes[index].clone();
+                                            let jump = notes.jump(&n);
+                                            if let Some(i) = jump {
+                                                f.scroll.scroll_to_item(
+                                                    i,
+                                                    gpui::ScrollStrategy::Center,
+                                                );
+                                            }
+                                            f.selected_line =
+                                                jump.and_then(|i| notes.rows[i].position.clone());
+                                            f.note = Some(n);
+                                            f.confirm = None;
+                                            f.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .w(px(234.))
+                .h_full(),
+            );
+        }
+        row.child(
+            gpui::uniform_list(
+                "review-lines",
+                data.rows.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|index| {
+                            let line = &data.rows[index];
+                            let pos = line.position.clone();
+                            let active = pos.is_some() && pos == selected;
+                            let label = match &pos {
+                                Some(p) => format!("{}  {}", p.line, line.text),
+                                None => line.text.clone(),
+                            };
+                            div()
+                                .id(("review-line", index))
+                                .h(px(24.))
+                                .child(elide(label))
+                                .when(active, |r| r.text_color(rgb(theme().link)))
+                                .when_some(pos, |r, p| {
+                                    r.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(f) = form_mut(v) {
+                                            f.selected_line = Some(p.clone());
+                                            f.note = None;
+                                            f.confirm = None;
+                                            f.error = None;
+                                            cx.notify()
+                                        }
+                                    }))
+                                })
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&scroll)
+            .flex_1()
+            .min_w_0()
+            .h_full(),
+        )
+    }
+
+    fn toggle_review_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = form_mut(self) else { return };
+        if f.sync.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let action = sync_action(f.number.read(cx).text(), f.source.read(cx).text());
+        if f.project.read(cx).text().trim().is_empty() || action.is_none() {
+            f.error = Some(tr!(TOOLS_INVALID).into());
+            cx.notify();
+            return;
+        }
+        let action = action.unwrap();
+        f.sync = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                if this
+                    .update(cx, |v, cx| {
+                        if form_mut(v).is_some_and(|f| {
+                            f.page == Page::Reviews
+                                && f.sync.is_some()
+                                && f.confirm.is_none()
+                                && f.note.is_none()
+                                && f.selected_line.is_none()
+                        }) {
+                            v.submit_review(action, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self.submit_review(action, cx);
+    }
+}
+fn sync_action(number: &str, branch: &str) -> Option<ReviewAction> {
+    if !number.trim().is_empty() {
+        number
+            .trim()
+            .parse::<std::num::NonZeroU32>()
+            .ok()
+            .map(|_| ReviewAction::Diff)
+    } else if !branch.trim().is_empty() {
+        Some(ReviewAction::BranchChecks)
+    } else {
+        Some(ReviewAction::List)
+    }
+}
+
+#[test]
+fn periodic_sync_never_dispatches_a_write() {
+    for (number, branch, expected) in [
+        ("", "", ReviewAction::List),
+        ("", "main", ReviewAction::BranchChecks),
+        ("12", "main", ReviewAction::Diff),
+    ] {
+        let action = sync_action(number, branch).unwrap();
+        assert!(action == expected && !action.confirm());
+    }
+    assert!(sync_action("0", "main").is_none());
+    assert!(sync_action("invalid", "").is_none());
 }

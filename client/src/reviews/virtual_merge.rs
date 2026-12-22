@@ -14,6 +14,48 @@ fn reference(review: &Review, id: NonZeroU32) -> String {
     )
 }
 
+impl Review {
+    /// Resolve the private ref instead of trusting a commit subject to identify the project.
+    pub fn from_preview(target: &WorktreeTarget, oid: &str) -> Result<Self, String> {
+        if !git::is_oid(oid.as_bytes()) {
+            return Err(tr!(TOOLS_INVALID).into());
+        }
+        let refs = checked(
+            command(target)?.args([
+                "for-each-ref",
+                "--points-at",
+                oid,
+                "--format=%(refname)",
+                "refs/githalo/reviews/",
+            ]),
+            tr!(TOOLS_FAILED),
+        )?;
+        let invalid = || tr!(TOOLS_MISMATCH).to_owned();
+        let name = std::str::from_utf8(line_content(&refs)?).map_err(|_| invalid())?;
+        let (provider, path) = name
+            .strip_prefix("refs/githalo/reviews/")
+            .and_then(|s| s.split_once('/'))
+            .ok_or_else(invalid)?;
+        let provider = match provider {
+            "GitHub" => Provider::GitHub,
+            "GitLab" => Provider::GitLab,
+            _ => return Err(invalid()),
+        };
+        let (project, id) = path.rsplit_once('/').ok_or_else(invalid)?;
+        let id = id.parse().map_err(|_| invalid())?;
+        let review = Self {
+            provider,
+            project: project.into(),
+            request: super::Request::Diff(id),
+        };
+        review.client()?;
+        if reference(&review, id) != name {
+            return Err(invalid());
+        }
+        Ok(review)
+    }
+}
+
 fn source(review: &Review, id: NonZeroU32) -> String {
     match review.provider {
         Provider::GitHub => format!("refs/pull/{id}/head"),
@@ -227,6 +269,10 @@ mod tests {
             let name = reference(&review, number);
             let oid = resolve(&target, &name).unwrap();
             assert!(history::recent(&root).unwrap().iter().any(|c| c.oid == oid));
+            let resolved = Review::from_preview(&target, &oid).unwrap();
+            assert_eq!(resolved.provider, provider);
+            assert_eq!(resolved.project, review.project);
+            assert_eq!(resolved.request, Request::Diff(number));
             assert_eq!(
                 git(&root, &["show", "-s", "--format=%P", &oid]),
                 format!("{base} {head}")
@@ -240,6 +286,7 @@ mod tests {
             assert_eq!(resolve(&target, &name).unwrap(), oid);
             drop_local(&target, &review, number).unwrap();
             assert!(resolve(&target, &name).is_err());
+            assert!(Review::from_preview(&target, &oid).is_err());
             assert_eq!(git(&root, &["write-tree"]), index);
             assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
             assert_eq!(fs::read(root.join("local")).unwrap(), b"work");

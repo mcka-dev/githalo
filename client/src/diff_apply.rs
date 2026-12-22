@@ -525,7 +525,7 @@ fn validate_worktree_relative_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let mut parts = line.split_whitespace();
     if parts.next()? != "@@" {
         return None;

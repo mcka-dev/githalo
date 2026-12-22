@@ -9,7 +9,7 @@ pub struct Details {
     pub head: String,
     pub base: String,
     pub branch: String,
-    pub(super) start: String,
+    pub start: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -17,9 +17,11 @@ pub struct ResultView {
     pub text: String,
     pub details: Option<Details>,
     pub ci: Option<String>,
+    pub branch: Option<(String, String)>,
+    pub discussion: Option<std::sync::Arc<super::Discussion>>,
 }
 
-fn mismatch() -> String {
+pub(super) fn mismatch() -> String {
     tr!(TOOLS_MISMATCH).into()
 }
 
@@ -62,7 +64,7 @@ impl Details {
 }
 
 impl Review {
-    fn endpoint(&self, id: NonZeroU32) -> String {
+    pub(super) fn endpoint(&self, id: NonZeroU32) -> String {
         match self.provider {
             Provider::GitHub => format!("repos/{}/pulls/{id}", self.project),
             Provider::GitLab => format!(
@@ -72,7 +74,12 @@ impl Review {
         }
     }
 
-    fn api(&self, method: &str, url: &str, body: Option<Value>) -> Result<Value, String> {
+    pub(super) fn api(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
         let mut cmd = self.client()?;
         cmd.args(["api", "--method", method, url])
             .stdout(Stdio::piped())
@@ -97,6 +104,9 @@ impl Review {
             return Err(git::redact_urls_in_text(&String::from_utf8_lossy(
                 &output.stderr,
             )));
+        }
+        if method == "DELETE" && output.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
         }
         serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
     }
@@ -127,26 +137,37 @@ impl Review {
                 line,
                 message,
                 ..
-            } if !path.is_empty() && !message.trim().is_empty() => {
-                if github {
-                    (
-                        "POST",
-                        format!("{url}/comments"),
-                        json!({"body":message,"commit_id":d.head,"path":path,"line":line.get(),"side":"RIGHT"}),
-                    )
-                } else {
-                    (
-                        "POST",
-                        format!("{url}/discussions"),
-                        json!({"body":message,"position":{"position_type":"text","base_sha":d.base,"head_sha":d.head,"start_sha":d.start,"old_path":path,"new_path":path,"new_line":line.get()}}),
-                    )
-                }
+            } => {
+                let position = super::Position {
+                    old_path: path.as_str().into(),
+                    new_path: path.as_str().into(),
+                    line: *line,
+                    removed: false,
+                };
+                let (method, url, body) = self
+                    .discussion_command(d, &super::NoteAction::Post(position, message.clone()))?;
+                (method, url, body.ok_or_else(mismatch)?)
             }
             _ => return Err(mismatch()),
         })
     }
 
+    fn review_checks(&self, d: &Details) -> Result<(String, String), String> {
+        let id = d.number;
+        let url = match self.provider {
+            Provider::GitHub => format!(
+                "repos/{}/commits/{}/check-runs?per_page=100",
+                self.project, d.head
+            ),
+            Provider::GitLab => format!("{}/pipelines", self.endpoint(id)),
+        };
+        let response = self.api("GET", &url, None)?;
+        checks(self.provider, &d.head, &response)
+    }
     pub fn load(&self) -> Result<ResultView, String> {
+        if let Request::BranchChecks(branch) = &self.request {
+            return self.branch_checks(branch);
+        }
         let id = match self.request {
             Request::View(id)
             | Request::Diff(id)
@@ -154,6 +175,7 @@ impl Review {
             | Request::Approve(id, _)
             | Request::Merge(id, _)
             | Request::Close(id, _)
+            | Request::Discuss { number: id, .. }
             | Request::Inline { number: id, .. } => id,
             _ => {
                 return Ok(ResultView {
@@ -164,22 +186,40 @@ impl Review {
         };
         let data = self.api("GET", &self.endpoint(id), None)?;
         let d = Details::parse(id, self.provider, &data)?;
+        let mut discussion = None;
         let mut ci = None;
         let text = match self.request {
             Request::Checks(_) => {
-                let url = match self.provider {
-                    Provider::GitHub => format!(
-                        "repos/{}/commits/{}/check-runs?per_page=100",
-                        self.project, d.head
-                    ),
-                    Provider::GitLab => format!("{}/pipelines", self.endpoint(id)),
-                };
-                let response = self.api("GET", &url, None)?;
-                let (summary, text) = checks(self.provider, &d.head, &response)?;
+                let (summary, text) = self.review_checks(&d)?;
                 ci = Some(summary);
                 text
             }
-            Request::View(_) | Request::Diff(_) => self.run()?,
+            Request::View(_) => self.run()?,
+            Request::Diff(_) | Request::Discuss { .. } => {
+                if let Request::Discuss { head, action, .. } = &self.request {
+                    if head != &d.head {
+                        return Err(mismatch());
+                    }
+                    let (method, url, body) = self.discussion_command(&d, action)?;
+                    self.api(method, &url, body)?;
+                    return Ok(ResultView {
+                        text: tr!(TOOLS_REVIEW_RESULT).into(),
+                        ..Default::default()
+                    });
+                }
+                let loaded = self.discussion(&d)?;
+                let updated = Details::parse(
+                    id,
+                    self.provider,
+                    &self.api("GET", &self.endpoint(id), None)?,
+                )?;
+                if d.head != updated.head || d.base != updated.base || d.start != updated.start {
+                    return Err(mismatch());
+                }
+                discussion = Some(std::sync::Arc::new(loaded));
+                ci = self.review_checks(&d).ok().map(|(summary, _)| summary);
+                String::new()
+            }
             _ => {
                 let (method, url, body) = self.mutation(&d)?;
                 let response = self.api(method, &url, Some(body))?;
@@ -198,6 +238,8 @@ impl Review {
         Ok(ResultView {
             text,
             details: Some(d),
+            discussion,
+            branch: None,
             ci,
         })
     }
@@ -219,7 +261,11 @@ impl Review {
     }
 }
 
-fn checks(provider: Provider, head: &str, data: &Value) -> Result<(String, String), String> {
+pub(super) fn checks(
+    provider: Provider,
+    head: &str,
+    data: &Value,
+) -> Result<(String, String), String> {
     let gh = provider == Provider::GitHub;
     let rows = if gh { &data["check_runs"] } else { data }
         .as_array()

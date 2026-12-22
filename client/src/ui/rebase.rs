@@ -101,7 +101,7 @@ impl DesktopView {
         };
         if form.loaded_preview_id == preview_id
             || preview.worktree() != &form.target
-            || !preview.commits().iter().any(|c| c.oid == form.from_oid)
+            || preview.from_oid != form.from_oid
         {
             return;
         }
@@ -1057,6 +1057,7 @@ impl DesktopView {
             .gap(px(10.))
             .min_h_0()
             .child(dialog_heading(tr!(REBASE_DIALOG_INTERACTIVE_REBASE)))
+            .when(ready && matches!(&state.preview,Some(RepoOpPreview::InteractiveRebase(p)) if p.flattens_merges),|col|col.child(div().text_color(rgb(theme().error)).child(tr!(TOOLS_FLATTEN))))
             .child(body)
             .children(
                 form.error
@@ -1362,4 +1363,151 @@ mod tests {
             assert!(rows[0].kind == InteractiveRowKind::Modify);
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Starts two isolated GPUI processes on the Windows desktop"]
+fn native_split_restart_and_abort() {
+    use crate::ui::daily::tests::{init_test_repo, run_test_git};
+    use githalo::workspace::Action;
+    use std::{
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    const TEST_REPO: &str = "GITHALO_SPLIT_TEST_REPO";
+    let Some(path) = std::env::var_os(TEST_REPO) else {
+        let (_repo, target) = init_test_repo();
+        let profile = tempfile::tempdir().unwrap();
+        let root = &target.root;
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_test_git(root, &["commit", "--allow-empty", "-m", "base"]);
+        std::fs::write(root.join("added"), "original").unwrap();
+        run_test_git(root, &["add", "added"]);
+        run_test_git(root, &["commit", "-m", "pair"]);
+        let oid = git(&["rev-parse", "HEAD"]);
+        for phase in ["start", "resume"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "native_split_restart_and_abort",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(TEST_REPO, root)
+                .env("GITHALO_SPLIT_TEST_PHASE", phase)
+                .env("GITHALO_SPLIT_TEST_OID", &oid)
+                .env("GITHALO_DB", profile.path().join("split.sqlite3"))
+                .env("GIT_CONFIG_GLOBAL", profile.path().join("global"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{phase} {output:?}"
+            );
+            if phase == "start" {
+                assert!(
+                    githalo::rebase_ops::read_state(&target)
+                        .unwrap()
+                        .unwrap()
+                        .incomplete()
+                );
+            }
+        }
+        assert!(githalo::rebase_ops::read_state(&target).unwrap().is_none());
+        assert_eq!(git(&["rev-parse", "HEAD"]), oid);
+        assert_eq!(git(&["branch", "--show-current"]), "main");
+        assert_eq!(std::fs::read(root.join("added")).unwrap(), b"original");
+        assert!(git(&["status", "--porcelain"]).is_empty());
+        return;
+    };
+    let root = std::path::PathBuf::from(path);
+    let start = std::env::var("GITHALO_SPLIT_TEST_PHASE").unwrap() == "start";
+    let oid = std::env::var("GITHALO_SPLIT_TEST_OID").unwrap();
+    let done = Arc::new(AtomicUsize::new(if start { 0 } else { 4 }));
+    let phase = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened = cx.open_window(
+                crate::ui::detached::options("GitHalo · Split".into(), None, cx),
+                |w, cx| cx.new(|cx| DesktopView::new(w, Default::default(), None, cx)),
+            );
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                for _ in 0..300 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    handle
+                        .update(cx, |v, w, cx| {
+                            let active = v.active_worktree().is_some_and(|t| t.root == root);
+                            match phase.load(Ordering::Relaxed) {
+                                0 if v.workspace.ready => v.dispatch(
+                                    Action::AddRepo {
+                                        path: root.clone(),
+                                        group: None,
+                                    },
+                                    cx,
+                                ),
+                                1 if active
+                                    && v.daily_can_write()
+                                    && v.active_branch_snapshot().is_some() =>
+                                {
+                                    v.open_interactive_rebase_dialog(oid.clone(), w, cx)
+                                }
+                                2 => {
+                                    let Some(Overlay::Dialog(Dialog::InteractiveRebase(f))) =
+                                        &mut v.overlay
+                                    else {
+                                        return;
+                                    };
+                                    if f.rows.is_empty() {
+                                        return;
+                                    }
+                                    assert_eq!(f.rows[0].oid, oid);
+                                    f.rows[0].kind = InteractiveRowKind::Split;
+                                    v.submit_interactive_rebase(w, cx);
+                                }
+                                3 if v.active_rebase().is_some_and(|s| s.incomplete()) => {
+                                    w.remove_window()
+                                }
+                                4 if active && !v.workspace.repo_ops.loading => {
+                                    let Some(status) = v.active_rebase().cloned() else {
+                                        return;
+                                    };
+                                    assert!(status.splitting() && status.incomplete());
+                                    assert_eq!(status.stopped_oid(), Some(oid.as_str()));
+                                    v.dispatch_repo_op(RepoOpAction::AbortRebase { status }, cx);
+                                }
+                                5 if active
+                                    && v.active_rebase().is_none()
+                                    && v.daily_can_write() =>
+                                {
+                                    w.remove_window()
+                                }
+                                _ => return,
+                            }
+                            phase.fetch_add(1, Ordering::Relaxed);
+                        })
+                        .unwrap();
+                    if phase.load(Ordering::Relaxed) == if start { 4 } else { 6 } {
+                        break;
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert_eq!(done.load(Ordering::Relaxed), if start { 4 } else { 6 });
 }
