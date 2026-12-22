@@ -38,7 +38,7 @@ use githalo::proxy::{
     redact_proxy_url, validate_no_proxy, validate_proxy_url,
 };
 use githalo::syntax::{self, SyntaxSpan};
-use githalo::theme::{self as app_theme, ThemePreference};
+use githalo::theme::{self as app_theme, AccentPreference, ThemePreference};
 use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -2132,6 +2132,7 @@ impl DesktopView {
                                                 r.border_t_1().border_color(rgb(t.border))
                                             })
                                             .hover(move |s| {
+                                                let t = theme();
                                                 if is_selected_commit {
                                                     s.bg(rgb(t.active))
                                                 } else {
@@ -2335,6 +2336,7 @@ impl DesktopView {
                                             .border_b_1()
                                             .border_color(rgb(t.border))
                                             .hover(move |s| {
+                                                let t = theme();
                                                 s.bg(rgb(if is_selected {
                                                     t.active
                                                 } else {
@@ -3525,6 +3527,7 @@ impl DesktopView {
         #[cfg(windows)]
         self.probe_spelling(cx);
         self.shortcut_filter.update(cx, TextField::reset);
+        self.accent.reset_input(cx);
         match self.settings_section {
             SettingsSection::General => self.refresh_global_git_probe(cx),
             #[cfg(windows)]
@@ -5428,6 +5431,12 @@ impl DesktopView {
             (ThemePreference::Light, tr!(SETTINGS_LIGHT)),
             (ThemePreference::Dark, tr!(SETTINGS_DARK)),
         ];
+        let accents = [
+            #[cfg(windows)]
+            (AccentPreference::System, tr!(SETTINGS_ACCENT_WINDOWS)),
+            (AccentPreference::GitHalo, "GitHalo"),
+            (AccentPreference::Custom, tr!(SETTINGS_CUSTOM)),
+        ];
         let langs = LanguagePreference::ALL
             .iter()
             .map(|&pref| (pref, pref.label()));
@@ -5453,6 +5462,87 @@ impl DesktopView {
                     }))
                     .into_any_element(),
             ))
+            .child(row(
+                tr!(SETTINGS_ACCENT_COLOR),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().size(px(16.)).rounded(px(4.)).bg(rgb(theme().brand)))
+                    .child(choices().children(accents.into_iter().enumerate().map(
+                        |(i, (value, label))| {
+                            let selected = self.accent.mode == value;
+                            text_button(("settings-accent", i), label, selected)
+                                .aria_selected(selected)
+                                .on_click(cx.listener(move |v, _, _, cx| v.set_accent(value, cx)))
+                        },
+                    )))
+                    .into_any_element(),
+            ))
+            .when(
+                self.accent.mode == AccentPreference::System && self.accent.system.is_none(),
+                |form| {
+                    form.child(
+                        div()
+                            .pt(px(8.))
+                            .text_sm()
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(SETTINGS_ACCENT_UNAVAILABLE)),
+                    )
+                },
+            )
+            .when(self.accent.mode == AccentPreference::Custom, |form| {
+                let input = self.accent.input.clone();
+                let color = app_theme::parse_rgb(input.read(cx).text());
+                let swatches = [
+                    0x0078d4, 0x6461cb, 0x9b48bc, 0xc23975, 0xd13438, 0xe66b19, 0xe8a000, 0x10893e,
+                    0x00b7c3, 0x647787,
+                ];
+                form.child(row(
+                    tr!(SETTINGS_ACCENT_CUSTOM_COLOR),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(swatches.into_iter().enumerate().map(|(i, c)| {
+                            let label = format!("#{c:06X}");
+                            let selected = color == Some(c);
+                            div()
+                                .id(("accent-swatch", i))
+                                .size(px(20.))
+                                .rounded(px(4.))
+                                .bg(rgb(c))
+                                .border_2()
+                                .border_color(rgb(if selected {
+                                    theme().text
+                                } else {
+                                    theme().border
+                                }))
+                                .cursor_pointer()
+                                .aria_label(label.clone())
+                                .aria_selected(selected)
+                                .tooltip(tooltip(label.clone()))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.accent
+                                        .input
+                                        .update(cx, |f, cx| f.set_text(label.clone(), cx));
+                                }))
+                        }))
+                        .child(div().w(px(112.)).child(input))
+                        .into_any_element(),
+                ))
+                .when(color.is_none(), |form| {
+                    form.child(
+                        div()
+                            .pt(px(8.))
+                            .text_sm()
+                            .text_color(rgb(theme().error))
+                            .child(tr!(EDITOR_FILTER_COLOR)),
+                    )
+                })
+            })
             .child(row(
                 tr!(SETTINGS_INTERFACE_SCALE),
                 div()

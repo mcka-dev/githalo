@@ -1,4 +1,4 @@
-use githalo::theme as app_theme;
+pub(super) use super::accent::theme;
 use githalo::workspace::RepoRow;
 use githalo::worktree::SyncCounts;
 use gpui::{
@@ -504,46 +504,20 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     md_hr: 0xe2e8f0,
 };
 
-/// 获取当前生效的主题调色板（无锁读取全局主题状态）。
-#[inline]
-pub(super) fn theme() -> &'static ThemePalette {
-    if app_theme::is_light() {
-        &LIGHT_PALETTE
-    } else {
-        &DARK_PALETTE
-    }
-}
-
 #[test]
 fn selected_text_stands_out_in_both_themes() {
-    fn luminance(color: u32) -> f64 {
-        let channel = |shift: u32| {
-            let c = ((color >> shift) & 255) as f64 / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-    }
+    use super::accent::contrast;
     for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
-        let badge = luminance(palette.error);
-        let ink = luminance(palette.sidebar_bg);
-        assert!((badge.max(ink) + 0.05) / (badge.min(ink) + 0.05) >= 4.5);
-        let bg = luminance(palette.editor_selection_bg);
-        let contrast = |color| {
-            let other = luminance(color);
-            (bg.max(other) + 0.05) / (bg.min(other) + 0.05)
-        };
-        assert!(contrast(palette.editor_selection_fg) >= 4.5);
+        assert!(contrast(palette.error, palette.sidebar_bg) >= 4.5);
+        let bg = palette.editor_selection_bg;
+        assert!(contrast(bg, palette.editor_selection_fg) >= 4.5);
         for surface in [
             palette.panel,
             palette.card,
             palette.popup,
             palette.editor_current_line_bg,
         ] {
-            assert!(contrast(surface) >= 3.0, "selection on #{surface:06x}");
+            assert!(contrast(bg, surface) >= 3.0, "selection on #{surface:06x}");
         }
     }
 }
@@ -1446,10 +1420,10 @@ pub(super) fn command_icon_button(
         .justify_center()
         .rounded(px(6.))
         .when(enabled, |button| {
-            button
-                .tab_index(0)
-                .button_feedback()
-                .focus_visible(move |s| s.bg(rgb(t.hover)).border_color(rgb(t.active_border)))
+            button.tab_index(0).button_feedback().focus_visible(|s| {
+                let t = theme();
+                s.bg(rgb(t.hover)).border_color(rgb(t.active_border))
+            })
         })
         .when(!enabled, |button| button.opacity(0.35))
         .child(icon(kind, t.muted))

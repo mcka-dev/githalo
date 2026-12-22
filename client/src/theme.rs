@@ -30,6 +30,44 @@ pub enum ThemeMode {
     Light = 1,
 }
 
+/// The accent is independent of the window's light/dark appearance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AccentPreference {
+    #[cfg_attr(windows, default)]
+    System,
+    #[cfg_attr(not(windows), default)]
+    GitHalo,
+    Custom,
+}
+
+impl AccentPreference {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::GitHalo => "githalo",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "system" if cfg!(windows) => Self::System,
+            "githalo" => Self::GitHalo,
+            "custom" => Self::Custom,
+            _ => Self::default(),
+        }
+    }
+}
+
+pub fn parse_rgb(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 /// User-selected theme preference persisted in `preferences.ini`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ThemePreference {

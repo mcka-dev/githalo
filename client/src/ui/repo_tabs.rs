@@ -1166,6 +1166,7 @@ impl DesktopView {
             );
         }
         if let Some(index) = selected {
+            let brand = t.brand;
             track = track.child(
                 canvas(
                     |_, _, _| (),
@@ -1177,8 +1178,8 @@ impl DesktopView {
                         let half = layout.width * 0.5 * stretch;
                         // Two mirrored gradients keep the ends transparent without raster assets.
                         for (h, a) in [(7., 0.075), (4., 0.1), (2., 1.)] {
-                            let bright = rgba((t.brand << 8) | ((255. * opacity * a) as u32));
-                            let clear = rgba(t.brand << 8);
+                            let bright = rgba((brand << 8) | ((255. * opacity * a) as u32));
+                            let clear = rgba(brand << 8);
                             for (start, angle) in [(mid - half, 90.), (mid, 270.)] {
                                 let bounds = Bounds::new(
                                     point(b.left() + px(start * scale), b.bottom() - px(h * scale)),

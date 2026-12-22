@@ -32,6 +32,7 @@ macro_rules! primary_keystroke {
     };
 }
 
+mod accent;
 mod admin;
 mod app_menu;
 mod avatars;
@@ -563,6 +564,7 @@ pub struct DesktopView {
     diagnostics_ui: admin::DiagnosticsUi,
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
+    accent: accent::Accent,
     pub(super) ui_scale: u16,
     pub(super) code_font_size: u16,
     pub(super) code_line_height: CodeLineHeight,
@@ -735,6 +737,7 @@ impl DesktopView {
             ThemePreference::Light => ThemeMode::Light,
         };
         app_theme::set_theme(resolved_theme);
+        let accent = accent::Accent::new(&prefs, cx);
         let ui_scale = normalize_ui_scale(prefs.ui_scale);
         window.set_rem_size(px(16. * (ui_scale as f32 / 100.)));
         code_style::apply_code_style(&prefs.code_style_snapshot());
@@ -1069,6 +1072,7 @@ impl DesktopView {
             diagnostics_ui: admin::DiagnosticsUi::new(cx),
             language_pref: prefs.language,
             theme_pref: prefs.theme,
+            accent,
             ui_scale,
             code_font_size: normalize_code_font_size(prefs.code_font_size),
             code_line_height: prefs.code_line_height,
@@ -1267,6 +1271,8 @@ impl DesktopView {
         let prefs = AppPreferences {
             language: self.language_pref,
             theme: self.theme_pref,
+            accent: self.accent.mode,
+            custom_accent: self.accent.custom,
             ui_scale: self.ui_scale,
             code_font_size: normalize_code_font_size(self.code_font_size),
             code_line_height: self.code_line_height,
@@ -2232,7 +2238,7 @@ impl DesktopView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.text))
             .button_feedback()
-            .focus_visible(move |s| s.border_color(rgb(t.brand)))
+            .focus_visible(|s| s.border_color(rgb(theme().brand)))
             .child(icon_sized(Icon::ChevronLeft, t.muted, 13.))
             .child(tr!(WINDOW_BACK))
             .on_click(cx.listener(|view, _, window, cx| {

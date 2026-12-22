@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["desktop"]
 windows-package = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:resvg"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:resvg", "windows/UI_ViewManagement", "windows/Foundation"]
 
 [dependencies]
 async-channel = "2.5"

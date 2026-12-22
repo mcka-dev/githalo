@@ -453,6 +453,7 @@ impl DesktopView {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
+                            let t = theme();
                             let ink = if grid { t.brand_text } else { t.muted };
                             for row in 0..4 {
                                 for col in (row % 2..4).step_by(2) {

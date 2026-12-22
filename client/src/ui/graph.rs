@@ -491,7 +491,7 @@ pub(super) fn working_tree_cell(
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let t = theme();
+            let t = &*theme();
             let stroke = LaneStroke::new(window.scale_factor());
             let x = stroke.center(bounds.left() + px(INSET));
             let mid = bounds.center().y;
@@ -523,7 +523,7 @@ pub(super) fn cell(
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let t = theme();
+            let t = &*theme();
             let colors = t.graph_colors;
             let mid = bounds.center().y;
             let Some(graph) = &graph else {

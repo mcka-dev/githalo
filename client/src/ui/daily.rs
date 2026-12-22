@@ -5711,7 +5711,7 @@ impl DesktopView {
             .whitespace_nowrap()
             .when(!ignore_ws, |row| {
                 row.selectable_button_feedback(selected)
-                    .focus_visible(move |r| r.bg(rgb(t.active)))
+                    .focus_visible(|r| r.bg(rgb(theme().active)))
                     .child(check_indicator(selected))
             })
             .when(ignore_ws, |row| {
@@ -5876,7 +5876,7 @@ fn stage_action_button(
             b.tab_index(0)
                 .button_feedback()
                 .on_click(click)
-                .focus_visible(move |s| s.bg(rgb(t.border_strong)))
+                .focus_visible(|s| s.bg(rgb(theme().border_strong)))
         })
         .tooltip(tooltip(tooltip_text.to_owned()))
         .size(px(20.))

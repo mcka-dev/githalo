@@ -111,12 +111,7 @@ fn changed(current: &[Rule], action: Change) -> Result<(Vec<Rule>, Option<usize>
 }
 
 fn parse_color(s: &str) -> Result<u32, String> {
-    let s = s.trim();
-    let s = s.strip_prefix('#').unwrap_or(s);
-    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(u32::from_str_radix(s, 16).unwrap());
-    }
-    Err(tr!(EDITOR_FILTER_COLOR).into())
+    githalo::theme::parse_rgb(s).ok_or_else(|| tr!(EDITOR_FILTER_COLOR).into())
 }
 
 impl DesktopView {

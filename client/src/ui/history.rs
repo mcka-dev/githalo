@@ -540,8 +540,8 @@ impl DesktopView {
                                                         .justify_center()
                                                         .when(active, |b| b.bg(rgb(t.brand_bg)))
                                                         .selectable_button_feedback(active)
-                                                        .focus_visible(move |s| {
-                                                            s.border_color(rgb(t.brand))
+                                                        .focus_visible(|s| {
+                                                            s.border_color(rgb(theme().brand))
                                                         })
                                                         .child(icon(
                                                             kind,

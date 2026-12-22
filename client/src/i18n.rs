@@ -14,7 +14,7 @@ use crate::code_style::{
     CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
     normalize_code_font_size, normalize_tab_size,
 };
-use crate::theme::ThemePreference;
+use crate::theme::{AccentPreference, ThemePreference};
 use crate::window_placement::{WindowKind, WindowPlacement};
 
 // The build script supplies the supported tags and the matching table order.
@@ -472,6 +472,8 @@ pub struct AppPreferences {
     pub commit_draft_height: u16,
     pub language: LanguagePreference,
     pub theme: ThemePreference,
+    pub accent: AccentPreference,
+    pub custom_accent: u32,
     pub ui_scale: u16,
     /// 全局代码字号（px，范围 10..=22，默认 13）。
     pub code_font_size: u16,
@@ -611,6 +613,8 @@ impl Default for AppPreferences {
         Self {
             language: LanguagePreference::System,
             theme: ThemePreference::System,
+            accent: AccentPreference::default(),
+            custom_accent: 0x5ed6be,
             ui_scale: 100,
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             code_line_height: CodeLineHeight::Default,
@@ -746,6 +750,12 @@ impl AppPreferences {
             match key.trim() {
                 "language" => prefs.language = LanguagePreference::from_key(value),
                 "theme" => prefs.theme = ThemePreference::from_key(value),
+                "accent" => prefs.accent = AccentPreference::from_key(value),
+                "custom_accent" => {
+                    if let Some(color) = crate::theme::parse_rgb(value) {
+                        prefs.custom_accent = color;
+                    }
+                }
                 "ui_scale" => {
                     if let Ok(parsed) = value.trim().parse::<u16>() {
                         prefs.ui_scale = normalize_ui_scale(parsed);
@@ -1120,9 +1130,11 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_show_stashes={}\nallow_stash_commands={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\naccent={}\ncustom_accent={:06X}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_show_stashes={}\nallow_stash_commands={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
+            self.accent.as_key(),
+            self.custom_accent,
             normalize_ui_scale(self.ui_scale),
             normalize_code_font_size(self.code_font_size),
             self.code_line_height.as_key(),
@@ -1487,6 +1499,31 @@ mod tests {
     }
 
     #[test]
+    fn accent_preferences_support_legacy_and_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let default = if cfg!(windows) {
+            AccentPreference::System
+        } else {
+            AccentPreference::GitHalo
+        };
+        for text in ["theme=light\n", "accent=bad\ncustom_accent=+12345\n"] {
+            fs::write(&path, text).unwrap();
+            let prefs = AppPreferences::load(&path);
+            assert_eq!(prefs.accent, default);
+            assert_eq!(prefs.custom_accent, AppPreferences::default().custom_accent);
+        }
+        fs::write(&path, "accent=githalo\ncustom_accent=001aFF\n").unwrap();
+        let prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.accent, AccentPreference::GitHalo);
+        assert_eq!(prefs.custom_accent, 0x001aff);
+        assert_eq!(crate::theme::parse_rgb(" #0078D4 "), Some(0x0078d4));
+        for value in ["#ffff", "##112233", "FF112233", "#xyabcd", ""] {
+            assert_eq!(crate::theme::parse_rgb(value), None);
+        }
+    }
+
+    #[test]
     fn preferences_round_trip_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.ini");
@@ -1540,6 +1577,8 @@ mod tests {
             file_filters: BTreeMap::new(),
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
+            accent: AccentPreference::Custom,
+            custom_accent: 0x0067c0,
             ui_scale: 110,
             code_font_size: 16,
             code_line_height: CodeLineHeight::Relaxed,
