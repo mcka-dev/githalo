@@ -436,6 +436,7 @@ impl Log {
 }
 
 pub(super) struct Inspector {
+    panes: panes::Layout<Self>,
     owner: gpui::WeakEntity<DesktopView>,
     menu: Option<window_menu::Popup>,
     menu_bounds: window_menu::MenuBounds,
@@ -460,6 +461,15 @@ pub(super) struct Inspector {
     log_ref_cursor: Option<usize>,
     message: String,
     pending: Option<gpui::Task<()>>,
+}
+
+impl panes::Host for Inspector {
+    fn layout(&mut self) -> &mut panes::Layout<Self> {
+        &mut self.panes
+    }
+    fn save_split(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.panes.save_to(&self.owner, id, cx);
+    }
 }
 
 impl Inspector {
@@ -518,6 +528,7 @@ impl Inspector {
         })
         .detach();
         Self {
+            panes: panes::Layout::detached(&owner, cx),
             owner,
             menu: None,
             menu_bounds: Default::default(),
@@ -1322,12 +1333,30 @@ impl Inspector {
     }
 
     fn log_panel(&self, log: &Log, viewport: Pixels, cx: &mut Context<Self>) -> Div {
-        let refs_width = if log.refs.is_empty() {
-            0.
+        let (refs, details) = if log.refs.is_empty() {
+            (
+                None,
+                self.panes.column(
+                    "inspector-files-width",
+                    viewport,
+                    viewport * LOG_DETAILS_FRACTION,
+                    px(188.),
+                    px(248.),
+                ),
+            )
         } else {
-            LOG_REFS_FRACTION
+            let (left, right) = self.panes.columns(
+                viewport,
+                ("inspector-refs", LOG_REFS_FRACTION, px(144.)),
+                ("inspector-details", LOG_DETAILS_FRACTION, px(188.)),
+                px(248.),
+            );
+            (Some(left), right)
         };
-        let width = viewport * (1. - refs_width - LOG_DETAILS_FRACTION);
+        let width = viewport
+            - refs.map_or(px(0.), |r| r.width + SPLITTER_THICKNESS)
+            - details.width
+            - SPLITTER_THICKNESS;
         let format = self
             .owner
             .upgrade()
@@ -1413,14 +1442,139 @@ impl Inspector {
         .track_scroll(&self.log_file_scroll)
         .flex_1()
         .min_h_0();
+        let summary = div()
+            .id("inspector-summary-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(log.selection.len() > 1, |col| {
+                col.child(self.selection_summary(log))
+            })
+            .when_some(
+                log.selected.filter(|_| log.selection.len() == 1),
+                |col, i| {
+                    let commit = &log.commits[i];
+                    col.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .child(elide(commit.subject.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        text_button(
+                                            "log-copy-hash",
+                                            history::short_oid(&commit.oid).to_owned(),
+                                            false,
+                                        )
+                                        .aria_label(tr!(LOG_COPY_COMMIT_HASH))
+                                        .tooltip(tooltip(commit.oid.clone()))
+                                        .on_click(
+                                            cx.listener(|view, _, w, cx| {
+                                                view.execute(Item::CopyHash, w, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(super::history::author_avatar(commit, 18.))
+                                    .child(
+                                        elide(format!("{} · {}", commit.author, commit.date))
+                                            .text_color(rgb(theme().muted)),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when(!log.parents.is_empty(), |col| {
+                col.child(div().flex().flex_wrap().gap(px(4.)).px(px(8.)).children(
+                    log.parents.iter().enumerate().map(|(i, parent)| {
+                        text_button(
+                            ("log-parent", i),
+                            tr_format!(
+                                CommonParent,
+                                num = parent.parent_index,
+                                commit = history::short_oid(&parent.parent_oid)
+                            ),
+                            log.parent == i,
+                        )
+                        .h(px(24.))
+                        .on_click(cx.listener(move |view, _, _, cx| view.select_log_parent(i, cx)))
+                    }),
+                ))
+            });
+        let changed = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_color(rgb(theme().muted))
+                    .child(tr!(LOG_CHANGED_FILES)),
+            )
+            .child(
+                div()
+                    .id("inspector-changed-files")
+                    .role(Role::List)
+                    .aria_label(tr!(LOG_CHANGED_FILES))
+                    .key_context(if self.menu.is_some() {
+                        "InspectorFiles MenuOpen"
+                    } else {
+                        "InspectorFiles RowEdges"
+                    })
+                    .track_focus(&self.log_file_focus)
+                    .tab_index(0)
+                    .on_action(
+                        cx.listener(|v, key: &super::list_keys::Move, _, cx| v.move_file(*key, cx)),
+                    )
+                    .on_action(cx.listener(|v, _: &workflow::NextFile, _, cx| {
+                        v.move_file(super::list_keys::Move::Down, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &workflow::PreviousFile, _, cx| {
+                        v.move_file(super::list_keys::Move::Up, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
+                        let Some(index) = v.log.as_ref().and_then(|l| l.file) else {
+                            return;
+                        };
+                        v.show_file_menu(row_menu_anchor(&v.log_file_scroll, index), cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(files),
+            );
+        let detail_content = if log.selection.is_empty() {
+            changed
+        } else {
+            let height = if log.parents.is_empty() && log.selection.len() != 2 {
+                px(60.)
+            } else {
+                px(88.)
+            };
+            self.panes.rows(
+                "inspector-summary",
+                tr!(LOG_DETAILS),
+                height,
+                summary,
+                changed,
+                cx,
+            )
+        };
         div()
             .flex()
-            .h(gpui::relative(0.42))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgb(theme().border))
-            .when(!log.refs.is_empty(), |row| {
-                row.child(self.ref_panel(log, cx))
+            .flex_1()
+            .min_h_0()
+            .when_some(refs, |row, refs| {
+                row.child(self.ref_panel(log, cx).w(refs.width))
+                    .child(refs.after(tr!(BRANCH_MENU_BRANCHES_TAGS), cx))
             })
             .child(
                 div()
@@ -1498,119 +1652,17 @@ impl Inspector {
                     .child(header)
                     .child(commits),
             )
+            .child(details.before(tr!(LOG_DETAILS), cx))
             .child(
                 div()
-                    .w(gpui::relative(LOG_DETAILS_FRACTION))
+                    .w(details.width)
                     .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .border_l_1()
-                    .border_color(rgb(theme().border))
-                    .when(log.selection.len() > 1, |col| {
-                        col.child(self.selection_summary(log))
-                    })
-                    .when_some(
-                        log.selected.filter(|_| log.selection.len() == 1),
-                        |col, i| {
-                            let commit = &log.commits[i];
-                            col.child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .flex_shrink_0()
-                                    .min_w_0()
-                                    .child(elide(commit.subject.clone()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                text_button(
-                                                    "log-copy-hash",
-                                                    history::short_oid(&commit.oid).to_owned(),
-                                                    false,
-                                                )
-                                                .aria_label(tr!(LOG_COPY_COMMIT_HASH))
-                                                .tooltip(tooltip(commit.oid.clone()))
-                                                .on_click(cx.listener(|view, _, w, cx| {
-                                                    view.execute(Item::CopyHash, w, cx)
-                                                })),
-                                            )
-                                            .child(super::history::author_avatar(commit, 18.))
-                                            .child(
-                                                elide(format!(
-                                                    "{} · {}",
-                                                    commit.author, commit.date
-                                                ))
-                                                .text_color(rgb(theme().muted)),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
-                    .when(!log.parents.is_empty(), |col| {
-                        col.child(div().flex().flex_wrap().gap(px(4.)).px(px(8.)).children(
-                            log.parents.iter().enumerate().map(|(i, parent)| {
-                                text_button(
-                                    ("log-parent", i),
-                                    tr_format!(
-                                        CommonParent,
-                                        num = parent.parent_index,
-                                        commit = history::short_oid(&parent.parent_oid)
-                                    ),
-                                    log.parent == i,
-                                )
-                                .h(px(24.))
-                                .on_click(
-                                    cx.listener(move |view, _, _, cx| {
-                                        view.select_log_parent(i, cx)
-                                    }),
-                                )
-                            }),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .text_color(rgb(theme().muted))
-                            .child(tr!(LOG_CHANGED_FILES)),
-                    )
-                    .child(
-                        div()
-                            .id("inspector-changed-files")
-                            .role(Role::List)
-                            .aria_label(tr!(LOG_CHANGED_FILES))
-                            .key_context(if self.menu.is_some() {
-                                "InspectorFiles MenuOpen"
-                            } else {
-                                "InspectorFiles RowEdges"
-                            })
-                            .track_focus(&self.log_file_focus)
-                            .tab_index(0)
-                            .on_action(cx.listener(|v, key: &super::list_keys::Move, _, cx| {
-                                v.move_file(*key, cx)
-                            }))
-                            .on_action(cx.listener(|v, _: &workflow::NextFile, _, cx| {
-                                v.move_file(super::list_keys::Move::Down, cx)
-                            }))
-                            .on_action(cx.listener(|v, _: &workflow::PreviousFile, _, cx| {
-                                v.move_file(super::list_keys::Move::Up, cx)
-                            }))
-                            .on_action(cx.listener(|v, _: &workflow::FilePopup, _, cx| {
-                                let Some(index) = v.log.as_ref().and_then(|l| l.file) else {
-                                    return;
-                                };
-                                v.show_file_menu(row_menu_anchor(&v.log_file_scroll, index), cx);
-                            }))
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .child(files),
-                    ),
+                    .child(detail_content),
             )
     }
 }
@@ -1839,8 +1891,8 @@ impl Render for Inspector {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }));
-        window_menu::with_menu(
-            root,
+        let root = window_menu::with_menu(
+            panes::track(root, cx),
             self.menu.clone(),
             window.viewport_size(),
             if log {
@@ -2057,41 +2109,56 @@ impl Render for Inspector {
                         ))
                     }),
             )
-            .child(self.log_panel(log, window.viewport_size().width, cx))
         })
-        .children(self.edit_controls(cx))
-        .child(self.render_draft_comparison(cx).unwrap_or_else(|| {
-            div().flex().flex_1().min_h_0().min_w_0().child(
-                div().flex().flex_col().flex_1().min_w_0().min_h_0().child(
-                    if let Some(patch) = &self.patch {
-                        history::render_patch_view_with_options(
-                            "inspector-diff",
-                            patch.clone(),
-                            self.split,
-                            &self.scroll,
-                            &self.labels.0,
-                            &self.labels.1,
-                            None,
-                            None,
-                            selection,
-                        )
-                    } else if let Some(parent) = self
-                        .log
-                        .as_ref()
-                        .and_then(|log| log.missing_parent.as_ref())
-                    {
-                        history::missing_parent_panel(parent, cx, |view, cx| {
-                            if let Some(index) = view.log.as_ref().and_then(|log| log.selected) {
-                                view.select_commit(index, cx);
-                            }
-                        })
-                        .into_any_element()
-                    } else {
-                        empty(self.message.clone()).into_any_element()
-                    },
-                ),
+        .children(self.edit_controls(cx));
+        let viewport = window.viewport_size().width;
+        let diff = self
+            .render_draft_comparison(viewport, cx)
+            .unwrap_or_else(|| {
+                div().flex().flex_1().min_h_0().min_w_0().child(
+                    div().flex().flex_col().flex_1().min_w_0().min_h_0().child(
+                        if let Some(patch) = &self.patch {
+                            history::render_patch_view_with_options(
+                                "inspector-diff",
+                                patch.clone(),
+                                self.split,
+                                &self.scroll,
+                                &self.labels.0,
+                                &self.labels.1,
+                                None,
+                                None,
+                                selection,
+                            )
+                        } else if let Some(parent) = self
+                            .log
+                            .as_ref()
+                            .and_then(|log| log.missing_parent.as_ref())
+                        {
+                            history::missing_parent_panel(parent, cx, |view, cx| {
+                                if let Some(index) = view.log.as_ref().and_then(|log| log.selected)
+                                {
+                                    view.select_commit(index, cx);
+                                }
+                            })
+                            .into_any_element()
+                        } else {
+                            empty(self.message.clone()).into_any_element()
+                        },
+                    ),
+                )
+            });
+        root.child(if let Some(log) = self.log.as_ref() {
+            self.panes.rows(
+                "inspector-graph",
+                tr!(LOG_GRAPH),
+                gpui::relative(0.46),
+                self.log_panel(log, viewport, cx),
+                diff,
+                cx,
             )
-        }))
+        } else {
+            diff
+        })
         .when_some(self.popup.as_ref(), |root, (point, _)| {
             root.child(
                 super::overlay::cursor_menu(*point).child(

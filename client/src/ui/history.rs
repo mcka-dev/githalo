@@ -1,3 +1,4 @@
+use super::panes;
 use crate::ui::list_keys::RowKeys;
 use githalo::tr;
 use githalo::tr_format;
@@ -117,32 +118,9 @@ enum SummaryMode {
 const COMMIT_SUMMARY_MIN_REMS: f32 = 5.5;
 const CHANGED_FILES_MIN_REMS: f32 = 6.;
 
-#[derive(Clone, Copy)]
-struct CommitDetailsSplitGeometry {
-    summary_height: Pixels,
-    panel_height: Pixels,
-}
-
-pub(super) struct CommitDetailsSplitDrag {
-    origin_y: Pixels,
-    geometry: CommitDetailsSplitGeometry,
-    split: Option<u16>,
-}
-
-impl CommitDetailsSplitDrag {
-    fn split_at(&self, mouse_y: Pixels, rem_size: Pixels) -> Option<u16> {
-        let max =
-            (self.geometry.panel_height - SPLITTER_THICKNESS - rem_size * CHANGED_FILES_MIN_REMS)
-                .max(px(0.));
-        let min = (rem_size * COMMIT_SUMMARY_MIN_REMS).min(max);
-        let height = (self.geometry.summary_height + mouse_y - self.origin_y).clamp(min, max);
-        if (height - self.geometry.summary_height).abs() < px(1.) {
-            return None;
-        }
-        let ratio = (height / self.geometry.panel_height * f32::from(COMMIT_DETAILS_SPLIT_SCALE))
-            .round() as u16;
-        Some(ratio.clamp(1, COMMIT_DETAILS_SPLIT_SCALE - 1))
-    }
+fn summary_limits(total: Pixels, rem: Pixels) -> panes::Range {
+    let max = (total - SPLITTER_THICKNESS - rem * CHANGED_FILES_MIN_REMS).max(px(0.));
+    panes::Range::fraction(total, (rem * COMMIT_SUMMARY_MIN_REMS).min(max), max)
 }
 
 const LOG_SHOW_DATE_MIN_WIDTH: f32 = 440.;
@@ -201,8 +179,13 @@ impl DesktopView {
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
             || (show_branch_column && log_and_details_width < px(804. * scale))
             || (graph && log_and_details_width < px(680. * scale));
-        let details_width =
-            (log_and_details_width * 0.33).clamp(px(304. * scale), px(432. * scale));
+        let details = self.panes.column(
+            "log-details",
+            log_and_details_width,
+            (log_and_details_width * 0.33).clamp(px(304. * scale), px(432. * scale)),
+            px(252. * scale),
+            px(304. * scale),
+        );
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         let details_visible = if compact_history {
             self.compact_history_details
@@ -597,59 +580,41 @@ impl DesktopView {
             } else {
                 let mut row = div().flex().flex_1().min_h_0().min_w_0();
                 if show_branch_column {
-                    row = row.child(self.branches_panel(branches_panel_width, cx));
+                    row = row.child(self.branches_panel(available, cx));
                 }
                 let upper = if compact_history && details_visible && docked_diff.is_none() {
                     self.details(log_and_details_width, cx)
                 } else if details_visible && (details_bottom || compact_history) {
-                    let max_bottom_h =
-                        (viewport_height - px(268. * scale)).clamp(px(134.), px(640.));
-                    let bottom_h = self
-                        .commit_details_bottom_height
-                        .min(max_bottom_h)
-                        .max(px(134.));
-                    let resize_handle = horizontal_splitter(
+                    let min = px(112. * scale);
+                    panes::BottomDock {
+                        min_top: px(64. * scale),
+                        min,
+                        max: px(640.).max(min),
+                        cap: 1.,
+                    }
+                    .render(
                         "commit-details-bottom-resize",
                         tr!(LOG_RESIZE_COMMIT_DETAILS),
+                        self.commit_details_bottom_height,
+                        (
+                            self.log(log_and_details_width, cx),
+                            self.details_bottom(log_and_details_width, cx),
+                        ),
+                        |view, value, _| {
+                            let height = value.unwrap_or(DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT);
+                            view.commit_details_bottom_height = px(f32::from(height));
+                        },
+                        cx,
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 {
-                                view.commit_details_bottom_height =
-                                    px(f32::from(DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT));
-                                view.commit_details_bottom_drag = None;
-                                view.save_preferences();
-                                cx.notify();
-                            } else {
-                                view.commit_details_bottom_drag =
-                                    Some((event.position.y, view.commit_details_bottom_height));
-                            }
-                            cx.stop_propagation();
-                        }),
-                    );
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(self.log(log_and_details_width, cx))
-                        .child(resize_handle)
-                        .child(
-                            self.details_bottom(log_and_details_width, bottom_h, cx)
-                                .when(docked_diff.is_some() || working_preview, |details| {
-                                    details.max_h(relative(0.52)).overflow_hidden()
-                                }),
-                        )
                 } else if details_visible {
                     div()
                         .flex()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .child(self.log((log_and_details_width - details_width).max(px(220.)), cx))
-                        .child(self.details(details_width, cx))
+                        .child(self.log(log_and_details_width - details.width - SPLITTER_THICKNESS, cx))
+                        .child(details.before(tr!(LOG_DETAILS), cx))
+                        .child(self.details(details.width, cx))
                 } else {
                     self.log(log_and_details_width, cx)
                 };
@@ -1641,20 +1606,27 @@ impl DesktopView {
                 ),
             ));
         }
-        panel.child(
-            div()
-                .id("graph-commit-message")
-                .min_h_0()
-                .min_w_0()
-                .overflow_y_scroll()
-                .when(bottom, |pane| {
-                    pane.w(relative(0.46))
-                        .border_l_1()
-                        .border_color(rgb(theme().border))
-                })
-                .when(!bottom, |pane| pane.max_h(relative(0.48)))
-                .child(self.commit_composer(cx)),
-        )
+        let composer = self.panes.column(
+            "log-composer",
+            width,
+            width * 0.46,
+            px(280. * scale),
+            px(300. * scale),
+        );
+        panel
+            .when(bottom, |p| {
+                p.child(composer.before(tr!(COMMON_COMMIT_MESSAGE), cx))
+            })
+            .child(
+                div()
+                    .id("graph-commit-message")
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .when(bottom, |pane| pane.w(composer.width).flex_shrink_0())
+                    .when(!bottom, |pane| pane.max_h(relative(0.48)))
+                    .child(self.commit_composer(cx)),
+            )
     }
 
     fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
@@ -1666,8 +1638,7 @@ impl DesktopView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(rgb(theme().border));
+            .overflow_hidden();
         if self.log_worktree_selected() {
             return panel.child(self.working_details(width, false, cx));
         }
@@ -1688,18 +1659,15 @@ impl DesktopView {
         if selected_commits.len() == 1 {
             let geometry = Rc::new(Cell::new(None));
             let measured = geometry.clone();
-            let split = self
-                .commit_details_right_drag
-                .as_ref()
-                .and_then(|drag| drag.split)
-                .or(self.commit_details_right_split);
+            let split = self.commit_details_right_split;
             return panel
-                .on_children_prepainted(move |bounds, _, _| {
+                .on_children_prepainted(move |bounds, window, _| {
                     if let [summary, _, changes] = bounds.as_slice() {
-                        measured.set(Some(CommitDetailsSplitGeometry {
-                            summary_height: summary.size.height,
-                            panel_height: changes.bottom_right().y - summary.origin.y,
-                        }));
+                        let total = changes.bottom() - summary.top();
+                        measured.set(Some((
+                            summary.size.height,
+                            summary_limits(total, window.rem_size()),
+                        )));
                     }
                 })
                 .child(self.commit_summary(
@@ -1708,7 +1676,15 @@ impl DesktopView {
                     width - px(1.),
                     cx,
                 ))
-                .child(self.commit_details_splitter(geometry, cx))
+                .child(panes::bound(
+                    "commit-details-right-splitter",
+                    tr!(LOG_RESIZE_COMMIT_DETAILS),
+                    panes::Edge::Bottom,
+                    move || geometry.get(),
+                    split,
+                    |v, value, _| v.commit_details_right_split = value,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1730,74 +1706,12 @@ impl DesktopView {
             .child(self.multi_commit_list(&selected_commits, cx))
     }
 
-    fn commit_details_splitter(
-        &self,
-        geometry: Rc<Cell<Option<CommitDetailsSplitGeometry>>>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        horizontal_splitter(
-            "commit-details-right-splitter",
-            tr!(LOG_RESIZE_COMMIT_DETAILS),
-        )
-        .tooltip(tooltip(tr!(LOG_DRAG_RESIZE_DOUBLE_CLICK_RESET).to_owned()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    view.commit_details_right_drag = None;
-                    if view.commit_details_right_split.take().is_some() {
-                        view.save_preferences();
-                    }
-                } else if let Some(geometry) = geometry.get()
-                    && geometry.panel_height > px(0.)
-                {
-                    view.commit_details_right_drag = Some(CommitDetailsSplitDrag {
-                        origin_y: event.position.y,
-                        geometry,
-                        split: None,
-                    });
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }),
-        )
-    }
-
-    pub(super) fn move_commit_details_split(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.finish_commit_details_split(cx);
-        } else if let Some(drag) = &mut self.commit_details_right_drag {
-            let next = drag.split_at(event.position.y, window.rem_size());
-            if drag.split != next {
-                drag.split = next;
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn finish_commit_details_split(&mut self, cx: &mut Context<Self>) {
-        if let Some(drag) = self.commit_details_right_drag.take() {
-            if let Some(split) = drag.split
-                && self.commit_details_right_split != Some(split)
-            {
-                self.commit_details_right_split = Some(split);
-                self.save_preferences();
-            }
-            cx.notify();
-        }
-    }
-
     /// Dock commit details and the changed files below the log in the bottom layout.
-    fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn details_bottom(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         if self.log_worktree_selected() {
             return div()
                 .w(width)
-                .h(height)
+                .h_full()
                 .flex()
                 .min_h_0()
                 .flex_shrink_0()
@@ -1807,14 +1721,14 @@ impl DesktopView {
         if selected_commits.is_empty() && self.workspace.history_loading {
             return div()
                 .w(width)
-                .h(height)
+                .h_full()
                 .flex_shrink_0()
                 .child(pending_rows(5));
         }
         if selected_commits.is_empty() {
             return div()
                 .w(width)
-                .h(height)
+                .h_full()
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
@@ -1827,33 +1741,51 @@ impl DesktopView {
             let file_count = self.history_details.frame.files.len();
             let changes_header =
                 self.build_changes_header(width, selected_commits.len() > 1, file_count);
+            let summary = if selected_commits.len() == 1 {
+                self.commit_summary(selected_commits[0], SummaryMode::Compact, width, cx)
+                    .into_any_element()
+            } else {
+                div()
+                    .id("log-compact-selection")
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.multi_commit_header(&selected_commits, cx))
+                    .into_any_element()
+            };
+            let files = div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_1()
+                .child(changes_header)
+                .child(self.changed_files(cx));
             return div()
                 .w(width)
-                .h(height)
+                .h_full()
                 .min_h_0()
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .bg(rgb(theme().panel))
-                .child(if selected_commits.len() == 1 {
-                    self.commit_summary(selected_commits[0], SummaryMode::Compact, width, cx)
-                        .into_any_element()
-                } else {
-                    self.multi_commit_header(&selected_commits, cx)
-                        .into_any_element()
-                })
-                .child(changes_header)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_h_0()
-                        .flex_1()
-                        .child(self.changed_files(cx)),
-                );
+                .child(self.panes.rows(
+                    "log-compact-summary",
+                    tr!(LOG_DETAILS),
+                    relative(0.38),
+                    summary,
+                    files,
+                    cx,
+                ));
         }
 
-        let left_w = (width * 0.34).clamp(px(250.), px(420.));
+        let files = self.panes.column(
+            "log-changed-files",
+            width,
+            (width * 0.34).clamp(px(250.), px(420.)),
+            px(188. * scale),
+            px(248. * scale),
+        );
+        let left_w = files.width;
         let file_count = self.history_details.frame.files.len();
         let changes_header =
             self.build_changes_header(left_w, selected_commits.len() > 1, file_count);
@@ -1883,13 +1815,12 @@ impl DesktopView {
             .min_h_0()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(rgb(theme().border))
+            .overflow_hidden()
             .child(if selected_commits.len() == 1 {
                 self.commit_summary(
                     selected_commits[0],
                     SummaryMode::Fill,
-                    width - left_w - px(1.),
+                    width - left_w - SPLITTER_THICKNESS,
                     cx,
                 )
                 .into_any_element()
@@ -1910,12 +1841,13 @@ impl DesktopView {
 
         div()
             .w(width)
-            .h(height)
+            .h_full()
             .min_h_0()
             .flex_shrink_0()
             .flex()
             .bg(rgb(theme().panel))
             .child(left_pane)
+            .child(files.after(tr!(COMMON_CHANGED_FILES), cx))
             .child(right_pane)
     }
 
@@ -2094,25 +2026,19 @@ impl DesktopView {
                 .child(header);
         }
 
-        let resize_handle = horizontal_splitter(
+        let start = self.multi_commit_details_height;
+        let resize_handle = panes::bound(
             "multi-commit-details-resize",
             tr!(LOG_RESIZE_COMMIT_DETAILS),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    view.multi_commit_details_height =
-                        px(f32::from(DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT));
-                    view.multi_commit_details_drag = None;
-                    view.save_preferences();
-                    cx.notify();
-                } else {
-                    view.multi_commit_details_drag =
-                        Some((event.position.y, view.multi_commit_details_height));
-                }
-                cx.stop_propagation();
-            }),
+            panes::Edge::Top,
+            move || Some((start, panes::Range::pixels(px(120.), px(520.)))),
+            Some(panes::pixels(start)),
+            |v, value, _| {
+                v.multi_commit_details_height = px(f32::from(
+                    value.unwrap_or(DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT),
+                ))
+            },
+            cx,
         );
 
         div()
@@ -2765,7 +2691,7 @@ impl DesktopView {
             // In a short window this pane shares the bottom dock with the
             // changed-file tree. Let the summary scroll before it consumes
             // the only remaining file row.
-            SummaryMode::Compact => pane.flex_shrink_0().max_h(relative(0.38)),
+            SummaryMode::Compact => pane.flex_1().min_h_0(),
             SummaryMode::Right { split } => pane
                 .min_h(rems(COMMIT_SUMMARY_MIN_REMS))
                 .when_some(split, |pane, split| {
@@ -5411,7 +5337,6 @@ impl HistoryDetails {
             || self.selection.file_parent != selection.file_parent;
         if file {
             self.file_click = None;
-            self.preview.end_drag();
         }
         if commit {
             self.body_expanded = false;
@@ -10229,19 +10154,10 @@ mod tests {
 
     #[test]
     fn commit_details_drag_uses_panel_height_and_reserves_both_panes() {
-        let drag = CommitDetailsSplitDrag {
-            origin_y: px(363.),
-            geometry: CommitDetailsSplitGeometry {
-                summary_height: px(286.),
-                panel_height: px(720.),
-            },
-            split: None,
-        };
-
-        assert_eq!(drag.split_at(px(363.), px(16.)), None);
-        assert_eq!(drag.split_at(px(467.), px(16.)), Some(542));
-        assert_eq!(drag.split_at(px(0.), px(16.)), Some(122));
-        assert_eq!(drag.split_at(px(900.), px(16.)), Some(858));
+        let limits = summary_limits(px(720.), px(16.));
+        assert_eq!(limits.value(px(390.)), 542);
+        assert_eq!(limits.value(px(0.)), 122);
+        assert_eq!(limits.value(px(900.)), 858);
     }
 
     #[test]

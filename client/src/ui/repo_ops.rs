@@ -2605,6 +2605,7 @@ impl DesktopView {
     pub(super) fn resolve_conflict_dialog(
         &self,
         dialog: &ResolveConflictDialog,
+        width: Pixels,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2647,7 +2648,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("conflict-base", base_label, false)
+                        text_button("conflict-toggle-base", base_label, false)
                             .aria_expanded(dialog.show_base)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::ResolveConflict(dialog))) =
@@ -2665,6 +2666,26 @@ impl DesktopView {
                                 .child(tr!(REPOSITORY_PREVIEW_ONLY_ACCEPT_COMPLETE_SIDE_OR_EDIT)),
                         )
                     });
+                let (base, incoming) = if dialog.show_base {
+                    let (base, incoming) = self.panes.columns(
+                        width,
+                        ("conflict-base", 1. / 3., px(138.)),
+                        ("conflict-incoming", 1. / 3., px(138.)),
+                        px(138.),
+                    );
+                    (Some(base), incoming)
+                } else {
+                    (
+                        None,
+                        self.panes.column(
+                            "conflict-side",
+                            width,
+                            (width - SPLITTER_THICKNESS) * 0.5,
+                            px(138.),
+                            px(138.),
+                        ),
+                    )
+                };
                 let body = div()
                     .flex()
                     .flex_col()
@@ -2673,16 +2694,15 @@ impl DesktopView {
                     .child(
                         div()
                             .flex()
-                            .gap(px(8.))
                             .min_w_0()
-                            .when(dialog.show_base, |r|r.child(conflict_pane(
+                            .when_some(base, |r, base|r.child(conflict_pane(
                                 "conflict-pane-base",
                                 tr!(REPOSITORY_COMMON_ANCESTOR),
                                 theme().subtle,
                                 theme().border,
                                 c.base.as_ref(),
                                 pane_h,
-                            )))
+                            ).w(base.width).flex_shrink_0()).child(base.after(tr!(REPOSITORY_COMMON_ANCESTOR), cx)))
                             .child(conflict_pane(
                                 "conflict-pane-yours",
                                 &c.yours_label,
@@ -2690,7 +2710,8 @@ impl DesktopView {
                                 theme().success_border,
                                 c.yours.as_ref(),
                                 pane_h,
-                            ))
+                            ).flex_1())
+                            .child(incoming.before(tr!(CONFLICT_INCOMING_VERSION_THEIRS), cx))
                             .child(conflict_pane(
                                 "conflict-pane-theirs",
                                 &c.theirs_label,
@@ -2698,7 +2719,7 @@ impl DesktopView {
                                 theme().remote_border,
                                 c.theirs.as_ref(),
                                 pane_h,
-                            )),
+                            ).w(incoming.width).flex_shrink_0()),
                     )
                     .when(custom_mode && can_edit, |panel| {
                         panel.child(
@@ -3332,7 +3353,6 @@ fn conflict_pane(
             .into_any_element(),
     };
     div()
-        .flex_1()
         .min_w_0()
         .rounded(px(6.))
         .border_1()

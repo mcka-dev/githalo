@@ -11,6 +11,7 @@ use std::sync::Arc;
 mod native_test;
 
 pub(super) struct IndexWindow {
+    panes: panes::Layout<Self>,
     menu: Option<window_menu::Popup>,
     menu_bounds: window_menu::MenuBounds,
     find: Entity<TextField>,
@@ -149,6 +150,15 @@ fn load_index(
     Ok((doc, Navigation::load(snapshot, path)))
 }
 
+impl panes::Host for IndexWindow {
+    fn layout(&mut self) -> &mut panes::Layout<Self> {
+        &mut self.panes
+    }
+    fn save_split(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.panes.save_to(&self.owner, id, cx);
+    }
+}
+
 impl IndexWindow {
     fn new(
         owner: WeakEntity<DesktopView>,
@@ -210,6 +220,7 @@ impl IndexWindow {
             weak.update(cx, |v, cx| v.can_close(cx)).unwrap_or(true)
         });
         Self {
+            panes: panes::Layout::detached(&owner, cx),
             menu: None,
             menu_bounds: Default::default(),
             find,
@@ -402,11 +413,9 @@ impl IndexWindow {
             )
             .flex()
             .flex_col()
-            .flex_1()
             .min_w_0()
             .h_full()
-            .border_r_1()
-            .border_color(rgb(theme().border))
+            .overflow_hidden()
             .child(
                 div()
                     .h(px(36.))
@@ -562,8 +571,14 @@ impl Render for IndexWindow {
                     w.remove_window();
                 }
             }));
+        let (head, working) = self.panes.columns(
+            window.viewport_size().width,
+            ("index-head", 1. / 3., px(160.)),
+            ("index-working", 1. / 3., px(160.)),
+            px(180.),
+        );
         window_menu::with_menu(
-            root,
+            panes::track(root, cx),
             self.menu.clone(),
             window.viewport_size(),
             WindowKind::Index,
@@ -648,9 +663,19 @@ impl Render for IndexWindow {
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.pane(0, tr!(COMMIT_HEAD), cx))
-                .child(self.pane(1, tr!(COMMIT_INDEX), cx))
-                .child(self.pane(2, tr!(COMMIT_WORKING_TREE), cx)),
+                .child(
+                    self.pane(0, tr!(COMMIT_HEAD), cx)
+                        .w(head.width)
+                        .flex_shrink_0(),
+                )
+                .child(head.after(tr!(COMMIT_HEAD), cx))
+                .child(self.pane(1, tr!(COMMIT_INDEX), cx).flex_1())
+                .child(working.before(tr!(COMMIT_WORKING_TREE), cx))
+                .child(
+                    self.pane(2, tr!(COMMIT_WORKING_TREE), cx)
+                        .w(working.width)
+                        .flex_shrink_0(),
+                ),
         )
         .child(
             div()

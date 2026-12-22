@@ -8,38 +8,17 @@ enum Column {
     State,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::ui) struct ColumnDrag {
-    column: Column,
-    origin: Pixels,
-    start: Pixels,
-    total: Pixels,
-}
-
 // Keep space for the directory, the two grips and the stage button in narrow panels.
 fn state_limit(name_per_mille: u16) -> f32 {
     0.80 - f32::from(name_per_mille) / 1000.
 }
 
-impl ColumnDrag {
-    fn value(self, x: Pixels, scale: f32, name_per_mille: u16) -> u16 {
-        let width = f32::from(self.start + x - self.origin);
-        let total = f32::from(self.total).max(1.);
-        match self.column {
-            Column::Name => (width / total * 1000.).round().clamp(180., 680.) as u16,
-            Column::State => (width.min(total * state_limit(name_per_mille)) / scale)
-                .round()
-                .max(48.) as u16,
-        }
-    }
-
-    pub(in crate::ui) fn resize(self, view: &mut DesktopView, x: Pixels) {
-        let value = self.value(x, view.ui_scale as f32 / 100., view.working_name_per_mille);
-        match self.column {
-            Column::Name => view.working_name_per_mille = value,
-            Column::State => view.working_state_width = Some(value),
-        }
-    }
+fn name_range(total: Pixels) -> panes::Range {
+    panes::Range::fraction(total, total * 0.18, total * 0.68)
+}
+fn state_range(total: Pixels, scale: f32, name: u16) -> panes::Range {
+    let max = total * state_limit(name);
+    panes::Range::scaled(px(48. * scale).min(max), max, scale)
 }
 
 impl DesktopView {
@@ -71,36 +50,38 @@ impl DesktopView {
                 Column::State => ("working-state-size", tr!(WORKFLOW_RESIZE_STATE)),
             };
             let measured = measured.clone();
-            let splitter = vertical_splitter(id, hint);
-            #[cfg(all(test, windows))]
-            let splitter = crate::ui::repo_tabs::native_test::track(splitter);
-            splitter.tooltip(tooltip(hint.to_owned())).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count >= 2 {
-                        view.working_column_drag = None;
-                        match column {
-                            Column::Name => {
-                                view.working_name_per_mille = DEFAULT_WORKING_NAME_PER_MILLE
-                            }
-                            Column::State => view.working_state_width = None,
-                        }
-                        view.save_preferences();
-                        cx.notify();
-                    } else if let Some((total, name, state)) = measured.get() {
-                        view.working_column_drag = Some(ColumnDrag {
-                            column,
-                            origin: event.position.x,
-                            start: match column {
-                                Column::Name => name,
-                                Column::State => state,
-                            },
-                            total,
-                        });
-                    }
-                }),
-            )
+            let name = self.working_name_per_mille;
+            let scale = self.ui_scale as f32 / 100.;
+            match column {
+                Column::Name => panes::bound(
+                    id,
+                    hint,
+                    panes::Edge::Right,
+                    move || {
+                        measured
+                            .get()
+                            .map(|(total, width, _)| (width, name_range(total)))
+                    },
+                    Some(name),
+                    |v, value, _| {
+                        v.working_name_per_mille = value.unwrap_or(DEFAULT_WORKING_NAME_PER_MILLE)
+                    },
+                    cx,
+                ),
+                Column::State => panes::bound(
+                    id,
+                    hint,
+                    panes::Edge::Right,
+                    move || {
+                        measured
+                            .get()
+                            .map(|(total, _, width)| (width, state_range(total, scale, name)))
+                    },
+                    self.working_state_width,
+                    |v, value, _| v.working_state_width = value,
+                    cx,
+                ),
+            }
         };
         let directory = tr!(WORKFLOW_RELATIVE_DIRECTORY);
         let height = px(26.);
@@ -145,23 +126,14 @@ mod tests {
 
     #[test]
     fn working_columns_drag_from_rendered_width_and_leave_room_for_directory() {
-        let state = ColumnDrag {
-            column: Column::State,
-            origin: px(600.),
-            start: px(150.),
-            total: px(1000.),
-        };
-        assert_eq!(state.value(px(675.), 1.5, 390), 150);
-        assert_eq!(state.value(px(0.), 1., 390), 48);
-        assert_eq!(state.value(px(2000.), 1., 390), 410);
-        assert_eq!(state.value(px(2000.), 1., 680), 120);
-        let name = ColumnDrag {
-            column: Column::Name,
-            start: px(390.),
-            ..state
-        };
-        assert_eq!(name.value(px(650.), 1., 390), 440);
-        assert_eq!(name.value(px(0.), 1., 390), 180);
-        assert_eq!(name.value(px(2000.), 1., 390), 680);
+        let state = state_range(px(1000.), 1.5, 390);
+        assert_eq!(state.value(px(225.)), 150);
+        assert_eq!(state.value(px(0.)), 48);
+        assert_eq!(state_range(px(1000.), 1., 390).value(px(2000.)), 410);
+        assert_eq!(state_range(px(1000.), 1., 680).value(px(2000.)), 120);
+        let name = name_range(px(1000.));
+        assert_eq!(name.value(px(440.)), 440);
+        assert_eq!(name.value(px(0.)), 180);
+        assert_eq!(name.value(px(2000.)), 680);
     }
 }

@@ -418,8 +418,9 @@ impl DesktopView {
         } else {
             SPLITTER_THICKNESS * 2.
         };
-        let top =
-            top.min((height - default_journal - min_diff_space - splitters).max(px(148. * scale)));
+        let top_limit = files_height(px(900.), height, scale)
+            .min((height - default_journal - min_diff_space - splitters).max(px(148. * scale)));
+        let top = top.min(top_limit);
         div()
             .flex()
             .flex_col()
@@ -435,21 +436,20 @@ impl DesktopView {
                     .overflow_hidden()
                     .child(self.commit_panel(cx)),
             )
-            .child(
-                horizontal_splitter("working-files-size", tr!(COMMON_CHANGED_FILES)).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                        if event.click_count >= 2 {
-                            view.working_files_height = px(300.);
-                            view.save_preferences();
-                            cx.notify();
-                        } else {
-                            view.working_files_drag = Some((event.position.y, top));
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
+            .child(panes::bound(
+                "working-files-size",
+                tr!(COMMON_CHANGED_FILES),
+                panes::Edge::Bottom,
+                move || {
+                    Some((
+                        top,
+                        panes::Range::pixels(px(160.).min(top_limit), top_limit),
+                    ))
+                },
+                Some(panes::pixels(self.working_files_height)),
+                |v, value, _| v.working_files_height = px(f32::from(value.unwrap_or(300))),
+                cx,
+            ))
             .child(self.working_patch(width, cx))
             .map(|body| {
                 let max_journal = (height - top - min_diff_space - splitters).max(default_journal);
@@ -462,29 +462,15 @@ impl DesktopView {
                 };
                 let hint = tr!(WORKFLOW_RESIZE_JOURNAL);
                 body.when(!collapsed, |body| {
-                    body.child(
-                        horizontal_splitter("working-journal-size", hint)
-                            .tooltip(tooltip(hint.to_owned()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                                    if event.click_count >= 2 {
-                                        view.working_journal_drag = None;
-                                        if view.working_journal_height.take().is_some() {
-                                            view.save_preferences();
-                                            cx.notify();
-                                        }
-                                    } else {
-                                        view.working_journal_drag = Some((
-                                            event.position.y,
-                                            journal,
-                                            min_journal..=max_journal,
-                                        ));
-                                    }
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
+                    body.child(panes::bound(
+                        "working-journal-size",
+                        hint,
+                        panes::Edge::Top,
+                        move || Some((journal, panes::Range::pixels(min_journal, max_journal))),
+                        self.working_journal_height.map(panes::pixels),
+                        |v, value, _| v.working_journal_height = value.map(|n| px(f32::from(n))),
+                        cx,
+                    ))
                 })
                 .child(
                     div()
@@ -506,7 +492,6 @@ impl DesktopView {
                                 .aria_expanded(!collapsed)
                                 .hover(|style| style.bg(rgb(theme().hover)))
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    view.working_journal_drag = None;
                                     view.working_journal_collapsed =
                                         !view.working_journal_collapsed;
                                     view.save_preferences();

@@ -51,6 +51,152 @@ fn test_repo(count: usize) -> (tempfile::TempDir, PathBuf) {
 
 #[test]
 #[ignore = "Requires a Windows desktop and a separate GPUI process"]
+fn native_graph_splitters() {
+    use crate::ui::repo_tabs::native_test::{
+        control_center, double_click, drag_down, drag_right, measured,
+    };
+    let (_temp, root) = test_repo(8);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened =
+                cx.open_window(options("GitHalo · Splitters".into(), None, cx), |w, cx| {
+                    w.resize(size(px(1500.), px(900.)));
+                    cx.new(|cx| {
+                        DesktopView::new(
+                            w,
+                            AppPreferences {
+                                show_commit_details: true,
+                                start_working_tree: false,
+                                ..Default::default()
+                            },
+                            None,
+                            cx,
+                        )
+                    })
+                });
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut step = 0;
+                let mut start = Point::default();
+                let cases = [
+                    ("log-details", false),
+                    ("log-changed-files", false),
+                    ("worktrees-sidebar", false),
+                    ("inspector-refs", false),
+                    ("inspector-details", false),
+                    ("inspector-graph", true),
+                    ("inspector-summary", true),
+                ];
+                for _ in 0..180 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    if step < 2 {
+                        handle
+                            .update(cx, |v, _, cx| {
+                                if step == 0 && v.workspace.ready {
+                                    v.dispatch(
+                                        Action::AddRepo {
+                                            path: root.clone(),
+                                            group: None,
+                                        },
+                                        cx,
+                                    );
+                                    step += 1;
+                                } else if step == 1
+                                    && !v.workspace.history_loading
+                                    && !v.workspace.commits.is_empty()
+                                {
+                                    v.show_repo_view(Panel::Repositories, cx);
+                                    v.dispatch(
+                                        Action::SelectCommit(v.workspace.commits[0].oid.clone()),
+                                        cx,
+                                    );
+                                    step += 1;
+                                }
+                            })
+                            .unwrap();
+                        continue;
+                    }
+                    const PHASES: usize = 5;
+                    let case = (step - 2) / PHASES;
+                    let (id, vertical) = cases[case];
+                    let mut gesture = |w: &Window, cx: &mut App| {
+                        if !measured(id) {
+                            return;
+                        }
+                        let point = control_center(id);
+                        let distance = if vertical {
+                            point.y - start.y
+                        } else {
+                            point.x - start.x
+                        };
+                        match (step - 2) % PHASES {
+                            0 => {
+                                start = point;
+                                if vertical {
+                                    drag_down(point, px(36.), w, cx)
+                                } else {
+                                    drag_right(point, px(36.), w, cx)
+                                }
+                            }
+                            1 if (distance - px(36.)).abs() <= px(2.) => double_click(id, w, cx),
+                            2 if distance.abs() <= px(2.) => {
+                                key(w, cx, if vertical { "down" } else { "right" })
+                            }
+                            3 if (distance - px(8.)).abs() <= px(2.) => key(w, cx, "home"),
+                            4 if distance.abs() <= px(2.) => {
+                                eprintln!("{id} moved and reset with mouse and keyboard")
+                            }
+                            _ => return,
+                        }
+                        step += 1;
+                    };
+                    if case < 3 {
+                        handle.update(cx, |_, w, cx| gesture(w, cx)).unwrap();
+                        if step == 2 + (case + 1) * PHASES {
+                            handle
+                                .update(cx, |v, _, cx| {
+                                    if id == "log-details" {
+                                        v.commit_details_position = CommitDetailsPosition::Bottom;
+                                        cx.notify();
+                                    } else if id == "log-changed-files" {
+                                        v.show_repo_view(Panel::Worktrees, cx);
+                                    } else if id == "worktrees-sidebar" {
+                                        v.open_log(cx);
+                                    }
+                                })
+                                .unwrap();
+                        }
+                    } else {
+                        cx.update(|cx| {
+                            if let Some(window) = cx
+                                .windows()
+                                .into_iter()
+                                .find_map(|h| h.downcast::<Inspector>())
+                            {
+                                window.update(cx, |_, w, cx| gesture(w, cx)).unwrap();
+                            }
+                        });
+                    }
+                    if step == 2 + cases.len() * PHASES {
+                        finished.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                eprintln!("Splitter phase {step}");
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.load(Ordering::Relaxed));
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop and a separate GPUI process"]
 fn native_graph_page_keys() {
     // Keep 120 visible rows, with the index snapshot at the selection anchor (row 2).
     let (_temp, root) = test_repo(116);

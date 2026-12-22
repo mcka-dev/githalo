@@ -2845,6 +2845,7 @@ impl DesktopView {
     pub(super) fn compare_revisions_dialog(
         &self,
         dialog: &CompareRevisionsDialog,
+        width: Pixels,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2958,8 +2959,11 @@ impl DesktopView {
                     .into_any_element()
                 };
 
+                let files = self
+                    .panes
+                    .column("compare-files", width, px(240.), px(152.), px(224.));
                 let left = div()
-                    .w(px(240.))
+                    .w(files.width)
                     .h(body_h)
                     .flex_shrink_0()
                     .rounded(px(6.))
@@ -3084,9 +3088,9 @@ impl DesktopView {
 
                 div()
                     .flex()
-                    .gap(px(8.))
                     .min_w_0()
                     .child(left)
+                    .child(files.after(tr!(COMMON_CHANGED_FILES), cx))
                     .child(right)
                     .into_any_element()
             }
@@ -5022,7 +5026,7 @@ impl DesktopView {
         cx.notify();
     }
 
-    pub(super) fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_dialog(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let active_section = self.settings_section;
         let proxy_applying =
             active_section == SettingsSection::NetworkProxy && self.proxy_settings_applying;
@@ -5098,14 +5102,15 @@ impl DesktopView {
             SettingsSection::Diagnostics => (tr!(SETTINGS_DIAGNOSTICS), tr!(PERFORMANCE_SUBTITLE)),
         };
 
+        let rail = self
+            .panes
+            .column("settings-rail", width, px(188.), px(150.), px(390.));
         let left_rail = div()
-            .w(px(188.))
+            .w(rail.width)
             .flex_shrink_0()
             .h_full()
             .rounded_l(px(11.))
             .bg(rgb(theme().sidebar_bg))
-            .border_r_1()
-            .border_color(rgb(theme().border))
             .flex()
             .flex_col()
             .child(
@@ -5386,6 +5391,7 @@ impl DesktopView {
             .h_full()
             .min_h_0()
             .child(left_rail)
+            .child(rail.after(tr!(DIALOG_SETTINGS), cx))
             .child(right_pane)
     }
 

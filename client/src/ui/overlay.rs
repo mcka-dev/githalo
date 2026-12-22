@@ -3527,10 +3527,16 @@ impl DesktopView {
                     .child(self.gutter_hunk_preview_dialog(dialog, cx));
             }
             Dialog::ResolveConflict(dialog) => {
+                let width = (viewport_width - px(48.)).min(px(880.));
                 container = container
                     .aria_label(tr!(DIALOG_3_WAY_CONFLICT_RESOLUTION))
-                    .w((viewport_width - px(48.)).min(px(880.)))
-                    .child(self.resolve_conflict_dialog(dialog, viewport_height, cx));
+                    .w(width)
+                    .child(self.resolve_conflict_dialog(
+                        dialog,
+                        width - px(34.),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::ConfirmConflict(dialog) => {
                 container = container
@@ -3691,10 +3697,16 @@ impl DesktopView {
                     .child(self.file_inspect_dialog(dialog, viewport_height, cx));
             }
             Dialog::CompareRevisions(dialog) => {
+                let width = (viewport_width - px(48.)).min(px(860.));
                 container = container
                     .aria_label(tr!(DIALOG_COMPARE_REVISIONS))
-                    .w((viewport_width - px(48.)).min(px(860.)))
-                    .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
+                    .w(width)
+                    .child(self.compare_revisions_dialog(
+                        dialog,
+                        width - px(34.),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::Tags(dialog) => {
                 container = container
@@ -3748,7 +3760,7 @@ impl DesktopView {
                     .rounded(px(12.))
                     .border_color(rgb(theme().border_strong))
                     .overflow_hidden()
-                    .child(self.settings_dialog(cx));
+                    .child(self.settings_dialog(dialog_w - px(2.), cx));
             }
             Dialog::About => {
                 container = container

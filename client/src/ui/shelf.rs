@@ -659,7 +659,7 @@ impl DesktopView {
         } else {
             empty(tr!(SHELF_PANEL_SELECT_SHELF_FILE_PREVIEW_ITS_DIFF)).into_any_element()
         };
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -719,15 +719,12 @@ impl DesktopView {
                         tr!(SHELF_PANEL_PATCH_FILES),
                         entry.files.len()
                     )),
-            )
-            .child(
-                div()
-                    .h(px(entry.files.len().clamp(1, 4) as f32 * 26. + 8.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.shelf_file_list(Some(entry), cx)),
-            )
+            );
+        let preview = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .h(gpui::rems(2.1))
@@ -785,7 +782,15 @@ impl DesktopView {
                     .into_any_element()
             } else {
                 content
-            })
+            });
+        body.child(self.panes.rows(
+            "shelf-files-height",
+            tr!(SHELF_PANEL_PATCH_FILES),
+            px(entry.files.len().clamp(1, 4) as f32 * 26. + 8.),
+            self.shelf_file_list(Some(entry), cx),
+            preview,
+            cx,
+        ))
     }
 
     pub(super) fn render_fullscreen_shelf_diff(&self, cx: &mut Context<Self>) -> Div {

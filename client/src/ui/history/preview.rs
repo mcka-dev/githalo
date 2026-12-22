@@ -8,8 +8,6 @@ const SPLIT_SCALE: f32 = 1_000.;
 #[derive(Default)]
 pub(in crate::ui) struct PreviewState {
     fraction: Option<f32>,
-    drag: Option<(Pixels, Pixels, f32)>,
-    resized: bool,
 }
 
 impl PreviewState {
@@ -17,7 +15,6 @@ impl PreviewState {
         Self {
             fraction: split
                 .map(|value| (f32::from(value) / SPLIT_SCALE).clamp(MIN_FRACTION, MAX_FRACTION)),
-            ..Self::default()
         }
     }
 
@@ -29,31 +26,11 @@ impl PreviewState {
     fn fraction(&self) -> f32 {
         self.fraction.unwrap_or(DEFAULT_FRACTION)
     }
-
-    pub(in crate::ui) fn move_sash(&mut self, event: &MouseMoveEvent) -> bool {
-        let Some((origin, available_height, initial)) = self.drag else {
-            return false;
-        };
-        if event.pressed_button == Some(MouseButton::Left) {
-            let delta = (origin - event.position.y) / available_height;
-            let fraction = (initial + delta).clamp(MIN_FRACTION, MAX_FRACTION);
-            if self.fraction() != fraction {
-                self.fraction = Some(fraction);
-                self.resized = true;
-            }
-        } else {
-            self.end_drag();
-        }
-        true
-    }
-
-    pub(in crate::ui) fn end_drag(&mut self) {
-        self.drag = None;
-    }
-
-    pub(in crate::ui) fn finish_drag(&mut self) -> bool {
-        self.end_drag();
-        std::mem::take(&mut self.resized)
+    fn limits(total: Pixels, reserve: Pixels) -> panes::Range {
+        let max = (total - reserve - SPLITTER_THICKNESS)
+            .max(px(0.))
+            .min(total * MAX_FRACTION);
+        panes::Range::fraction(total, (total * MIN_FRACTION).min(max), max)
     }
 }
 
@@ -63,24 +40,15 @@ impl DesktopView {
         let measured = available_height.clone();
         let fraction = self.history_details.preview.fraction();
         let hint = tr!(DIFF_PREVIEW_DRAG_RESIZE_PREVIEW_DOUBLE_CLICK_RESET);
-        let splitter = horizontal_splitter("commit-diff-height", hint)
-            .tooltip(tooltip(hint.to_owned()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    let preview = &mut view.history_details.preview;
-                    if event.click_count >= 2 {
-                        preview.finish_drag();
-                        if preview.fraction.take().is_some() {
-                            view.save_preferences();
-                            cx.notify();
-                        }
-                    } else if let Some(height) = available_height.get() {
-                        preview.drag = Some((event.position.y, height, fraction));
-                    }
-                    cx.stop_propagation();
-                }),
-            );
+        let splitter = panes::bound(
+            "commit-diff-height",
+            hint,
+            panes::Edge::Top,
+            move || available_height.get(),
+            self.history_details.preview.saved_split(),
+            |v, value, _| v.history_details.preview = PreviewState::new(value),
+            cx,
+        );
 
         div()
             .flex()
@@ -88,13 +56,16 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .on_children_prepainted(move |bounds, _, _| {
+            .on_children_prepainted(move |bounds, window, _| {
                 if let [upper, _, diff] = bounds.as_slice() {
                     let height = diff.bottom_right().y - upper.origin.y;
-                    measured.set((height > px(0.)).then_some(height));
+                    measured.set(Some((
+                        diff.size.height,
+                        PreviewState::limits(height, window.rem_size() * 11.5),
+                    )));
                 }
             })
-            .child(upper.overflow_hidden())
+            .child(upper.min_h(rems(11.5)).overflow_hidden())
             .child(splitter)
             .child(
                 div()
@@ -103,7 +74,7 @@ impl DesktopView {
                     .w_full()
                     .h(relative(fraction))
                     .min_h_0()
-                    .flex_shrink_0()
+                    .flex_shrink_1()
                     .overflow_hidden()
                     .child(patch),
             )
@@ -116,33 +87,16 @@ mod tests {
 
     #[test]
     fn preview_resize_stays_within_the_dock_limits() {
-        let mut state = PreviewState {
-            drag: Some((px(300.), px(600.), DEFAULT_FRACTION)),
-            ..Default::default()
-        };
-        let mut event = MouseMoveEvent {
-            position: gpui::point(px(0.), px(240.)),
-            pressed_button: Some(MouseButton::Left),
-            ..Default::default()
-        };
-        assert!(state.move_sash(&event));
-        assert_eq!(state.fraction(), 0.5);
-
-        event.position.y = px(0.);
-        state.move_sash(&event);
-        assert_eq!(state.fraction(), MAX_FRACTION);
-
-        event.position.y = px(600.);
-        state.move_sash(&event);
-        assert_eq!(state.fraction(), MIN_FRACTION);
-
-        event.pressed_button = None;
-        assert!(state.move_sash(&event));
-        assert!(!state.move_sash(&event));
+        let range = PreviewState::limits(px(800.), px(184.));
+        assert_eq!(range.value(px(400.)), 500);
+        assert_eq!(range.value(px(800.)), 720);
+        assert_eq!(range.value(px(0.)), 240);
+        let compact = PreviewState::limits(px(308.), px(184.));
+        assert_eq!(compact.clamp(px(240.)), px(118.));
     }
 
     #[test]
-    fn preview_height_survives_file_changes_but_the_drag_ends() {
+    fn preview_height_survives_file_changes() {
         let mut details = HistoryDetails::default();
         let selection = |commit: &str, file: Option<&str>| DetailSelection {
             commits: vec![commit.to_owned()],
@@ -151,11 +105,9 @@ mod tests {
         };
         details.update_details(selection("a", Some("one")), &[], None);
         details.preview.fraction = Some(0.6);
-        details.preview.drag = Some((px(300.), px(600.), 0.6));
 
         details.update_details(selection("a", Some("two")), &[], None);
         assert_eq!(details.preview.fraction(), 0.6);
-        assert!(details.preview.drag.is_none());
 
         details.update_details(selection("a", None), &[], None);
         details.update_details(selection("b", Some("three")), &[], None);

@@ -1,3 +1,4 @@
+use super::panes;
 use githalo::i18n::msg;
 use githalo::image_diff::{Side, Version};
 use githalo::tr;
@@ -142,7 +143,6 @@ pub(super) struct FileViewerUi {
     pub(super) replace_bar_open: bool,
     find_flags: Flags,
     pub(super) saved_filters: BTreeMap<String, Vec<Rule>>,
-    pub(super) filter_drag: Option<(bool, Pixels, Pixels)>,
     pub(super) filter_width: Pixels,
     pub(super) filter_height: Pixels,
     filter_draft: Option<filters::Draft>,
@@ -153,7 +153,6 @@ pub(super) struct FileViewerUi {
     pub(super) pending_inline_blame: BTreeSet<PathBuf>,
     pub(super) force_reload_paths: HashSet<PathBuf>,
     pub(super) markdown_editor_width: Option<Pixels>,
-    pub(super) markdown_split_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
     svg_sources: HashSet<PathBuf>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
@@ -215,7 +214,6 @@ impl FileViewerUi {
             replace_bar_open: false,
             find_flags: Default::default(),
             saved_filters: Default::default(),
-            filter_drag: None,
             filter_width: px(300.),
             filter_height: px(205.),
             filter_draft: None,
@@ -226,7 +224,6 @@ impl FileViewerUi {
             pending_inline_blame: BTreeSet::new(),
             force_reload_paths: HashSet::new(),
             markdown_editor_width: None,
-            markdown_split_drag: None,
             svg_sources: HashSet::new(),
             editors: BTreeMap::new(),
             markdown_previews: BTreeMap::new(),
@@ -460,6 +457,9 @@ impl DesktopView {
     pub(super) fn sync_file_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let worktree = self.active_worktree().cloned();
         if self.file_viewer_ui.worktree != worktree {
+            self.panes.cancel_if("markdown-split-divider");
+            self.panes.cancel_if("filters-divider");
+            self.panes.cancel_if("results-divider");
             self.file_search_ui = Default::default();
             self.file_viewer_ui.worktree = worktree;
             self.file_viewer_ui.selected_tree_path = None;
@@ -467,7 +467,6 @@ impl DesktopView {
             self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
             self.file_viewer_ui.svg_sources.clear();
-            self.file_viewer_ui.markdown_split_drag = None;
             self.file_viewer_ui.filter_draft = None;
             self.file_viewer_ui.find_flags = Flags::default();
             self.file_viewer_ui.editors.clear();
@@ -1377,15 +1376,16 @@ impl DesktopView {
             .flatten();
         let has_toc = preview.as_ref().is_some_and(|p| p.read(cx).has_toc());
         let show_toc = has_toc && self.markdown_show_toc;
-        let filter_width = self
-            .file_viewer_ui
-            .filter_width
-            .min((available - px(150.)).max(px(235.)));
+        let filter_range = panes::Range::pixels(
+            px(235.),
+            (available - px(150.) - SPLITTER_THICKNESS).min(px(640.)),
+        );
+        let filter_width = filter_range.clamp(self.file_viewer_ui.filter_width);
         let side = editor.as_ref().is_some_and(|e| e.read(cx).filters.side);
         let layout = markdown_layout(
             self.markdown_view_mode,
             if side {
-                (available - filter_width - px(5.)).max(px(0.))
+                (available - filter_width - SPLITTER_THICKNESS).max(px(0.))
             } else {
                 available
             },
@@ -2059,28 +2059,21 @@ impl DesktopView {
                     })
                     .child(editor);
 
-                let splitter =
-                    vertical_splitter("markdown-split-divider", tr!(ACTION_MARKDOWN_SPLIT_PREVIEW))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                                if event.click_count >= 2 {
-                                    view.file_viewer_ui.markdown_split_drag = None;
-                                    if view.file_viewer_ui.markdown_editor_width.take().is_some() {
-                                        view.save_preferences();
-                                    }
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                                view.file_viewer_ui.markdown_split_drag = Some((
-                                    event.position.x,
-                                    layout.editor_width,
-                                    layout.editor_limits.clone(),
-                                ));
-                                cx.stop_propagation();
-                            }),
-                        );
+                let limits = panes::Range::pixels(
+                    *layout.editor_limits.start(),
+                    *layout.editor_limits.end(),
+                );
+                let splitter = panes::bound(
+                    "markdown-split-divider",
+                    tr!(ACTION_MARKDOWN_SPLIT_PREVIEW),
+                    panes::Edge::Right,
+                    move || Some((layout.editor_width, limits)),
+                    self.file_viewer_ui.markdown_editor_width.map(panes::pixels),
+                    |v, value, _| {
+                        v.file_viewer_ui.markdown_editor_width = value.map(|n| px(f32::from(n)))
+                    },
+                    cx,
+                );
 
                 let right_pane: AnyElement = if let Some(preview_entity) = preview {
                     div()
@@ -2230,7 +2223,7 @@ impl DesktopView {
 
         // Rebased-inspired bottom editor status bar
         let body = if let Some(ed) = editor.as_ref().filter(|_| show_editor) {
-            self.with_filter_panels(body, ed, filter_width, cx)
+            self.with_filter_panels(body, ed, filter_width, filter_range, cx)
         } else {
             body
         };

@@ -67,6 +67,7 @@ mod navigation;
 mod nested;
 mod operations;
 mod overlay;
+mod panes;
 mod rebase;
 mod repo_ops;
 mod repo_tabs;
@@ -129,7 +130,7 @@ use gpui::{
 
 use components::*;
 use daily::DailyUi;
-use history::{CommitDetailsSplitDrag, HistoryDetails};
+use history::HistoryDetails;
 use overlay::{Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
 use stash::StashUi;
@@ -525,11 +526,8 @@ pub struct DesktopView {
     working_files_height: Pixels,
     working_name_per_mille: u16,
     working_state_width: Option<u16>,
-    working_column_drag: Option<daily::ColumnDrag>,
-    working_files_drag: Option<(Pixels, Pixels)>,
     working_journal_height: Option<Pixels>,
     working_journal_collapsed: bool,
-    working_journal_drag: Option<(Pixels, Pixels, std::ops::RangeInclusive<Pixels>)>,
     working_focus: FocusHandle,
     history_file_focus: FocusHandle,
     commit_message_focus: FocusHandle,
@@ -539,9 +537,8 @@ pub struct DesktopView {
     compact_history_details: bool,
     remote_details_expanded: bool,
     sidebar_width: Option<Pixels>,
-    sidebar_drag: Option<(Pixels, Pixels)>,
     files_sidebar_width: Option<Pixels>,
-    files_sidebar_drag: Option<(Pixels, Pixels)>,
+    panes: panes::Layout,
     preferred_group: Option<Option<GroupId>>,
     log_scroll: UniformListScrollHandle,
     change_scroll: UniformListScrollHandle,
@@ -586,16 +583,13 @@ pub struct DesktopView {
     pub(super) use_gravatar: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) commit_details_bottom_height: Pixels,
-    pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
     commit_details_right_split: Option<u16>,
-    commit_details_right_drag: Option<CommitDetailsSplitDrag>,
     pub(super) diff_side_by_side: bool,
     log_window_diff_side_by_side: Option<bool>,
     compare_window_diff_side_by_side: Option<bool>,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
     pub(super) branches_drawer_height: Pixels,
-    pub(super) branches_drawer_drag: Option<(Pixels, Pixels)>,
     pub(super) branches_group_by_dir: bool,
     pub(super) branches_show_tags: bool,
     pub(super) branches_show_stashes: bool,
@@ -623,7 +617,6 @@ pub struct DesktopView {
     pub(super) commit_refs_expanded: bool,
     pub(super) multi_commit_details_expanded: bool,
     pub(super) multi_commit_details_height: Pixels,
-    pub(super) multi_commit_details_drag: Option<(Pixels, Pixels)>,
     pub(super) pending_push_commit: Option<WorktreeTarget>,
     pub(super) graph_worktree: bool,
     pub(super) pending_pull_after_switch: Option<(WorktreeTarget, OsString)>,
@@ -958,6 +951,8 @@ impl DesktopView {
         let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
         let mut file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
         file_viewer_ui.saved_filters = prefs.file_filters.clone();
+        file_viewer_ui.filter_width = px(f32::from(prefs.filter_width));
+        file_viewer_ui.filter_height = px(f32::from(prefs.filter_height));
         file_viewer_ui.markdown_editor_width = prefs
             .markdown_editor_width
             .map(|width| px(f32::from(width)));
@@ -1034,12 +1029,9 @@ impl DesktopView {
             working_files_height: px(f32::from(prefs.working_files_height)),
             working_name_per_mille: prefs.working_name_per_mille,
             working_state_width: prefs.working_state_width,
-            working_column_drag: None,
-            working_files_drag: None,
             working_journal_height: prefs
                 .working_journal_height
                 .map(|height| px(f32::from(height))),
-            working_journal_drag: None,
             working_journal_collapsed: prefs.working_journal_collapsed,
             working_focus: cx.focus_handle().tab_stop(true),
             history_file_focus: cx.focus_handle().tab_stop(true),
@@ -1050,9 +1042,8 @@ impl DesktopView {
             compact_history_details: false,
             remote_details_expanded: false,
             sidebar_width: prefs.repo_sidebar_width.map(|width| px(f32::from(width))),
-            sidebar_drag: None,
             files_sidebar_width: prefs.files_sidebar_width.map(|width| px(f32::from(width))),
-            files_sidebar_drag: None,
+            panes: panes::Layout::new(prefs.pane_splits),
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
             change_scroll: UniformListScrollHandle::new(),
@@ -1099,16 +1090,13 @@ impl DesktopView {
             commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
                 prefs.commit_details_bottom_height,
             ))),
-            commit_details_bottom_drag: None,
             commit_details_right_split: prefs.commit_details_right_split,
-            commit_details_right_drag: None,
             diff_side_by_side: prefs.diff_side_by_side,
             log_window_diff_side_by_side: prefs.log_window_diff_side_by_side,
             compare_window_diff_side_by_side: prefs.compare_window_diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
             branches_drawer_height: px(prefs.branch_pane_height as f32),
-            branches_drawer_drag: None,
             branches_group_by_dir: prefs.branches_group_by_dir,
             branches_show_tags: prefs.branches_show_tags,
             branches_show_stashes: prefs.branches_show_stashes,
@@ -1136,7 +1124,6 @@ impl DesktopView {
             commit_refs_expanded: prefs.commit_refs_expanded,
             multi_commit_details_expanded: prefs.multi_commit_details_expanded,
             multi_commit_details_height: px(f32::from(prefs.multi_commit_details_height)),
-            multi_commit_details_drag: None,
             pending_push_commit: None,
             graph_worktree: false,
             pending_pull_after_switch: None,
@@ -1326,6 +1313,8 @@ impl DesktopView {
             show_changes_to_parents: self.workspace.show_changes_to_parents,
             markdown_view_mode: self.markdown_view_mode,
             file_filters: self.file_viewer_ui.saved_filters.clone(),
+            filter_width: panes::pixels(self.file_viewer_ui.filter_width),
+            filter_height: panes::pixels(self.file_viewer_ui.filter_height),
             markdown_editor_width: self
                 .file_viewer_ui
                 .markdown_editor_width
@@ -1358,6 +1347,7 @@ impl DesktopView {
             files_sidebar_width: self
                 .files_sidebar_width
                 .map(|width| f32::from(width).round() as u16),
+            pane_splits: self.panes.sizes.clone(),
             window_placements: self.window_placements.clone(),
             branch_pane_width: self
                 .branches_ui
@@ -2826,6 +2816,7 @@ impl DesktopView {
             self.commit_refs_scroll = UniformListScrollHandle::new();
         }
         if selection.file {
+            self.panes.cancel_if("commit-diff-height");
             self.set_hovered_hint(None, cx);
             self.diff_scroll = UniformListScrollHandle::new();
             self.commit_diff_block_idx = 0;
@@ -3885,39 +3876,23 @@ impl DesktopView {
     fn clamp_sidebar_width(&self, width: Pixels, viewport: Pixels) -> Pixels {
         let scale = self.ui_scale as f32 / 100.;
         let min_w = px(216. * scale);
-        let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
+        let max = (viewport * 0.5).min(viewport - px(560. * scale)).max(min_w);
         width.clamp(min_w, max)
     }
 
-    fn finish_panel_resizes(&mut self, cx: &mut Context<Self>) {
-        self.file_viewer_ui.filter_drag = None;
-        let resized = [
-            self.sidebar_drag.take().is_some(),
-            self.files_sidebar_drag.take().is_some(),
-            self.branches_ui.drag.take().is_some(),
-            self.branches_drawer_drag.take().is_some(),
-            self.working_files_drag.take().is_some(),
-            self.working_column_drag.take().is_some(),
-            self.working_journal_drag.take().is_some(),
-            self.daily_ui.draft_drag.take().is_some(),
-            self.multi_commit_details_drag.take().is_some(),
-            self.commit_details_bottom_drag.take().is_some(),
-            self.history_details.preview.finish_drag(),
-            self.file_viewer_ui.markdown_split_drag.take().is_some(),
-        ];
-        if resized.contains(&true) {
-            self.save_preferences();
-        }
-        self.finish_commit_details_split(cx);
-    }
-
-    fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        vertical_splitter("repository-sidebar-splitter", tr!(COMMON_REPOSITORIES)).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                view.sidebar_drag = Some((event.position.x, width));
-                cx.stop_propagation();
-            }),
+    fn sash(&self, width: Pixels, viewport: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let limits = panes::Range::pixels(
+            self.clamp_sidebar_width(px(0.), viewport),
+            self.clamp_sidebar_width(viewport, viewport),
+        );
+        panes::bound(
+            "repository-sidebar-splitter",
+            tr!(COMMON_REPOSITORIES),
+            panes::Edge::Right,
+            move || Some((width, limits)),
+            self.sidebar_width.map(panes::pixels),
+            |v, value, _| v.sidebar_width = value.map(|n| px(f32::from(n))),
+            cx,
         )
     }
 
@@ -4471,107 +4446,21 @@ impl Render for DesktopView {
                     view.toggle_markdown_preview(window, cx);
                 }
             }));
-        let root = self.attach_workflow_actions(root, cx);
-        let root = self
-            .attach_menu_actions(root, cx)
-            .on_mouse_move(
-                cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
-                    #[cfg(target_os = "linux")]
-                    view.linux_window.handle_drag(event, window);
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        view.finish_panel_resizes(cx);
-                        return;
-                    }
-                    if let Some((origin, width)) = view.sidebar_drag {
-                        let requested = width + event.position.x - origin;
-                        view.sidebar_width =
-                            Some(view.clamp_sidebar_width(requested, window.viewport_size().width));
-                        cx.notify();
-                    } else if let Some((origin, width)) = view.files_sidebar_drag {
-                        let project = view.main_content_width(window.viewport_size().width);
-                        let requested = width + event.position.x - origin;
-                        view.files_sidebar_width =
-                            Some(view.clamp_files_sidebar_width(requested, project));
-                        cx.notify();
-                    } else if let Some((origin, width)) = view.branches_ui.drag {
-                        view.branches_ui.width = Some(width + event.position.x - origin);
-                        cx.notify();
-                    } else if let Some((origin_y, start_h)) = view.branches_drawer_drag {
-                        let next =
-                            (start_h + origin_y - event.position.y).clamp(px(140.), px(460.));
-                        view.branches_drawer_height = next;
-                        cx.notify();
-                    } else if let Some(drag) = view.working_column_drag {
-                        drag.resize(view, event.position.x);
-                        cx.notify();
-                    } else if let Some((origin_y, start_h)) = view.working_files_drag {
-                        view.working_files_height =
-                            (start_h + event.position.y - origin_y).clamp(px(160.), px(900.));
-                        cx.notify();
-                    } else if let Some((origin_y, start_h, limits)) = &view.working_journal_drag {
-                        let next = *start_h + *origin_y - event.position.y;
-                        view.working_journal_height =
-                            Some(next.clamp(*limits.start(), *limits.end()));
-                        cx.notify();
-                    } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
-                        let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
-                        view.daily_ui.draft_height = next;
-                        view.sync_commit_draft_height(cx);
-                        cx.notify();
-                    } else if let Some((origin_y, start_h)) = view.multi_commit_details_drag {
-                        let next =
-                            (start_h + origin_y - event.position.y).clamp(px(120.), px(520.));
-                        view.multi_commit_details_height = next;
-                        cx.notify();
-                    } else if let Some((origin_y, start_h)) = view.commit_details_bottom_drag {
-                        let max_h =
-                            (window.viewport_size().height - px(220.)).clamp(px(200.), px(640.));
-                        let next = (start_h + origin_y - event.position.y).clamp(px(180.), max_h);
-                        view.commit_details_bottom_height = next;
-                        cx.notify();
-                    } else if view.commit_details_right_drag.is_some() {
-                        view.move_commit_details_split(event, window, cx);
-                    } else if view.history_details.preview.move_sash(event) {
-                        cx.notify();
-                    } else if let Some((side, origin, start)) = view.file_viewer_ui.filter_drag {
-                        if side {
-                            view.file_viewer_ui.filter_width =
-                                (start + origin - event.position.x).clamp(px(260.), px(640.));
-                        } else {
-                            view.file_viewer_ui.filter_height =
-                                (start + origin - event.position.y).clamp(px(90.), px(750.));
-                        }
-                        cx.notify();
-                    } else if let Some((origin, start_w, limits)) =
-                        &view.file_viewer_ui.markdown_split_drag
-                    {
-                        let requested = *start_w + event.position.x - *origin;
-                        view.file_viewer_ui.markdown_editor_width =
-                            Some(requested.clamp(*limits.start(), *limits.end()));
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if view.popup_menu_visible {
-                        view.close_popup_menu(cx);
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    view.finish_panel_resizes(cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    view.finish_panel_resizes(cx);
-                }),
-            );
+        let root = panes::track(self.attach_workflow_actions(root, cx), cx);
+        #[cfg(target_os = "linux")]
+        let root = root.on_mouse_move(cx.listener(
+            |view, event: &gpui::MouseMoveEvent, window, _| {
+                view.linux_window.handle_drag(event, window);
+            },
+        ));
+        let root = self.attach_menu_actions(root, cx).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, _, _, cx| {
+                if view.popup_menu_visible {
+                    view.close_popup_menu(cx);
+                }
+            }),
+        );
         let root = if let Some(source) = self.fullscreen_diff {
             root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {

@@ -344,40 +344,38 @@ impl DesktopView {
         body: AnyElement,
         editor: &Entity<CodeEditor>,
         width: Pixels,
+        range: panes::Range,
         cx: &Context<Self>,
     ) -> AnyElement {
         let f = &editor.read(cx).filters;
         if !f.side && !f.bottom {
             return body;
         }
-        let h = self.file_viewer_ui.filter_height;
-        let mut center = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .child(body);
-        if f.bottom {
-            center = center
-                .child(
-                    horizontal_splitter("results-divider", tr!(EDITOR_FILTER_RESULTS))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
-                                v.file_viewer_ui.filter_drag = Some((false, e.position.y, h));
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(
-                    self.filter_results(editor, cx)
-                        .h(h)
-                        .max_h(relative(0.65))
-                        .flex_shrink_0(),
-                );
-        }
+        let center = if f.bottom {
+            panes::BottomDock {
+                min_top: px(64.),
+                min: px(90.),
+                max: px(750.),
+                cap: 0.65,
+            }
+            .render(
+                "results-divider",
+                tr!(EDITOR_FILTER_RESULTS),
+                self.file_viewer_ui.filter_height,
+                (body, self.filter_results(editor, cx).h_full()),
+                |v, value, _| v.file_viewer_ui.filter_height = px(f32::from(value.unwrap_or(205))),
+                cx,
+            )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(body)
+        };
         let mut frame = div()
             .flex()
             .flex_1()
@@ -387,15 +385,17 @@ impl DesktopView {
             .child(center);
         if f.side {
             frame = frame
-                .child(
-                    vertical_splitter("filters-divider", tr!(EDITOR_FILTER_TITLE)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
-                            v.file_viewer_ui.filter_drag = Some((true, e.position.x, width));
-                            cx.stop_propagation();
-                        }),
-                    ),
-                )
+                .child(panes::bound(
+                    "filters-divider",
+                    tr!(EDITOR_FILTER_TITLE),
+                    panes::Edge::Left,
+                    move || Some((width, range)),
+                    Some(panes::pixels(self.file_viewer_ui.filter_width)),
+                    |v, value, _| {
+                        v.file_viewer_ui.filter_width = px(f32::from(value.unwrap_or(300)))
+                    },
+                    cx,
+                ))
                 .child(self.filter_side(f, cx).w(width).flex_shrink_0());
         }
         frame.into_any_element()

@@ -31,6 +31,10 @@ pub(in crate::ui) fn track_as(
     )
 }
 
+pub(in crate::ui) fn take_bounds(id: &'static str) -> Option<Bounds<Pixels>> {
+    TAB_CONTROLS.with_borrow_mut(|controls| controls.remove(&id.into()))
+}
+
 pub(in crate::ui) fn measured(id: impl Into<gpui::ElementId>) -> bool {
     TAB_CONTROLS.with_borrow(|controls| controls.contains_key(&id.into()))
 }
@@ -38,7 +42,14 @@ pub(in crate::ui) fn measured(id: impl Into<gpui::ElementId>) -> bool {
 pub(in crate::ui) fn double_click(id: &'static str, w: &Window, cx: &mut App) {
     let position = control_center(id);
     for count in 1..=2 {
-        pointer_gesture(position, MouseButton::Left, px(0.), count, w, cx);
+        pointer_gesture(
+            position,
+            MouseButton::Left,
+            Default::default(),
+            count,
+            w,
+            cx,
+        );
     }
 }
 
@@ -68,17 +79,40 @@ pub(in crate::ui) fn drag_right(
     w: &Window,
     cx: &mut App,
 ) {
-    pointer_gesture(position, MouseButton::Left, delta, 1, w, cx);
+    pointer_gesture(
+        position,
+        MouseButton::Left,
+        gpui::point(delta, px(0.)),
+        1,
+        w,
+        cx,
+    );
+}
+
+pub(in crate::ui) fn drag_down(
+    position: gpui::Point<Pixels>,
+    delta: Pixels,
+    w: &Window,
+    cx: &mut App,
+) {
+    pointer_gesture(
+        position,
+        MouseButton::Left,
+        gpui::point(px(0.), delta),
+        1,
+        w,
+        cx,
+    );
 }
 
 fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: &mut App) {
-    pointer_gesture(position, button, px(0.), 1, w, cx);
+    pointer_gesture(position, button, Default::default(), 1, w, cx);
 }
 
 fn pointer_gesture(
     mut position: gpui::Point<Pixels>,
     button: MouseButton,
-    delta: Pixels,
+    delta: gpui::Point<Pixels>,
     click_count: usize,
     w: &Window,
     cx: &mut App,
@@ -102,8 +136,8 @@ fn pointer_gesture(
             }),
             cx,
         );
-        if delta != px(0.) {
-            position.x += delta;
+        if delta != Default::default() {
+            position += delta;
             w.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position,

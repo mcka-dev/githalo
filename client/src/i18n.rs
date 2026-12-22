@@ -426,9 +426,9 @@ impl CommitDetailsPosition {
 /// 提交详情置于底部时的默认高度（像素）。
 pub const DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT: u16 = 300;
 
-/// 将提交详情底部高度约束在合理像素范围 `[180, 640]` 内。
+/// Keep a compact summary, a divider, a header and at least one file row.
 pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
-    raw.clamp(180, 640)
+    raw.clamp(112, 640)
 }
 
 pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
@@ -501,7 +501,7 @@ pub struct AppPreferences {
     pub commit_refs_expanded: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
     pub commit_details_position: CommitDetailsPosition,
-    /// 提交详情停靠在底部时的高度（像素，范围 180..=640）。
+    /// Preferred bottom dock height in logical pixels.
     pub commit_details_bottom_height: u16,
     /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
     pub commit_details_right_split: Option<u16>,
@@ -534,6 +534,8 @@ pub struct AppPreferences {
     /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
     pub markdown_view_mode: MarkdownViewMode,
     pub markdown_editor_width: Option<u16>,
+    pub filter_width: u16,
+    pub filter_height: u16,
     pub file_filters: BTreeMap<String, Vec<crate::project_files::filters::Rule>>,
     /// Markdown 预览右侧目录大纲（TOC）展开状态。
     pub markdown_show_toc: bool,
@@ -555,6 +557,8 @@ pub struct AppPreferences {
     pub repo_sidebar_visible: bool,
     pub repo_sidebar_width: Option<u16>,
     pub files_sidebar_width: Option<u16>,
+    /// User-adjusted pane fractions in thousandths of the containing panel.
+    pub pane_splits: BTreeMap<String, u16>,
     pub window_placements: BTreeMap<WindowKind, WindowPlacement>,
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
@@ -652,6 +656,8 @@ impl Default for AppPreferences {
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_editor_width: None,
+            filter_width: 300,
+            filter_height: 205,
             file_filters: BTreeMap::new(),
             markdown_show_toc: true,
             markdown_scroll_sync: true,
@@ -675,6 +681,7 @@ impl Default for AppPreferences {
             repo_sidebar_visible: true,
             repo_sidebar_width: None,
             files_sidebar_width: None,
+            pane_splits: BTreeMap::new(),
             window_placements: BTreeMap::new(),
             branch_pane_width: 260,
             branch_pane_height: 302,
@@ -878,6 +885,16 @@ impl AppPreferences {
                             .push(rule);
                     }
                 }
+                "filter_width" => {
+                    if let Ok(width) = value.parse::<u16>() {
+                        prefs.filter_width = width.clamp(235, 640);
+                    }
+                }
+                "filter_height" => {
+                    if let Ok(height) = value.parse::<u16>() {
+                        prefs.filter_height = height.clamp(90, 750);
+                    }
+                }
                 "markdown_editor_width" => {
                     prefs.markdown_editor_width = value.parse().ok().filter(|&width| width > 0);
                 }
@@ -942,6 +959,16 @@ impl AppPreferences {
                 "files_sidebar_width" => {
                     prefs.files_sidebar_width = value.parse().ok().filter(|&width| width > 0);
                 }
+                "pane_split" => {
+                    if let Some((id, raw)) = value.split_once('|')
+                        && !id.is_empty()
+                        && id.len() <= 64
+                        && id.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+                        && let Ok(split @ 1..=999) = raw.parse::<u16>()
+                    {
+                        prefs.pane_splits.insert(id.to_owned(), split);
+                    }
+                }
                 "window_placement" => {
                     if let Some((kind, value)) = value.split_once('|')
                         && let (Some(kind), Some(placement)) =
@@ -951,10 +978,10 @@ impl AppPreferences {
                     }
                 }
                 "branch_pane_width" => {
-                    prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).clamp(186, 400)
+                    prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).max(186)
                 }
                 "branch_pane_height" => {
-                    prefs.branch_pane_height = value.parse::<u16>().unwrap_or(302).clamp(140, 460)
+                    prefs.branch_pane_height = value.parse::<u16>().unwrap_or(302).max(140)
                 }
                 // The earlier preview appended a fingerprint and two counters.
                 // Only the registration identity is needed for the current cycle.
@@ -1194,6 +1221,10 @@ impl AppPreferences {
                 content.push_str(&format!("file_filter={id}:{}\n", rule.encode()));
             }
         }
+        content.push_str(&format!(
+            "filter_width={}\nfilter_height={}\n",
+            self.filter_width, self.filter_height
+        ));
         if let Some(width) = self.markdown_editor_width {
             content.push_str(&format!("markdown_editor_width={width}\n"));
         }
@@ -1208,6 +1239,9 @@ impl AppPreferences {
         }
         if let Some(width) = self.files_sidebar_width {
             content.push_str(&format!("files_sidebar_width={width}\n"));
+        }
+        for (id, split) in &self.pane_splits {
+            content.push_str(&format!("pane_split={id}|{split}\n"));
         }
         for (kind, placement) in &self.window_placements {
             content.push_str(&format!("window_placement={}|{placement}\n", kind.key()));
@@ -1426,6 +1460,29 @@ mod tests {
     }
 
     #[test]
+    fn pane_splits_ignore_malformed_entries_and_support_legacy_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("splits.ini");
+        fs::write(&path, "files_sidebar_width=320\n").unwrap();
+        let legacy = AppPreferences::load(&path);
+        assert!(legacy.pane_splits.is_empty());
+        assert_eq!(legacy.files_sidebar_width, Some(320));
+        fs::write(
+            &path,
+            concat!(
+                "pane_split=log-details|340\npane_split=log-details|1000\n",
+                "pane_split=|200\npane_split=stash-files-height|0\n",
+                "pane_split=wrong key|420\npane_split=bad|abc\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            AppPreferences::load(&path).pane_splits,
+            BTreeMap::from([("log-details".into(), 340)])
+        );
+    }
+
+    #[test]
     fn preferences_round_trip_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.ini");
@@ -1527,6 +1584,8 @@ mod tests {
             show_changes_to_parents: true,
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_editor_width: Some(540),
+            filter_width: 432,
+            filter_height: 255,
             markdown_show_toc: false,
             markdown_scroll_sync: false,
             start_working_tree: true,
@@ -1553,6 +1612,7 @@ mod tests {
             repo_sidebar_visible: false,
             repo_sidebar_width: Some(350),
             files_sidebar_width: Some(320),
+            pane_splits: BTreeMap::from([("log-details".into(), 330), ("stash-files".into(), 260)]),
             window_placements: BTreeMap::from([(
                 WindowKind::LogGraph,
                 WindowPlacement {
@@ -1747,7 +1807,7 @@ mod tests {
             CommitDetailsPosition::from_key("unknown"),
             CommitDetailsPosition::Right
         );
-        assert_eq!(normalize_commit_details_bottom_height(90), 180);
+        assert_eq!(normalize_commit_details_bottom_height(90), 112);
         assert_eq!(normalize_commit_details_bottom_height(320), 320);
         assert_eq!(normalize_commit_details_bottom_height(999), 640);
     }

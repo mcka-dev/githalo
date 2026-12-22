@@ -104,45 +104,33 @@ impl DesktopView {
     }
     // Includes the splitter so the graph and file viewer get the same remaining width.
     pub(super) fn task_width(&self, available: Pixels) -> Pixels {
-        if self.repo_view_panel() == Panel::Repositories {
-            return px(0.);
-        }
+        self.task_column(available).map_or(px(0.), |(column, _)| {
+            (column.width + SPLITTER_THICKNESS).min(available)
+        })
+    }
+
+    fn task_column(&self, available: Pixels) -> Option<(panes::Column, &'static str)> {
+        let (id, label) = match self.repo_view_panel() {
+            Panel::Repositories => return None,
+            Panel::ProjectFiles => ("files-sidebar", tr!(NAV_FILES)),
+            Panel::Worktrees => ("worktrees-sidebar", tr!(WORKFLOW_LINKED)),
+            Panel::Stash => ("stash-sidebar", tr!(BRANCH_MENU_STASHES)),
+            Panel::Commit => ("working-sidebar", tr!(COMMIT_WORKING_TREE)),
+        };
         let scale = self.ui_scale as f32 / 100.;
         let default = (available * 0.265)
             .clamp(px(224. * scale), px(312. * scale))
             .min(available * 0.44);
-        if self.repo_view_panel() == Panel::ProjectFiles {
-            let width = self.files_sidebar_width.unwrap_or(default);
-            (self.clamp_files_sidebar_width(width, available) + SPLITTER_THICKNESS).min(available)
+        let default = if self.repo_view_panel() == Panel::ProjectFiles {
+            self.files_sidebar_width.unwrap_or(default)
         } else {
             default
-        }
-    }
-
-    pub(super) fn clamp_files_sidebar_width(&self, width: Pixels, project: Pixels) -> Pixels {
-        let scale = self.ui_scale as f32 / 100.;
-        let space = (project - SPLITTER_THICKNESS).max(px(0.));
-        let min = px(180. * scale).min(space * 0.44);
-        let max = (space - px(320. * scale)).min(space * 0.60).max(min);
-        width.clamp(min, max)
-    }
-
-    fn files_sidebar_splitter(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        vertical_splitter("files-sidebar-splitter", tr!(NAV_FILES)).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    view.files_sidebar_drag = None;
-                    if view.files_sidebar_width.take().is_some() {
-                        view.save_preferences();
-                        cx.notify();
-                    }
-                } else {
-                    view.files_sidebar_drag = Some((event.position.x, width));
-                }
-                cx.stop_propagation();
-            }),
-        )
+        };
+        Some((
+            self.panes
+                .column(id, available, default, px(180. * scale), px(320. * scale)),
+            label,
+        ))
     }
 
     pub(super) fn navigation(
@@ -226,14 +214,9 @@ impl DesktopView {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(task > px(0.), |row| {
-                        if self.repo_view_panel() == Panel::ProjectFiles {
-                            let width = (task - SPLITTER_THICKNESS).max(px(0.));
-                            row.child(self.task_sidebar(width, cx))
-                                .child(self.files_sidebar_splitter(width, cx))
-                        } else {
-                            row.child(self.task_sidebar(task, cx))
-                        }
+                    .when_some(self.task_column(project), |row, (column, label)| {
+                        row.child(self.task_sidebar(column.width, cx))
+                            .child(column.after(label, cx))
                     })
                     .child(self.history(available, h, cx))
             });
@@ -265,7 +248,7 @@ impl DesktopView {
         if self.sidebar_visible && !narrow {
             body = body
                 .child(self.repository_board(side, height, cx))
-                .child(self.sash(side, cx));
+                .child(self.sash(side, viewport, cx));
         }
         body = body.child(center);
         if narrow && self.repo_tabs.drawer {

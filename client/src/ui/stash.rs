@@ -694,54 +694,49 @@ impl DesktopView {
         };
         let compact = available < px(520. * self.ui_scale as f32 / 100.);
         let height = (self.stash_ui.files.len().clamp(1, 4) as f32 * 29.) + 8.;
-        div()
+        let body =
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    workspace_header(title.to_owned(), context)
+                        .child(
+                            command_button("stash-apply", tr!(WORKFLOW_APPLY), true, writable)
+                                .when(writable, |b| {
+                                    b.on_click(cx.listener(|v, _, w, cx| {
+                                        v.open_stash_review(StashOperation::Apply, w, cx)
+                                    }))
+                                }),
+                        )
+                        .child(
+                            icon_button(
+                                "stash-more",
+                                Icon::More,
+                                tr!(STASH_PANEL_MORE_STASH_ACTIONS),
+                            )
+                            .on_click(cx.listener(
+                                |v, e: &gpui::ClickEvent, w, cx| {
+                                    if v.stash_ui.holding {
+                                        return;
+                                    }
+                                    v.open_stash_menu(e, w, cx)
+                                },
+                            )),
+                        ),
+                )
+                .child(stash_pane_heading().child(format!(
+                    "{}  ·  {}",
+                    tr!(COMMON_CHANGED_FILES),
+                    self.stash_ui.files.len()
+                )));
+        let preview = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .min_w_0()
-            .child(
-                workspace_header(title.to_owned(), context)
-                    .child(
-                        command_button("stash-apply", tr!(WORKFLOW_APPLY), true, writable).when(
-                            writable,
-                            |b| {
-                                b.on_click(cx.listener(|v, _, w, cx| {
-                                    v.open_stash_review(StashOperation::Apply, w, cx)
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button(
-                            "stash-more",
-                            Icon::More,
-                            tr!(STASH_PANEL_MORE_STASH_ACTIONS),
-                        )
-                        .on_click(cx.listener(
-                            |v, e: &gpui::ClickEvent, w, cx| {
-                                if v.stash_ui.holding {
-                                    return;
-                                }
-                                v.open_stash_menu(e, w, cx)
-                            },
-                        )),
-                    ),
-            )
-            .child(stash_pane_heading().child(format!(
-                "{}  ·  {}",
-                tr!(COMMON_CHANGED_FILES),
-                self.stash_ui.files.len()
-            )))
-            .child(
-                div()
-                    .h(px(height))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .min_h_0()
-                    .child(files),
-            )
             .child(
                 stash_pane_heading()
                     .gap(px(7.))
@@ -811,11 +806,19 @@ impl DesktopView {
                 .into_any_element()
             } else {
                 diff
-            })
-            .relative()
-            .when(self.stash_ui.holding, |d| {
-                d.child(div().absolute().inset_0().occlude())
-            })
+            });
+        body.child(self.panes.rows(
+            "stash-files-height",
+            tr!(COMMON_CHANGED_FILES),
+            px(height),
+            files,
+            preview,
+            cx,
+        ))
+        .relative()
+        .when(self.stash_ui.holding, |d| {
+            d.child(div().absolute().inset_0().occlude())
+        })
     }
 
     pub(super) fn render_fullscreen_stash_diff(&self, cx: &mut Context<Self>) -> Div {

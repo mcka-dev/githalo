@@ -286,9 +286,21 @@ impl Inspector {
         cx.notify();
     }
 
-    pub(super) fn render_draft_comparison(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_draft_comparison(
+        &self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let edit = self.edit.as_ref()?;
         let editors = [edit.index.as_ref()?, edit.editor.as_ref()?];
+        let room = width - px(42.);
+        let left = self.panes.column(
+            "compare-editor",
+            room,
+            (room - SPLITTER_THICKNESS) * 0.5,
+            px(160.),
+            px(160.),
+        );
         let can_take = self.can_take_block();
         let center = div()
             .flex()
@@ -327,7 +339,8 @@ impl Inspector {
             div()
                 .flex()
                 .flex_col()
-                .flex_1()
+                .when(side == 0, |p| p.w(left.width).flex_shrink_0())
+                .when(side == 1, |p| p.flex_1())
                 .min_w_0()
                 .min_h_0()
                 .on_mouse_down(
@@ -394,6 +407,7 @@ impl Inspector {
                 .min_h_0()
                 .min_w_0()
                 .child(pane(0, cx))
+                .child(left.after(tr!(COMMIT_INDEX), cx))
                 .child(center)
                 .child(pane(1, cx)),
         )

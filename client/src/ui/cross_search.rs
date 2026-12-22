@@ -824,8 +824,16 @@ impl DesktopView {
         let body = if s.dirty && updating {
             body.child(empty(tr!(CROSS_RUNNING)))
         } else {
-            body.child(self.cross_list(small, cx))
-                .child(self.cross_details(width, height, cx))
+            let details = self.panes.column(
+                "cross-details",
+                width,
+                (width * 0.32).clamp(px(220.), px(385.)),
+                px(196. * scale),
+                px(320. * scale),
+            );
+            body.child(self.cross_list(small || width - details.width < px(620. * scale), cx))
+                .child(details.before(tr!(LOG_DETAILS), cx))
+                .child(self.cross_details(details.width, height, cx))
         };
         div()
             .relative()
@@ -1070,15 +1078,13 @@ impl DesktopView {
         let s = &self.cross;
         let preview = &s.preview;
         let mut pane = div()
-            .w((width * 0.32).clamp(px(220.), px(385.)))
+            .w(width)
             .flex_shrink_0()
             .flex()
             .flex_col()
             .min_h_0()
             .overflow_hidden()
             .bg(rgb(t.sidebar_bg))
-            .border_l_1()
-            .border_color(rgb(t.border))
             .when(!s.usable(), |p| p.opacity(0.70));
         let Some(h) = preview.shown.as_ref().or_else(|| s.hit()) else {
             return pane.child(empty(tr!(CROSS_PICK)));
@@ -1137,8 +1143,8 @@ impl DesktopView {
                     .border_color(rgb(t.border))
                     .child(tr_format!(CrossFiles, count = preview.files.len())),
             );
-        if !preview.files.is_empty() {
-            pane = pane.child(
+        let files = if !preview.files.is_empty() {
+            Some(
                 uniform_list(
                     "cross-files",
                     preview.files.len(),
@@ -1184,12 +1190,12 @@ impl DesktopView {
                     cx,
                     |v, i, _, cx| v.cross_patch(i, cx),
                 )
-                .h((height * 0.2).min(px(26.4
-                    * (self.ui_scale as f32 / 100.)
-                    * preview.files.len().min(6) as f32)))
-                .flex_shrink_0(),
-            );
-        }
+                .min_h_0()
+                .flex_1(),
+            )
+        } else {
+            None
+        };
         let list = uniform_list(
             "cross-patch",
             preview.lines.len(),
@@ -1227,37 +1233,49 @@ impl DesktopView {
         .scroll_keys(&preview.diff_scroll)
         .min_h_0()
         .flex_1();
-        pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .bg(rgb(t.panel))
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_color(rgb(t.border))
-                .when(preview.read.is_some() && preview.lines.is_empty(), |d| {
-                    d.child(empty(tr!(CROSS_LOADING)))
-                })
-                .when_some(preview.error.as_ref(), |d, e| {
-                    d.child(
-                        elide(e.clone())
-                            .id("cross-preview-error")
-                            .tooltip(tooltip(e.clone()))
-                            .text_color(rgb(t.error)),
-                    )
-                    .child(
-                        text_button("cross-preview-again", tr!(COMMON_RETRY), false).on_click(
-                            cx.listener(|v, _, _, cx| v.select_hit(v.cross.selected, cx)),
-                        ),
-                    )
-                })
-                .when(
-                    preview.read.is_none() && preview.files.is_empty() && preview.error.is_none(),
-                    |d| d.child(empty(tr!(CROSS_EMPTY_FILES))),
+        let diff = div()
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(t.panel))
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .when(preview.read.is_some() && preview.lines.is_empty(), |d| {
+                d.child(empty(tr!(CROSS_LOADING)))
+            })
+            .when_some(preview.error.as_ref(), |d, e| {
+                d.child(
+                    elide(e.clone())
+                        .id("cross-preview-error")
+                        .tooltip(tooltip(e.clone()))
+                        .text_color(rgb(t.error)),
                 )
-                .when(!preview.lines.is_empty(), |d| d.child(list)),
-        )
+                .child(
+                    text_button("cross-preview-again", tr!(COMMON_RETRY), false)
+                        .on_click(cx.listener(|v, _, _, cx| v.select_hit(v.cross.selected, cx))),
+                )
+            })
+            .when(
+                preview.read.is_none() && preview.files.is_empty() && preview.error.is_none(),
+                |d| d.child(empty(tr!(CROSS_EMPTY_FILES))),
+            )
+            .when(!preview.lines.is_empty(), |d| d.child(list));
+        pane.child(if let Some(files) = files {
+            let default = (height * 0.2).min(px(26.4
+                * (self.ui_scale as f32 / 100.)
+                * preview.files.len().min(6) as f32));
+            self.panes.rows(
+                "cross-files-height",
+                tr!(COMMON_CHANGED_FILES),
+                default,
+                files,
+                diff,
+                cx,
+            )
+        } else {
+            diff
+        })
     }
 }
 

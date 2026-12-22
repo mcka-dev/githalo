@@ -1,3 +1,4 @@
+use super::panes;
 use githalo::i18n::{DEFAULT_COMMIT_DRAFT_HEIGHT, msg};
 use githalo::tr;
 use githalo::tr_format;
@@ -31,7 +32,6 @@ use super::history::{
 };
 
 mod columns;
-pub(super) use columns::ColumnDrag;
 mod conflicts;
 pub(super) use conflicts::ConflictConfirmation;
 mod selection;
@@ -679,7 +679,6 @@ pub(super) struct DailyUi {
     local_undo_stack: Vec<Option<Vec<u8>>>,
     pub(super) draft_height: Pixels,
     pub(super) compact_composer_open: bool,
-    pub(super) draft_drag: Option<(Pixels, Pixels)>,
     pub(super) review_patch: Option<(u64, Rc<ParsedPatch>)>,
     pub(super) review_scroll: UniformListScrollHandle,
 }
@@ -750,7 +749,6 @@ impl Default for DailyUi {
             local_undo_stack: Vec::new(),
             draft_height: px(f32::from(DEFAULT_COMMIT_DRAFT_HEIGHT)),
             compact_composer_open: false,
-            draft_drag: None,
             review_patch: None,
             review_scroll: UniformListScrollHandle::new(),
         }
@@ -2174,6 +2172,27 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn draft_splitter(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let height = self.daily_ui.draft_height;
+        panes::bound(
+            id,
+            tr!(COMMON_COMMIT_MESSAGE),
+            panes::Edge::Top,
+            move || Some((height, panes::Range::pixels(px(64.), px(260.)))),
+            Some(panes::pixels(height)),
+            |v, value, cx| {
+                v.daily_ui.draft_height =
+                    px(f32::from(value.unwrap_or(DEFAULT_COMMIT_DRAFT_HEIGHT)));
+                v.sync_commit_draft_height(cx);
+            },
+            cx,
+        )
+    }
+
     pub(super) fn commit_composer(&self, cx: &mut Context<Self>) -> Div {
         if matches!(&self.overlay, Some(Overlay::Dialog(Dialog::Commit(_)))) {
             return div();
@@ -2275,24 +2294,6 @@ impl DesktopView {
         } else {
             tr_format!(CommitCheckedTargetCount, target_count)
         };
-        let splitter = horizontal_splitter("commit-draft-splitter", tr!(COMMON_COMMIT_MESSAGE))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 {
-                        view.daily_ui.draft_height = px(f32::from(DEFAULT_COMMIT_DRAFT_HEIGHT));
-                        view.daily_ui.draft_drag = None;
-                        view.sync_commit_draft_height(cx);
-                        view.save_preferences();
-                        cx.notify();
-                    } else {
-                        view.daily_ui.draft_drag =
-                            Some((event.position.y, view.daily_ui.draft_height));
-                    }
-                    cx.stop_propagation();
-                }),
-            );
-
         let commit_box = div()
             .key_context("CommitMessageInput")
             .on_action(cx.listener(Self::complete_commit_path))
@@ -2516,7 +2517,7 @@ impl DesktopView {
             .flex_col()
             .flex_shrink_0()
             .min_w_0()
-            .child(splitter)
+            .child(self.draft_splitter("commit-draft-splitter", cx))
             .child(commit_box)
     }
 
@@ -3100,49 +3101,60 @@ impl DesktopView {
                 ))
                 .into_any_element();
         }
-        panel
-            .children(
-                visible_file_lists(&rows, &visible)
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, range)| {
-                        let header_index =
-                            *visible.get(range.start).filter(|_| !range.is_empty())?;
-                        let header = &rows[header_index];
-                        let files = (range.start + 1)..range.end;
-                        let id = if i == 0 {
-                            "unstaged-files"
-                        } else {
-                            "staged-files"
-                        };
-                        Some(
-                            div()
-                                .id(id)
-                                .flex()
-                                .flex_col()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .when(i == 1, |pane| {
-                                    pane.border_t_1().border_color(rgb(theme().border))
-                                })
-                                .when(files.is_empty(), |pane| pane.flex_shrink_0())
-                                .child(div().flex_shrink_0().bg(rgb(theme().panel)).child(
-                                    self.render_commit_tree_row(snapshot, header_index, header, cx),
-                                ))
-                                .when(!files.is_empty(), |pane| {
-                                    pane.flex_1().child(self.working_file_list(
-                                        id,
-                                        snapshot,
-                                        &rows,
-                                        files,
-                                        &self.daily_ui.split_files_scroll[i],
-                                        cx,
-                                    ))
-                                }),
-                        )
+        let lists = visible_file_lists(&rows, &visible);
+        let split = lists.iter().all(|range| range.len() > 1);
+        let mut sections = lists.into_iter().enumerate().filter_map(|(i, range)| {
+            let header_index = *visible.get(range.start).filter(|_| !range.is_empty())?;
+            let header = &rows[header_index];
+            let files = (range.start + 1)..range.end;
+            let id = if i == 0 {
+                "unstaged-files"
+            } else {
+                "staged-files"
+            };
+            Some(
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when(i == 1 && !split, |pane| {
+                        pane.border_t_1().border_color(rgb(theme().border))
+                    })
+                    .when(files.is_empty(), |pane| pane.flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .bg(rgb(theme().panel))
+                            .child(self.render_commit_tree_row(snapshot, header_index, header, cx)),
+                    )
+                    .when(!files.is_empty(), |pane| {
+                        pane.flex_1().child(self.working_file_list(
+                            id,
+                            snapshot,
+                            &rows,
+                            files,
+                            &self.daily_ui.split_files_scroll[i],
+                            cx,
+                        ))
                     }),
             )
-            .into_any_element()
+        });
+        let first = sections.next();
+        let second = sections.next();
+        match (first, second) {
+            (Some(top), Some(bottom)) if split => panel.child(self.panes.rows(
+                "working-unstaged",
+                tr!(COMMON_UNSTAGED),
+                gpui::relative(0.5),
+                top,
+                bottom,
+                cx,
+            )),
+            (first, second) => panel.children(first).children(second),
+        }
+        .into_any_element()
     }
 
     fn working_file_list(

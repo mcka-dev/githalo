@@ -514,11 +514,9 @@ impl Inspector {
         div()
             .flex()
             .flex_col()
-            .w(gpui::relative(super::LOG_REFS_FRACTION))
             .flex_shrink_0()
             .min_w_0()
-            .border_r_1()
-            .border_color(rgb(theme().border))
+            .overflow_hidden()
             .child(
                 div()
                     .px(px(8.))

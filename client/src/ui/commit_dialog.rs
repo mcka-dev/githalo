@@ -1089,7 +1089,10 @@ impl DesktopView {
                 }
             },
         )
-        .h((height * 0.26).clamp(px(84.), px(280.)));
+        .h(((height * 0.26).clamp(px(84.), px(280.))
+            + px(f32::from(githalo::i18n::DEFAULT_COMMIT_DRAFT_HEIGHT))
+            - self.daily_ui.draft_height)
+            .max(px(64.)));
         let staged = snapshot.is_some_and(|s| !s.staged.is_empty());
         let local = snapshot.is_some_and(|s| !s.unstaged.is_empty());
         let selected = form.selected.is_some() && snapshot.is_some();
@@ -1204,6 +1207,7 @@ impl DesktopView {
                         )
                         .child(list),
                 )
+                .child(self.draft_splitter("commit-form-splitter", cx))
                 .child(
                     div()
                         .flex()
@@ -1446,6 +1450,8 @@ impl DesktopView {
         } else {
             ""
         };
+        let list_height = (height * 0.32).clamp(px(80.), px(360.));
+        let preview_height = (height * 0.20).clamp(px(64.), px(200.));
         div()
             .flex()
             .flex_col()
@@ -1468,43 +1474,66 @@ impl DesktopView {
             )
             .child(
                 div()
-                    .id("commit-log-files")
-                    .tab_index(0)
-                    .key_context("MessageLog RowArrows")
-                    .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
-                        view.navigate_message_log(*key, false, cx)
-                    }))
-                    .on_action(cx.listener(|view, edge: &super::LogEdge, _, cx| {
-                        view.jump_message_edge(edge, cx)
-                    }))
-                    .on_action(cx.listener(|view, _: &super::ListPageUp, _, cx| {
-                        view.navigate_message_log(super::list_keys::Move::PageUp, false, cx)
-                    }))
-                    .on_action(cx.listener(|view, _: &super::ListPageDown, _, cx| {
-                        view.navigate_message_log(super::list_keys::Move::PageDown, false, cx)
-                    }))
-                    .track_scroll(&log.scroll)
-                    .h((height * 0.32).clamp(px(80.), px(360.)))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .id("commit-log-message")
-                    .h((height * 0.20).clamp(px(64.), px(200.)))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .overflow_y_scroll()
-                    .bg(rgb(theme().panel))
+                    .flex()
+                    .flex_col()
+                    .h(list_height + preview_height)
+                    .min_h_0()
                     .child(
-                        log.error
-                            .clone()
-                            .or_else(|| log.message.clone())
-                            .unwrap_or_else(|| status.to_owned()),
-                    )
-                    .keyboard_scroll(),
+                        self.panes.rows(
+                            "message-log-list",
+                            tr!(COMMIT_FORM_SELECT_LOG),
+                            list_height,
+                            div()
+                                .id("commit-log-files")
+                                .tab_index(0)
+                                .key_context("MessageLog RowArrows")
+                                .on_action(cx.listener(
+                                    |view, key: &super::list_keys::Move, _, cx| {
+                                        view.navigate_message_log(*key, false, cx)
+                                    },
+                                ))
+                                .on_action(cx.listener(|view, edge: &super::LogEdge, _, cx| {
+                                    view.jump_message_edge(edge, cx)
+                                }))
+                                .on_action(cx.listener(|view, _: &super::ListPageUp, _, cx| {
+                                    view.navigate_message_log(
+                                        super::list_keys::Move::PageUp,
+                                        false,
+                                        cx,
+                                    )
+                                }))
+                                .on_action(cx.listener(|view, _: &super::ListPageDown, _, cx| {
+                                    view.navigate_message_log(
+                                        super::list_keys::Move::PageDown,
+                                        false,
+                                        cx,
+                                    )
+                                }))
+                                .track_scroll(&log.scroll)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .border_1()
+                                .border_color(rgb(theme().border))
+                                .children(rows),
+                            div()
+                                .id("commit-log-message")
+                                .flex_1()
+                                .min_h_0()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .overflow_y_scroll()
+                                .bg(rgb(theme().panel))
+                                .child(
+                                    log.error
+                                        .clone()
+                                        .or_else(|| log.message.clone())
+                                        .unwrap_or_else(|| status.to_owned()),
+                                )
+                                .keyboard_scroll(),
+                            cx,
+                        ),
+                    ),
             )
             .child(
                 div()

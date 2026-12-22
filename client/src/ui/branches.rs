@@ -1,3 +1,4 @@
+use super::panes;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -31,9 +32,8 @@ use super::{
     Confirm, DeleteSelectedBranch, DesktopView, RenameSelectedBranch, TextField, text_field,
 };
 
-const BRANCHES_DEFAULT_WIDTH: f32 = 232.;
+const BRANCHES_DEFAULT_WIDTH: f32 = 260.;
 const BRANCHES_MIN_WIDTH: f32 = 186.;
-const BRANCHES_MAX_WIDTH: f32 = 400.;
 
 #[derive(Default)]
 struct BranchesTreeCache {
@@ -82,13 +82,12 @@ pub(super) struct BranchesPanelUi {
     tree_cache: RefCell<BranchesTreeCache>,
     pub(super) selected_key: Option<String>,
     pub(super) width: Option<Pixels>,
-    pub(super) drag: Option<(Pixels, Pixels)>,
     worktree: Option<WorktreeTarget>,
 }
 
 // Budget for window chrome, sidebar controls, one group header and two rows.
 // Only clamp the rendered height, so growing the window restores the user split.
-fn drawer_height(viewport: Pixels, scale: f32, preferred: Pixels) -> Pixels {
+pub(super) fn drawer_height(viewport: Pixels, scale: f32, preferred: Pixels) -> Pixels {
     let remaining = viewport - px(336. * scale);
     preferred.min(remaining.max(px(86. * scale)))
 }
@@ -114,16 +113,19 @@ impl BranchesPanelUi {
             recent: Default::default(),
             selected_key: None,
             width: None,
-            drag: None,
             worktree: None,
         }
     }
 
+    fn limits(available: Pixels) -> panes::Range {
+        let max = (available * 0.5)
+            .min(available - px(286.))
+            .max(px(BRANCHES_MIN_WIDTH));
+        panes::Range::pixels(px(BRANCHES_MIN_WIDTH), max)
+    }
+
     pub(super) fn panel_width(&self, available: Pixels) -> Pixels {
-        let max = (available * 0.42).clamp(px(BRANCHES_MIN_WIDTH), px(BRANCHES_MAX_WIDTH));
-        self.width
-            .unwrap_or(px(BRANCHES_DEFAULT_WIDTH))
-            .clamp(px(BRANCHES_MIN_WIDTH), max)
+        Self::limits(available).clamp(self.width.unwrap_or(px(BRANCHES_DEFAULT_WIDTH)))
     }
 }
 
@@ -1467,28 +1469,29 @@ impl DesktopView {
             .bg(rgb(theme().rail_bg))
             .border_t_1()
             .border_color(rgb(theme().border_strong))
-            .child(
-                horizontal_splitter("branches-drawer-splitter", tr!(BRANCH_MENU_BRANCHES))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 {
-                                view.branches_drawer_height = px(302.);
-                                view.save_preferences();
-                                cx.notify();
-                            } else {
-                                view.branches_drawer_drag = Some((event.position.y, current_h));
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
+            .child({
+                let max = drawer_height(
+                    viewport_height,
+                    self.ui_scale as f32 / 100.,
+                    viewport_height,
+                );
+                panes::bound(
+                    "branches-drawer-splitter",
+                    tr!(BRANCH_MENU_BRANCHES),
+                    panes::Edge::Top,
+                    move || Some((current_h, panes::Range::pixels(px(140.).min(max), max))),
+                    Some(panes::pixels(self.branches_drawer_height)),
+                    |v, value, _| v.branches_drawer_height = px(f32::from(value.unwrap_or(302))),
+                    cx,
+                )
+            })
             .child(header)
             .child(body)
     }
 
     /// Expanded standalone Branches column on the left of Log (toggled via `⌘B`).
-    pub(super) fn branches_panel(&self, panel_width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn branches_panel(&self, available: Pixels, cx: &mut Context<Self>) -> Div {
+        let panel_width = self.branches_ui.panel_width(available);
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
         let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text);
@@ -1525,17 +1528,15 @@ impl DesktopView {
                     .child(header)
                     .child(tree_body),
             )
-            .child(self.branches_sash(panel_width, cx))
-    }
-
-    fn branches_sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        vertical_splitter("branches-column-splitter", tr!(BRANCH_MENU_BRANCHES)).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                view.branches_ui.drag = Some((event.position.x, width));
-                cx.stop_propagation();
-            }),
-        )
+            .child(panes::bound(
+                "branches-column-splitter",
+                tr!(BRANCH_MENU_BRANCHES),
+                panes::Edge::Right,
+                move || Some((panel_width, BranchesPanelUi::limits(available))),
+                self.branches_ui.width.map(panes::pixels),
+                |v, value, _| v.branches_ui.width = value.map(|n| px(f32::from(n))),
+                cx,
+            ))
     }
 
     fn branches_header_bar(
@@ -4561,6 +4562,15 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn branch_column_saves_the_same_limit_it_renders() {
+        for (window, maximum) in [(800., 400.), (1120., 560.), (1500., 750.)] {
+            let limits = BranchesPanelUi::limits(px(window));
+            assert_eq!(limits.clamp(px(950.)), px(maximum));
+            assert_eq!(limits.value(px(950.)), maximum as u16);
+        }
+    }
+
+    #[test]
     fn short_windows_keep_repository_space_without_overwriting_preference() {
         assert_eq!(drawer_height(px(519.), 1., px(236.)), px(183.));
         assert_eq!(drawer_height(px(460.), 1., px(236.)), px(124.));
@@ -4645,7 +4655,7 @@ mod tests {
                             }
                             5 => {
                                 assert!(control_center("working-state-size").x > grip_x + px(10.));
-                                assert!(v.working_column_drag.is_none());
+                                assert!(!v.panes.dragging());
                                 v.run_workflow(crate::ui::commands::Command::Delete, w, cx);
                                 assert!(matches!(&v.overlay, Some(Overlay::Dialog(Dialog::Local(_)))));
                                 v.close_overlay(w, cx);

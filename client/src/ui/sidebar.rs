@@ -1316,9 +1316,6 @@ impl DesktopView {
             .w(width)
             .min_h_0()
             .bg(rgb(theme().sidebar_bg))
-            .when(self.workspace.panel != Panel::ProjectFiles, |panel| {
-                panel.border_r_1().border_color(rgb(theme().border))
-            })
             .overflow_hidden()
             .child(match self.workspace.panel {
                 Panel::ProjectFiles => self.project_files(cx),
