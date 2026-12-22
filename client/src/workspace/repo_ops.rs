@@ -37,6 +37,7 @@ use crate::{
 pub enum RepoOpAction {
     LoadTools(WorktreeTarget, crate::workflows::Page),
     DiscoverBranches(u64, String),
+    ToolsPage(u64, bool),
     RunTool(u64, crate::workflows::Operation),
     Review(WorktreeTarget, crate::reviews::Review),
     CommitEdit {
@@ -212,6 +213,7 @@ pub enum RepoOpAction {
         path: PathBuf,
     },
     RestoreSplitIndex(Arc<RebaseStatus>),
+    StepRebase(Arc<RebaseStatus>),
     ContinueRebase {
         allow_incomplete: bool,
         status: Arc<RebaseStatus>,
@@ -416,7 +418,11 @@ impl CompareRevisionsData {
 #[derive(Clone, Debug)]
 pub enum RepoOpPreview {
     Tools(Arc<crate::workflows::Preview>),
-    Review(WorktreeTarget, crate::reviews::Review, String),
+    Review(
+        WorktreeTarget,
+        crate::reviews::Review,
+        crate::reviews::ResultView,
+    ),
     Undo(Arc<history_ops::UndoCommitPreview>),
     Reset(Arc<ResetPreview>),
     Revert(Arc<RevertPreview>),
@@ -428,6 +434,7 @@ pub enum RepoOpPreview {
 
 #[derive(Default)]
 pub struct RepoOpsState {
+    pub checks: Option<(WorktreeTarget, Arc<BTreeMap<String, String>>)>,
     pub merge_status: Option<Arc<MergeStatus>>,
     pub revert_status: Option<Arc<RevertStatus>>,
     pub rebase_status: Option<Arc<RebaseStatus>>,
@@ -814,6 +821,30 @@ impl Workspace {
                     });
                 }
             }
+            RepoOpAction::ToolsPage(serial, next) => {
+                let Some(RepoOpPreview::Tools(data)) = self.repo_ops.preview.clone() else {
+                    return;
+                };
+                if serial == self.repo_ops.preview_id
+                    && self.check_prepare_target(&data.target)
+                    && (!next || data.more)
+                {
+                    let offset = if next {
+                        data.offset + 500
+                    } else {
+                        data.offset.saturating_sub(500)
+                    };
+                    self.start_repo_op_preview(move || {
+                        Ok(RepoOpPreview::Tools(Arc::new(
+                            crate::workflows::Preview::page_at(
+                                data.target.clone(),
+                                data.page,
+                                offset,
+                            )?,
+                        )))
+                    });
+                }
+            }
             RepoOpAction::DiscoverBranches(serial, remote) => {
                 let Some(RepoOpPreview::Tools(data)) = self.repo_ops.preview.clone() else {
                     return;
@@ -828,8 +859,18 @@ impl Workspace {
             }
             RepoOpAction::Review(target, review) => {
                 if self.check_prepare_target(&target) && !self.repo_ops.preparing {
+                    if matches!(
+                        review.request,
+                        crate::reviews::Request::Fetch(_) | crate::reviews::Request::DropLocal(_)
+                    ) {
+                        self.cancel_repo_op_preview();
+                        self.write(target.clone(), move || {
+                            review.local(&target).map(Effect::Changed)
+                        });
+                        return;
+                    }
                     self.start_repo_op_preview(move || {
-                        let text = review.run()?;
+                        let text = review.load()?;
                         Ok(RepoOpPreview::Review(target, review, text))
                     });
                 }
@@ -1628,6 +1669,24 @@ impl Workspace {
                         CommonMarkedResolved,
                         label
                     )))
+                });
+            }
+            RepoOpAction::StepRebase(status) => {
+                if self.repo_ops.loading || !self.current_rebase_status(&status) {
+                    return;
+                }
+                self.write(status.worktree().clone(), move || {
+                    match rebase_ops::step(&status)? {
+                        RebaseOutcome::Stopped { status, .. } => {
+                            Ok(Effect::Conflicted(rebase_stopped_message(&status)))
+                        }
+                        RebaseOutcome::Completed { .. } => {
+                            Ok(Effect::Changed(tr!(TOOLS_DONE).into()))
+                        }
+                        RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                            Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
+                        ),
+                    }
                 });
             }
             RepoOpAction::RestoreSplitIndex(status) => {
@@ -2543,6 +2602,22 @@ impl Workspace {
                 self.repo_ops.preparing = false;
                 match result {
                     Ok(preview) => {
+                        if let RepoOpPreview::Review(target, review, result) = &preview
+                            && let (Some(details), Some(summary)) = (&result.details, &result.ci)
+                        {
+                            let (previous, cache) = self
+                                .repo_ops
+                                .checks
+                                .get_or_insert_with(|| (target.clone(), Default::default()));
+                            if previous != target {
+                                *previous = target.clone();
+                                *cache = Default::default();
+                            }
+                            Arc::make_mut(cache).insert(
+                                details.head.clone(),
+                                format!("{} · {} #{}", summary, review.project, details.number),
+                            );
+                        }
                         self.repo_ops.preview = Some(preview);
                         self.repo_ops.preview_id = serial;
                         self.repo_ops.error = None;

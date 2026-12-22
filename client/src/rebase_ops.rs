@@ -130,6 +130,7 @@ impl RebasePreview {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InteractiveRebasePreview {
+    pub auto_fixup: bool,
     worktree: WorktreeTarget,
     identity: WorktreeIdentity,
     head: ChangesHead,
@@ -422,6 +423,7 @@ pub fn preview_interactive(
     }
     checkout.verify_head(&head)?;
     Ok(InteractiveRebasePreview {
+        auto_fixup: crate::repository_settings::Values::auto_fixup(&target.root),
         worktree: target.clone(),
         identity: checkout.identity,
         head,
@@ -665,6 +667,40 @@ pub fn continue_edit(
     )
 }
 
+/// Mark only the next pick for editing. Preserve all explicit todo actions.
+pub fn step(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
+    let checkout = Checkout::read(status.worktree())?;
+    verify_status(&checkout, status)?;
+    if !status.editing
+        || status.incomplete
+        || !status.conflicts.is_empty()
+        || read_state(status.worktree())?.as_ref() != Some(status)
+    {
+        return Err(STALE_REBASE.get().into());
+    }
+    let dir = checkout.identity.git_dir.join("rebase-merge");
+    let path = dir.join("git-rebase-todo");
+    let todo = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let Some(line) = todo
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+    else {
+        return continue_rebase(status);
+    };
+    if line.starts_with("pick ") {
+        let updated = todo.replacen(line, &line.replacen("pick ", "edit ", 1), 1);
+        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, updated.as_bytes()).map_err(|e| e.to_string())?;
+        if fs::read_to_string(&path).map_err(|e| e.to_string())? != todo {
+            return Err(STALE_REBASE.get().into());
+        }
+        file.persist(path).map_err(|e| e.to_string())?;
+    } else if !line.starts_with("edit ") {
+        return Err(tr!(TOOLS_STEP_PICK).into());
+    }
+    continue_rebase(status)
+}
+
 /// Skip the current conflicting/empty commit in an in-progress rebase.
 pub fn skip_rebase(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
     let checkout = Checkout::read(&status.worktree)?;
@@ -685,13 +721,13 @@ pub fn abort_rebase(status: &RebaseStatus) -> Result<RebaseAbortOutcome, String>
     let checkout = Checkout::read(&status.worktree)?;
     verify_status(&checkout, status)?;
     let output = run(checkout.write_command().args(["rebase", "--abort"]))?;
-    let _ = fs::remove_dir_all(checkout.identity.git_dir.join(MSG_DIR_NAME));
     if !output.status.success() {
         return Err(operation_failure(tr!(REBASE_FAILED_ABORT_REBASE), &output));
     }
     if checkout.rebase_dir().is_some() {
         return Err(tr!(REBASE_STILL_PROGRESS_AFTER_ABORTING_CHECK_WORKTREE).into());
     }
+    let _ = fs::remove_dir_all(checkout.identity.git_dir.join(MSG_DIR_NAME));
     let head = checkout.head()?;
     let head_oid = head
         .oid
@@ -760,7 +796,7 @@ fn finish_rebase_command(
             checked(
                 checkout
                     .write_command()
-                    .args(["reset", "--mixed", "HEAD^", "--"]),
+                    .args(["reset", "--mixed", "-N", "HEAD^", "--"]),
                 tr!(TOOLS_FAILED),
             )?;
             status = read_state(target)?.ok_or(STALE_REBASE.get())?;

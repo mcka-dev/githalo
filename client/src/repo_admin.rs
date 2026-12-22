@@ -174,6 +174,7 @@ pub struct CloneLimits {
     pub depth: Option<std::num::NonZeroU32>,
     pub blob_mib: Option<std::num::NonZeroU32>,
     pub single_branch: bool,
+    pub all_tags: bool,
 }
 
 impl CloneLimits {
@@ -187,6 +188,7 @@ impl CloneLimits {
             depth: number(depth)?,
             blob_mib: number(limit)?,
             single_branch,
+            all_tags: false,
         })
     }
 }
@@ -287,6 +289,24 @@ pub fn clone_repository_with_options(
     let root = git::discover(destination)?;
     if let Some(origin) = &origin {
         restore_clone_remote_name(&root, origin)?;
+    }
+    if limits.all_tags {
+        let mut command = git::read_command(&root);
+        let remote = checked(command.arg("remote"), tr!(TOOLS_FAILED))?;
+        let name = os_string(line_content(&remote)?)?;
+        let mut fetch = git::read_command(&root);
+        apply_proxy_policy_to_git_command(&mut fetch, policy, Some(&name));
+        if allow_file {
+            fetch.args(["-c", "protocol.file.allow=always"]);
+        }
+        checked(
+            fetch
+                .args(["fetch", "--tags", "--no-write-fetch-head", "--"])
+                .arg(name)
+                .arg("refs/tags/*:refs/tags/*"),
+            tr!(TOOLS_FAILED),
+        )
+        .map_err(|e| git::redact_urls_in_text(&e))?;
     }
     if include_submodules {
         // Do not inherit the parent clone's local transport exception.

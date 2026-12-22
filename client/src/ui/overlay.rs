@@ -2258,6 +2258,12 @@ impl DesktopView {
                 ),
                 ("history-all", tr!(COMMON_ALL_BRANCHES), None, Some("all")),
                 (
+                    "history-reflog",
+                    tr!(TOOLS_REFLOG),
+                    Some(githalo::history::REFLOG_HISTORY),
+                    None,
+                ),
+                (
                     "history-compact",
                     tr!(LOG_COMPACT_BRANCHES),
                     Some(githalo::history::LOCAL_HISTORY),

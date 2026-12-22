@@ -116,6 +116,9 @@ impl DesktopView {
                 message_input: None,
             })
             .collect();
+        if preview.auto_fixup {
+            auto_fixup(&mut form.rows);
+        }
         cx.notify();
     }
 
@@ -455,6 +458,19 @@ impl DesktopView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(fg))
                         .child(summary),
+                )
+                .when(
+                    status.editing() && !status.incomplete() && can_continue,
+                    |col| {
+                        let status = status.clone();
+                        col.child(
+                            command_button("step-rebase", tr!(TOOLS_STEP), false, true).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.dispatch_repo_op(RepoOpAction::StepRebase(status.clone()), cx)
+                                }),
+                            ),
+                        )
+                    },
                 )
                 .when(status.incomplete(), |col| {
                     let status = status.clone();
@@ -1232,6 +1248,16 @@ enum SquashMode {
     Bottom,
 }
 
+fn auto_fixup(rows: &mut [InteractiveRow]) {
+    let mut previous = None;
+    for row in rows {
+        if previous.is_some() && row.original_subject.strip_prefix("fixup! ") == previous {
+            row.kind = InteractiveRowKind::Fixup;
+        } else {
+            previous = Some(row.original_subject.as_str());
+        }
+    }
+}
 fn auto_squash(rows: &mut Vec<InteractiveRow>, mode: SquashMode) {
     if rows.iter().any(|r| r.kind != InteractiveRowKind::Pick) {
         return;
@@ -1276,6 +1302,32 @@ fn auto_squash(rows: &mut Vec<InteractiveRow>, mode: SquashMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enabled_fixups_only_attach_to_matching_neighbors() {
+        let mut rows = [
+            "topic",
+            "topic",
+            "fixup! topic",
+            "fixup! topic",
+            "other",
+            "fixup! topic",
+        ]
+        .into_iter()
+        .map(|s| InteractiveRow {
+            oid: String::new(),
+            original_subject: s.into(),
+            kind: InteractiveRowKind::Pick,
+            message_input: None,
+        })
+        .collect::<Vec<_>>();
+        auto_fixup(&mut rows);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.kind == InteractiveRowKind::Fixup)
+                .collect::<Vec<_>>(),
+            [false, false, true, true, false, false]
+        );
+    }
     #[test]
     fn auto_squash_preserves_order_and_explicit_edits() {
         for (mode, order, fixups) in [

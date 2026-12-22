@@ -421,11 +421,12 @@ pub fn recent_with_limit(root: &Path, limit: usize) -> Result<Vec<Commit>, Strin
 
 /// A dynamic log scope. The wildcard cannot collide with a literal Git ref.
 /// Include a detached HEAD, but exclude tips found only on remotes.
+pub const REFLOG_HISTORY: &str = "HEAD\n--reflog";
 pub const LOCAL_HISTORY: &str = "HEAD\nrefs/heads/*";
 
 // A Git ref cannot contain a newline. Keep a single endpoint compatible with saved tabs.
 pub fn toggle_log_ref(current: Option<&str>, reference: &str) -> Option<String> {
-    let current = current.filter(|&s| s != LOCAL_HISTORY);
+    let current = current.filter(|&s| s != LOCAL_HISTORY && s != REFLOG_HISTORY);
     let mut refs: Vec<_> = current.into_iter().flat_map(str::lines).collect();
     if refs.contains(&reference) {
         refs.retain(|r| *r != reference);
@@ -495,6 +496,10 @@ fn log_endpoints(
     branch_ref: Option<&str>,
     cmd: &mut Command,
 ) -> Result<Option<Vec<u8>>, String> {
+    if branch_ref == Some(REFLOG_HISTORY) {
+        cmd.args(["--reflog", "--"]);
+        return Ok(Some(Vec::new()));
+    }
     let local = branch_ref == Some(LOCAL_HISTORY);
     let branch_ref = branch_ref.filter(|_| !local);
     if let Some(refs) = branch_ref.filter(|s| s.contains('\n')) {
@@ -533,7 +538,7 @@ fn log_endpoints(
     } else {
         cmd.arg("--branches");
         if !local {
-            cmd.arg("--remotes");
+            cmd.args(["--remotes", "--glob=refs/githalo/reviews/*"]);
         }
         // Explicit endpoints also include detached HEADs and upstreams mapped outside refs/remotes.
         let upstream = (!local).then_some("@{upstream}^{commit}");

@@ -1,5 +1,8 @@
 //! Explicit project selection. Authentication and credential storage stay in gh/glab.
 use crate::{git, tr};
+mod actions;
+pub use actions::{Details, ResultView};
+mod virtual_merge;
 use std::{
     num::NonZeroU32,
     process::{Command, Stdio},
@@ -13,6 +16,21 @@ pub enum Provider {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Incoming,
+    Outgoing,
+    Diff(NonZeroU32),
+    Fetch(NonZeroU32),
+    DropLocal(NonZeroU32),
+    Approve(NonZeroU32, String),
+    Merge(NonZeroU32, String),
+    Close(NonZeroU32, String),
+    Inline {
+        number: NonZeroU32,
+        head: String,
+        path: String,
+        line: NonZeroU32,
+        message: String,
+    },
     List,
     View(NonZeroU32),
     Checks(NonZeroU32),
@@ -33,7 +51,7 @@ pub struct Review {
 }
 
 impl Review {
-    fn command(&self) -> Result<Command, String> {
+    fn client(&self) -> Result<Command, String> {
         let github = self.provider == Provider::GitHub;
         let parts = self.project.split('/').count();
         if parts < 2
@@ -60,6 +78,11 @@ impl Review {
             .env("GLAB_PROMPT_DISABLED", "1")
             .env("GH_PAGER", "")
             .env("PAGER", "cat");
+        Ok(cmd)
+    }
+    fn command(&self) -> Result<Command, String> {
+        let github = self.provider == Provider::GitHub;
+        let mut cmd = self.client()?;
         if let Request::Checks(id) = &self.request
             && !github
         {
@@ -74,6 +97,28 @@ impl Review {
         }
         cmd.arg(if github { "pr" } else { "mr" });
         match &self.request {
+            Request::Incoming | Request::Outgoing => {
+                cmd.arg("list");
+                if github {
+                    cmd.args([
+                        if self.request == Request::Incoming {
+                            "--assignee"
+                        } else {
+                            "--author"
+                        },
+                        "@me",
+                    ]);
+                } else {
+                    cmd.arg(if self.request == Request::Incoming {
+                        "--assignee=@me"
+                    } else {
+                        "--author=@me"
+                    });
+                }
+            }
+            Request::Diff(id) => {
+                cmd.arg("diff").arg(id.to_string());
+            }
             Request::List => {
                 cmd.arg("list");
             }
@@ -117,6 +162,7 @@ impl Review {
                     ]);
                 }
             }
+            _ => return Err(tr!(TOOLS_INVALID).into()),
         }
         cmd.args(["--repo", &self.project]);
         Ok(cmd)
@@ -150,6 +196,9 @@ mod tests {
             let text = "review $HOME & more";
             for request in [
                 Request::List,
+                Request::Incoming,
+                Request::Outgoing,
+                Request::Diff(id),
                 Request::View(id),
                 Request::Checks(id),
                 Request::Comment(id, text.into()),
@@ -191,6 +240,23 @@ mod tests {
                     Request::Comment(..) | Request::Create { .. }
                 ) {
                     assert!(args.contains(&text));
+                }
+                match review.request {
+                    Request::Incoming | Request::Outgoing => {
+                        let flag = if review.request == Request::Incoming {
+                            "--assignee"
+                        } else {
+                            "--author"
+                        };
+                        if provider == Provider::GitHub {
+                            assert_eq!(&args[1..4], ["list", flag, "@me"]);
+                        } else {
+                            assert_eq!(args[1], "list");
+                            assert_eq!(args[2], format!("{flag}=@me"));
+                        }
+                    }
+                    Request::Diff(_) => assert_eq!(&args[1..3], ["diff", "27"]),
+                    _ => {}
                 }
                 assert!(!args.contains(&"--push"));
             }

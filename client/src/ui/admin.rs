@@ -142,6 +142,7 @@ pub(super) struct CloneRepoForm {
     depth: Entity<TextField>,
     limit: Entity<TextField>,
     single: bool,
+    all_tags: bool,
     pub(super) group: Option<GroupId>,
     pub(super) url_input: Entity<TextField>,
     pub(super) dest_input: Entity<TextField>,
@@ -614,6 +615,7 @@ impl DesktopView {
                 depth: cx.new(|cx| TextField::new(msg::TOOLS_DEPTH, String::new(), false, cx)),
                 limit: cx.new(|cx| TextField::new(msg::TOOLS_LIMIT, String::new(), false, cx)),
                 single: false,
+                all_tags: false,
                 group,
                 url_input: url_input.clone(),
                 dest_input,
@@ -975,9 +977,28 @@ impl DesktopView {
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut view.overlay {
                             form.single = !form.single;
+                            if form.single {
+                                form.all_tags = false;
+                            }
                             cx.notify();
                         }
                     })),
+            )
+            .child(
+                super::repository_settings::setting_checkbox(
+                    "clone-all-tags",
+                    tr!(TOOLS_ALL_TAGS),
+                    form.all_tags,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::CloneRepo(f))) = &mut v.overlay {
+                        f.all_tags = !f.all_tags;
+                        if f.all_tags {
+                            f.single = false;
+                        }
+                        cx.notify();
+                    }
+                })),
             )
             .child(
                 div()
@@ -1206,7 +1227,7 @@ impl DesktopView {
                 }
             }
         };
-        let limits = match githalo::repo_admin::CloneLimits::parse(
+        let mut limits = match githalo::repo_admin::CloneLimits::parse(
             form.depth.read(cx).text(),
             form.limit.read(cx).text(),
             form.single,
@@ -1218,6 +1239,7 @@ impl DesktopView {
                 return;
             }
         };
+        limits.all_tags = form.all_tags;
         let action = RepoOpAction::CloneRepository {
             limits,
             include_submodules: form.include_submodules,

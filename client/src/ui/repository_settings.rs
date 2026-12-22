@@ -20,7 +20,14 @@ impl Tab {
         match self {
             Self::User => &[Name, Email, Encoding],
             Self::Checkout => &[AutoStash, AutoStashUntracked, CheckoutAutoStash],
-            Self::Pull => &[Rebase, FastForward, Prune, FetchModules, UpdateModules],
+            Self::Pull => &[
+                AutoFixup,
+                Rebase,
+                FastForward,
+                Prune,
+                FetchModules,
+                UpdateModules,
+            ],
             Self::Push => &[PushModules],
             Self::Signing => &[Format, Program, SigningKey, SignCommits, SignTags],
             Self::Tags => &[Groups, Singles],
@@ -271,6 +278,13 @@ impl Form {
                     ))
                     .child(note(tr!(REPO_CONFIG_CHECKOUT_AUTO_STASH))),
                 Tab::Pull => {
+                    let body = body.child(self.check(
+                        "auto-fixup",
+                        tr!(TOOLS_AUTO_FIXUP),
+                        Some(AutoFixup),
+                        false,
+                        cx,
+                    ));
                     let strategy = settings.strategy().unwrap_or(default_pull);
                     let current = match strategy {
                         PullStrategy::FastForwardOnly => "only",

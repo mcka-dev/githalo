@@ -15,6 +15,34 @@ use gpui::{
     ClipboardItem, Context, Div, Entity, Pixels, Stateful, Window, div, prelude::*, px, rgb,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReviewAction {
+    List,
+    View,
+    Checks,
+    Create,
+    Comment,
+    Incoming,
+    Outgoing,
+    Diff,
+    Fetch,
+    DropLocal,
+    Approve,
+    Merge,
+    Close,
+    Inline,
+}
+impl ReviewAction {
+    fn pins_head(self) -> bool {
+        matches!(
+            self,
+            Self::Approve | Self::Merge | Self::Close | Self::Inline
+        )
+    }
+    fn confirm(self) -> bool {
+        self.pins_head() || matches!(self, Self::Comment | Self::Create | Self::DropLocal)
+    }
+}
 pub(super) struct Form {
     target: WorktreeTarget,
     page: Page,
@@ -28,6 +56,8 @@ pub(super) struct Form {
     source: Entity<TextField>,
     base: Entity<TextField>,
     title: Entity<TextField>,
+    file: Entity<TextField>,
+    line: Entity<TextField>,
     message: Entity<TextField>,
     confirm: Option<Review>,
     error: Option<String>,
@@ -59,6 +89,8 @@ impl DesktopView {
             source: field(msg::TOOLS_SOURCE),
             base: field(msg::TOOLS_TARGET),
             title: field(msg::TOOLS_TITLE_FIELD),
+            file: field(msg::TOOLS_FILE),
+            line: field(msg::TOOLS_LINE),
             message: cx.new(|cx| TextField::multiline(msg::TOOLS_COMMENT, cx)),
             confirm: None,
             error: None,
@@ -72,6 +104,8 @@ impl DesktopView {
             &form.base,
             &form.title,
             &form.message,
+            &form.file,
+            &form.line,
             &form.number,
         ] {
             cx.subscribe(input, |view, _, _: &super::text_field::Changed, cx| {
@@ -190,6 +224,37 @@ impl DesktopView {
         if data.target != f.target || data.page != f.page {
             return col;
         }
+        if data.offset > 0 || data.more {
+            let serial = state.preview_id;
+            col = col.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(format!(
+                        "{}–{}",
+                        data.offset + 1,
+                        data.offset + data.rows.len()
+                    ))
+                    .children(
+                        [
+                            (false, tr!(TOOLS_NEWER), data.offset > 0),
+                            (true, tr!(TOOLS_OLDER), data.more),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (next, label, enabled))| {
+                            command_button(("page", i), label, false, enabled).when(enabled, |b| {
+                                b.on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(form) = form_mut(v) {
+                                        form.selected = None
+                                    }
+                                    v.dispatch_repo_op(RepoOpAction::ToolsPage(serial, next), cx);
+                                }))
+                            })
+                        }),
+                    ),
+            );
+        }
         let selected = f.selected.clone();
         match f.page {
             Page::Recovery => {
@@ -259,6 +324,13 @@ impl DesktopView {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
+                    let candidate = id.clone();
+                    col = col.child(self.tool_button(
+                        "continue-bisect",
+                        tr!(TOOLS_CONTINUE_SEARCH),
+                        Some(Operation::Try(candidate)),
+                        cx,
+                    ));
                     col = col.child(tr!(TOOLS_FINISHED)).child(found.clone()).child(
                         command_button("copy-bad", tr!(TOOLS_COPY), false, true).on_click(
                             cx.listener(move |_, _, _, cx| {
@@ -500,36 +572,65 @@ impl DesktopView {
                     .child(div().flex_1().child(f.base.clone())),
             )
             .child(f.title.clone())
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(f.file.clone()))
+                    .child(div().w(px(180.)).child(f.line.clone())),
+            )
             .child(f.message.clone());
         col = col.child(
-            div().flex().gap(px(4.)).children(
+            div().flex().flex_wrap().gap(px(4.)).children(
                 [
-                    tr!(TOOLS_LIST),
-                    tr!(TOOLS_VIEW),
-                    tr!(TOOLS_CHECKS),
-                    tr!(TOOLS_CREATE),
-                    tr!(TOOLS_POST),
+                    (ReviewAction::List, tr!(TOOLS_LIST)),
+                    (ReviewAction::View, tr!(TOOLS_VIEW)),
+                    (ReviewAction::Checks, tr!(TOOLS_CHECKS)),
+                    (ReviewAction::Create, tr!(TOOLS_CREATE)),
+                    (ReviewAction::Comment, tr!(TOOLS_POST)),
+                    (ReviewAction::Incoming, tr!(TOOLS_INCOMING)),
+                    (ReviewAction::Outgoing, tr!(TOOLS_OUTGOING)),
+                    (ReviewAction::Diff, tr!(TOOLS_REVIEW_DIFF)),
+                    (ReviewAction::Fetch, tr!(TOOLS_FETCH_REVIEW)),
+                    (ReviewAction::DropLocal, tr!(TOOLS_DROP_PREVIEW)),
+                    (ReviewAction::Approve, tr!(TOOLS_APPROVE)),
+                    (ReviewAction::Merge, tr!(TOOLS_MERGE)),
+                    (ReviewAction::Close, tr!(TOOLS_REJECT)),
+                    (ReviewAction::Inline, tr!(TOOLS_INLINE)),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(i, label)| {
+                .map(|(i, (action, label))| {
                     let confirming = f.confirm.as_ref().is_some_and(|r| {
                         matches!(
-                            (&r.request, i),
-                            (Request::Create { .. }, 3) | (Request::Comment(..), 4)
+                            (&r.request, action),
+                            (Request::Create { .. }, ReviewAction::Create)
+                                | (Request::Comment(..), ReviewAction::Comment)
+                                | (Request::DropLocal(_), ReviewAction::DropLocal)
+                                | (Request::Approve(..), ReviewAction::Approve)
+                                | (Request::Merge(..), ReviewAction::Merge)
+                                | (Request::Close(..), ReviewAction::Close)
+                                | (Request::Inline { .. }, ReviewAction::Inline)
                         )
                     });
                     command_button(
                         ("review", i),
                         if confirming {
-                            tr!(TOOLS_CONFIRM)
+                            format!("{} · {label}", tr!(TOOLS_CONFIRM))
                         } else {
-                            label
+                            label.to_owned()
                         },
                         confirming,
                         true,
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| v.submit_review(i, cx)))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.submit_review(action, cx);
+                        if matches!(action, ReviewAction::Fetch | ReviewAction::DropLocal)
+                            && form_mut(v).is_some_and(|f| f.confirm.is_none() && f.error.is_none())
+                        {
+                            v.close_overlay(w, cx);
+                        }
+                    }))
                 }),
             ),
         );
@@ -546,30 +647,79 @@ impl DesktopView {
                     .max_h(height * 0.32)
                     .overflow_y_scroll()
                     .child(review.project.clone())
-                    .child(text.clone()),
+                    .when_some(text.details.as_ref(), |row, d| {
+                        row.child(format!("#{} · {} · {}", d.number, d.branch, d.head))
+                    })
+                    .child(text.text.clone()),
             );
         }
         col
     }
 
-    fn submit_review(&mut self, i: usize, cx: &mut Context<Self>) {
+    fn submit_review(&mut self, action: ReviewAction, cx: &mut Context<Self>) {
         if self.workspace.repo_ops.preparing {
             return;
         }
+        let viewed = match &self.workspace.repo_ops.preview {
+            Some(RepoOpPreview::Review(target, review, result)) => {
+                result.details.as_ref().map(|d| {
+                    (
+                        target.clone(),
+                        review.provider,
+                        review.project.clone(),
+                        d.number,
+                        d.head.clone(),
+                    )
+                })
+            }
+            _ => None,
+        };
         let Some(f) = form_mut(self) else { return };
         let text = |input: &Entity<TextField>| input.read(cx).text().trim().to_owned();
         let id = text(&f.number).parse().ok();
-        let request = match i {
-            0 => Some(Request::List),
-            1 => id.map(Request::View),
-            2 => id.map(Request::Checks),
-            3 => Some(Request::Create {
+        let head = viewed
+            .filter(|(target, provider, project, n, _)| {
+                target == &f.target
+                    && *provider == f.provider
+                    && *project == text(&f.project)
+                    && Some(*n) == id
+            })
+            .map(|v| v.4);
+        if action.pins_head() && head.is_none() {
+            f.error = Some(tr!(TOOLS_MISMATCH).into());
+            cx.notify();
+            return;
+        }
+        let request = match action {
+            ReviewAction::List => Some(Request::List),
+            ReviewAction::View => id.map(Request::View),
+            ReviewAction::Checks => id.map(Request::Checks),
+            ReviewAction::Create => Some(Request::Create {
                 source: text(&f.source),
                 target: text(&f.base),
                 title: text(&f.title),
                 message: text(&f.message),
             }),
-            _ => id.map(|id| Request::Comment(id, text(&f.message))),
+            ReviewAction::Comment => id.map(|id| Request::Comment(id, text(&f.message))),
+            ReviewAction::Incoming => Some(Request::Incoming),
+            ReviewAction::Outgoing => Some(Request::Outgoing),
+            ReviewAction::Diff => id.map(Request::Diff),
+            ReviewAction::Fetch => id.map(Request::Fetch),
+            ReviewAction::DropLocal => id.map(Request::DropLocal),
+            ReviewAction::Approve => id.zip(head).map(|(n, h)| Request::Approve(n, h)),
+            ReviewAction::Merge => id.zip(head).map(|(n, h)| Request::Merge(n, h)),
+            ReviewAction::Close => id.zip(head).map(|(n, h)| Request::Close(n, h)),
+            ReviewAction::Inline => {
+                id.zip(head)
+                    .zip(text(&f.line).parse().ok())
+                    .map(|((number, head), line)| Request::Inline {
+                        number,
+                        head,
+                        line,
+                        path: text(&f.file),
+                        message: text(&f.message),
+                    })
+            }
         };
         let Some(request) = request else {
             f.error = Some(tr!(TOOLS_INVALID).into());
@@ -582,7 +732,7 @@ impl DesktopView {
             request,
         };
         f.error = None;
-        if i >= 3 && f.confirm.as_ref() != Some(&review) {
+        if action.confirm() && f.confirm.as_ref() != Some(&review) {
             f.confirm = Some(review);
             cx.notify();
             return;
@@ -652,7 +802,7 @@ fn native_workflow_pages_and_review_confirmation() {
                             f.message.update(cx,|field,cx|field.set_text("review".into(),cx));
                         }
                         6=>{
-                            v.submit_review(4,cx);
+                            v.submit_review(ReviewAction::Comment,cx);
                             assert!(!v.workspace.repo_ops.preparing);
                             let f=form_mut(v).unwrap();
                             assert!(matches!(f.confirm.as_ref().map(|r|&r.request),Some(Request::Comment(..))));
@@ -660,6 +810,9 @@ fn native_workflow_pages_and_review_confirmation() {
                         }
                         7=>{
                             assert!(form_mut(v).unwrap().confirm.is_none());
+                            v.submit_review(ReviewAction::Merge,cx);
+                            assert!(form_mut(v).unwrap().error.is_some());
+                            assert!(!v.workspace.repo_ops.preparing);
                             v.close_overlay(w,cx);
                         }
                         _=>return,

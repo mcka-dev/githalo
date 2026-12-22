@@ -1057,6 +1057,7 @@ impl DesktopView {
     pub(super) fn history_filters(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let scope = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
+            Some(githalo::history::REFLOG_HISTORY) => tr!(TOOLS_REFLOG).to_owned(),
             Some(githalo::history::LOCAL_HISTORY) => tr!(LOG_COMPACT_BRANCHES).to_owned(),
             None => tr!(COMMON_ALL_BRANCHES).to_owned(),
             Some(refs) if refs.contains('\n') => {
@@ -1236,6 +1237,13 @@ impl DesktopView {
             self.commit_time_format,
             self.workspace.stashes.graph.clone(),
         );
+        columns.checks = self
+            .workspace
+            .repo_ops
+            .checks
+            .as_ref()
+            .filter(|(t, _)| Some(t) == self.active_worktree())
+            .map(|(_, map)| map.clone());
         columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
         let graph_width = columns.graph_width;
         let header_row = (count > 0).then(|| columns.header(cx, Self::set_commit_time_format));
@@ -4151,6 +4159,7 @@ fn stash_tooltip(part: githalo::stash::StashPart, indices: &[usize]) -> String {
 }
 
 pub(super) struct LogColumns {
+    checks: Option<Arc<BTreeMap<String, String>>>,
     stashes: Arc<githalo::stash::StashGraph>,
     pub(super) tag_groups: Option<Arc<BTreeMap<String, githalo::repository_settings::TagDisplay>>>,
     width: Pixels,
@@ -4173,6 +4182,7 @@ impl LogColumns {
             stashes,
             width,
             graph,
+            checks: None,
             graph_width: natural_width.min(f32::from(width) / 3.2).max(38.),
             tag_groups: None,
             author_width: if width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH) {
@@ -4343,6 +4353,16 @@ impl LogColumns {
                     .items_center()
                     .min_w_0()
                     .gap(px(5.))
+                    .when_some(
+                        self.checks.as_ref().and_then(|map| map.get(&commit.oid)),
+                        |row, label| {
+                            row.child(
+                                elide(label.clone())
+                                    .max_w(px(155.))
+                                    .text_color(rgb(theme().link)),
+                            )
+                        },
+                    )
                     .child(commit_subject(commit))
                     .when(width >= px(315.), |mut row| {
                         let mut refs = refs.peekable();

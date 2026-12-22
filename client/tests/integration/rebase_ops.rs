@@ -382,7 +382,20 @@ fn recovery_branch_and_bisect_keep_original_head() {
         assert!(p.active);
         if let Some(found) = &p.found {
             assert!(found.starts_with(&commits[4]), "{found}");
-            p.execute(Operation::Reset).unwrap();
+            let other_page = Preview::page_at(target.clone(), Page::Bisect, 500).unwrap();
+            assert!(other_page.rows.is_empty());
+            assert!(
+                other_page
+                    .execute(Operation::Try(commits[5].clone()))
+                    .is_err()
+            );
+            other_page
+                .execute(Operation::Try(commits[4].clone()))
+                .unwrap();
+            let resumed = load(Page::Bisect);
+            assert!(resumed.active);
+            assert_eq!(resumed.head, commits[4]);
+            resumed.execute(Operation::Reset).unwrap();
             assert_eq!(git(&root, &["branch", "--show-current"]), "main");
             assert_eq!(git(&root, &["rev-parse", "HEAD"]), commits[6]);
             return;
@@ -509,4 +522,228 @@ fn limited_clone_fetch_more_then_unshallow() {
         "false"
     );
     assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]), "5");
+}
+
+#[test]
+fn workflow_split_abort_after_reopen_and_modify_step() {
+    const REOPEN: &str = "GITHALO_TEST_REOPEN_SPLIT";
+    if let Some(root) = std::env::var_os(REOPEN) {
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: root.into(),
+            path_revision: 2,
+        };
+        let status = rebase_ops::read_state(&target).unwrap().unwrap();
+        assert!(status.incomplete());
+        assert_eq!(git(&target.root, &["diff", "--name-only"]), "new");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "pause");
+    commit_file(&root, "zero", "0", "base");
+    let first = commit_file(&root, "new", "contents", "first");
+    let second = commit_file(&root, "b", "B", "second");
+    let end = commit_file(&root, "c", "C", "third");
+    git(&root, &["config", "githalo.autofixup", "true"]);
+    for split in [true, false] {
+        let preview = rebase_ops::preview_interactive(&target, &first).unwrap();
+        assert!(preview.auto_fixup);
+        let mut plan = preview
+            .commits()
+            .iter()
+            .map(|c| RebaseTodoItem {
+                oid: c.oid.clone(),
+                action: RebaseTodoAction::Pick,
+            })
+            .collect::<Vec<_>>();
+        plan[0].action = if split {
+            RebaseTodoAction::Split
+        } else {
+            RebaseTodoAction::Modify
+        };
+        assert!(matches!(
+            rebase_ops::execute_interactive(&preview, &plan, false).unwrap(),
+            RebaseOutcome::Stopped { .. }
+        ));
+        drop(preview);
+        let reopened = WorktreeTarget {
+            path_revision: 2,
+            ..target.clone()
+        };
+        let state = rebase_ops::read_state(&reopened).unwrap().unwrap();
+        if split {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("workflow_split_abort_after_reopen_and_modify_step")
+                .env(REOPEN, &root)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            assert!(state.incomplete());
+            assert!(rebase_ops::step(&state).is_err());
+            assert_eq!(git(&root, &["diff", "--name-only"]), "new");
+            assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+            rebase_ops::abort_rebase(&state).unwrap();
+        } else {
+            let RebaseOutcome::Stopped { status, .. } = rebase_ops::step(&state).unwrap() else {
+                panic!("expected edit")
+            };
+            assert_eq!(status.stopped_oid(), Some(second.as_str()));
+            assert!(status.editing());
+            rebase_ops::abort_rebase(&status).unwrap();
+        }
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), end);
+        assert!(git(&root, &["status", "--porcelain"]).is_empty());
+        assert_eq!(fs::read(root.join("new")).unwrap(), b"contents");
+    }
+}
+
+#[test]
+fn workflow_merge_selection_tracks_each_parent() {
+    use githalo::cherry_pick;
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "pick");
+    commit_file(&root, "file", "base", "base");
+    git(&root, &["branch", "side"]);
+    for branch in ["main", "side"] {
+        git(&root, &["switch", branch]);
+        for suffix in ["1", "2"] {
+            commit_file(&root, &format!("{branch}{suffix}"), branch, "change");
+        }
+    }
+    git(&root, &["switch", "main"]);
+    git(&root, &["merge", "--no-edit", "side"]);
+    let oid = git(&root, &["rev-parse", "HEAD"]);
+    for (n, from) in [(1, "side"), (2, "main")] {
+        git(&root, &["switch", "--detach", &format!("{oid}^{n}")]);
+        let before = git(&root, &["rev-parse", "HEAD"]);
+        let p = cherry_pick::preview(&target, &oid).unwrap();
+        assert_eq!(p.files_for_parent(n).len(), 2);
+        cherry_pick::stage_selection(&p, Some(n), &[1].into()).unwrap();
+        assert_eq!(
+            git(&root, &["diff", "--cached", "--name-only"]),
+            format!("{from}1")
+        );
+        assert!(!root.join(format!("{from}2")).exists());
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
+        git(
+            &root,
+            &["restore", "--source=HEAD", "--staged", "--worktree", "."],
+        );
+    }
+}
+
+#[test]
+fn workflow_clone_omits_historical_blob_until_requested_and_detects_unsupported_filter() {
+    use githalo::repo_admin::{CloneLimits, clone_repository_with_options};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, source) = init_repo(&dir, "server");
+    let data = "a".repeat(2 * 1024 * 1024);
+    commit_file(&source, "file", &data, "big");
+    let blob = git(&source, &["rev-parse", "HEAD:file"]);
+    git(&source, &["switch", "--detach"]);
+    let tagged = commit_file(&source, "tag-only", "value", "tag-only");
+    git(&source, &["tag", "old"]);
+    git(&source, &["switch", "main"]);
+    commit_file(&source, "file", "tiny", "small");
+    let mut limits = CloneLimits::parse("", "1", false).unwrap();
+    limits.all_tags = true;
+    for enabled in [true, false] {
+        git(
+            &source,
+            &[
+                "config",
+                "uploadpack.allowFilter",
+                if enabled { "true" } else { "false" },
+            ],
+        );
+        let dest = dir.path().join(if enabled { "partial" } else { "full" });
+        let result = clone_repository_with_options(
+            source.to_str().unwrap(),
+            &dest,
+            None,
+            None,
+            false,
+            limits,
+        );
+        if enabled {
+            let root = result.unwrap();
+            assert_eq!(git(&root, &["rev-parse", "refs/tags/old"]), tagged);
+            assert!(
+                git(
+                    &root,
+                    &["rev-list", "--objects", "--all", "--missing=print"]
+                )
+                .contains(&format!("?{blob}"))
+            );
+            assert_eq!(
+                git(&root, &["cat-file", "-s", &blob]),
+                data.len().to_string()
+            );
+            assert!(
+                !git(
+                    &root,
+                    &["rev-list", "--objects", "--all", "--missing=print"]
+                )
+                .contains(&format!("?{blob}"))
+            );
+        } else {
+            assert!(result.unwrap_err().contains("ignored"));
+            assert_eq!(
+                git(&dest, &["cat-file", "-s", &blob]),
+                data.len().to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_reflog_graph_and_paging_reach_old_revisions() {
+    use githalo::{
+        history,
+        workflows::{Page, Preview},
+    };
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "pages");
+    let mut child = git_cmd(&root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for i in 0..505 {
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter Tester <a@b.c> {} +0000\ndata 3\n{i:03}\n",
+            1700000000 + i
+        )
+        .unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let tip = git(&root, &["rev-parse", "HEAD"]);
+    let prev = git(&root, &["rev-parse", "HEAD^"]);
+    let mut child = git_cmd(&root)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for i in 0..502 {
+        writeln!(input, "update refs/heads/recover{i} {tip}").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    for page in [Page::Recovery, Page::Bisect] {
+        let first = Preview::load(target.clone(), page).unwrap();
+        assert_eq!(first.rows.len(), 500);
+        assert!(first.more);
+        let next = Preview::page_at(target.clone(), page, 500).unwrap();
+        assert!(!next.rows.is_empty());
+    }
+    let lost = commit_file(&root, "deleted", "file", "lost");
+    git(&root, &["reset", "--keep", &prev]);
+    let commits = history::recent_for_branch(&root, 10, Some(history::REFLOG_HISTORY)).unwrap();
+    assert!(commits.iter().any(|c| c.oid == lost));
 }

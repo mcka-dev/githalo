@@ -915,6 +915,9 @@ fn worktree_sync_conflicts_and_autostash_conflict_isolated_from_main() {
     .unwrap();
 
     // 1. Rebase 冲突：仅停留在 ai/conf，主工作树丝毫不受影响，且 metrics 精确检出进行中操作与冲突
+    git(&wt_root, &["config", "githalo.autostash", "true"]);
+    fs::write(wt_root.join("draft"), "draft").unwrap();
+    git(&wt_root, &["add", "draft"]);
     let rebase_outcome =
         repo_admin::execute_worktree_sync(&preview, WorktreeSyncStrategy::Rebase, false).unwrap();
     let WorktreeSyncOutcome::RebaseConflict { status, .. } = rebase_outcome else {
@@ -940,6 +943,15 @@ fn worktree_sync_conflicts_and_autostash_conflict_isolated_from_main() {
     assert!(metrics[&wt_root].local_changes.unwrap().has_conflicts);
 
     rebase_ops::abort_rebase(&status).unwrap();
+    let pending = githalo::stash::pending_saves(&wt_target).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].operation, "Worktree sync");
+    assert!(githalo::stash::restore_pending(&owner, &pending[0].oid).is_err());
+    githalo::stash::restore_pending(&wt_target, &pending[0].oid).unwrap();
+    assert_eq!(git(&wt_root, &["show", ":draft"]).trim(), "draft");
+    assert!(!main_root.join("draft").exists());
+    git(&wt_root, &["restore", "--staged", "--", "draft"]);
+    git(&wt_root, &["config", "githalo.autostash", "false"]);
     assert_eq!(repo_admin::detect_in_progress_op(&wt_root), None);
     assert_eq!(
         fs::read_to_string(wt_root.join("shared.txt")).unwrap(),

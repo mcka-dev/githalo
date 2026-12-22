@@ -23,6 +23,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
+serde_json = "1"
 sha2 = "0.10"
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 tempfile = "3"

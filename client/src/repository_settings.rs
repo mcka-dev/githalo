@@ -27,6 +27,7 @@ pub enum Key {
     CheckoutAutoStash,
     AutoStash,
     AutoStashUntracked,
+    AutoFixup,
 }
 use Key::*;
 
@@ -52,6 +53,7 @@ impl Key {
             CheckoutAutoStash => "githalo.checkoutautostash",
             AutoStash => "githalo.autostash",
             AutoStashUntracked => "githalo.autostashuntracked",
+            AutoFixup => "githalo.autofixup",
         }
     }
 
@@ -69,7 +71,7 @@ impl Key {
                     .iter()
                     .any(|(id, _)| *id == value),
                 Rebase | Prune | SignCommits | SignTags | CheckoutAutoStash | AutoStash
-                | AutoStashUntracked => {
+                | AutoStashUntracked | AutoFixup => {
                     matches!(value, "true" | "false")
                 }
                 FastForward => matches!(value, "only" | "true"),
@@ -111,6 +113,7 @@ const KEYS: &[Key] = &[
     CheckoutAutoStash,
     AutoStash,
     AutoStashUntracked,
+    AutoFixup,
 ];
 pub type Changes = BTreeMap<Key, String>;
 
@@ -143,6 +146,9 @@ impl Values {
             .then(|| values.enabled(AutoStashUntracked))
     }
 
+    pub(crate) fn auto_fixup(root: &Path) -> bool {
+        Self::read_keys(root, &[AutoFixup]).is_ok_and(|v| v.enabled(AutoFixup))
+    }
     pub(crate) fn checkout_auto_stash(root: &Path) -> bool {
         Self::read_keys(root, &[CheckoutAutoStash]).is_ok_and(|v| v.enabled(CheckoutAutoStash))
     }

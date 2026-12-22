@@ -535,6 +535,18 @@ fn pull_merge_and_rebase_strategies_handle_diverged_history_and_conflicts() {
     commit_file(&peer3, "shared.txt", "remote-conflict\n", "remote edit");
     git(&peer3, &["push", "origin", "main"]);
 
+    git(&local3, &["config", "githalo.autostash", "true"]);
+    fs::write(local3.join("draft"), "index").unwrap();
+    git(&local3, &["add", "draft"]);
+    fs::write(local3.join("draft"), "work").unwrap();
+    let recover = || {
+        let pending = githalo::stash::pending_saves(&target3).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].operation, "Pull");
+        githalo::stash::restore_pending(&target3, &pending[0].oid).unwrap();
+        assert_eq!(git(&local3, &["show", ":draft"]).trim(), "index");
+        assert_eq!(fs::read(local3.join("draft")).unwrap(), b"work");
+    };
     let preview3 = preview_pull(&target3).unwrap();
     let merge_conflict =
         run_remote_with_options(&preview3, PullStrategy::Merge, &PushOptions::default()).unwrap();
@@ -548,6 +560,7 @@ fn pull_merge_and_rebase_strategies_handle_diverged_history_and_conflicts() {
     let merge_state = merge_ops::read_state(&target3).unwrap().unwrap();
     assert!(!merge_state.conflicts().is_empty());
     merge_ops::abort_merge(&merge_state).unwrap();
+    recover();
     assert!(merge_ops::read_state(&target3).unwrap().is_none());
 
     let preview4 = preview_pull(&target3).unwrap();
@@ -563,6 +576,7 @@ fn pull_merge_and_rebase_strategies_handle_diverged_history_and_conflicts() {
     let rebase_state = rebase_ops::read_state(&target3).unwrap().unwrap();
     assert!(!rebase_state.conflicts().is_empty());
     rebase_ops::abort_rebase(&rebase_state).unwrap();
+    recover();
     assert!(rebase_ops::read_state(&target3).unwrap().is_none());
 }
 

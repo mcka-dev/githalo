@@ -91,6 +91,7 @@ pub struct CherryPickPreview {
     head: ChangesHead,
     commit: Commit,
     files: Vec<ChangedFile>,
+    groups: Vec<history::ParentChangesGroup>,
     already_on_head: bool,
 }
 
@@ -115,6 +116,15 @@ impl CherryPickPreview {
         &self.files
     }
 
+    pub fn files_for_parent(&self, parent: usize) -> &[ChangedFile] {
+        if !self.is_merge_commit() {
+            return self.files();
+        }
+        self.groups
+            .iter()
+            .find(|g| g.parent_index == parent)
+            .map_or(&[], |g| &g.files)
+    }
     pub fn is_merge_commit(&self) -> bool {
         self.commit.parents.len() > 1
     }
@@ -183,6 +193,11 @@ pub fn preview(target: &WorktreeTarget, commit_oid: &str) -> Result<CherryPickPr
         return Err(tr!(CHERRY_PICK_CANNOT_CHERRY_PICK_ONTO_BRANCH_NO_COMMITS).into());
     }
     let commit = checkout.commit_metadata(commit_oid)?;
+    let groups = if commit.parents.len() > 1 {
+        history::changed_files_to_parents(&target.root, &commit.oid)?
+    } else {
+        vec![]
+    };
     let files = history::changed_files(&target.root, &commit.oid)?;
     let already_on_head = checkout.is_ancestor(&commit.oid, "HEAD")?;
     checkout.verify_head(&head)?;
@@ -192,6 +207,7 @@ pub fn preview(target: &WorktreeTarget, commit_oid: &str) -> Result<CherryPickPr
         head,
         commit,
         files,
+        groups,
         already_on_head,
     })
 }
@@ -751,10 +767,8 @@ pub fn stage_selection(
         checked(cmd.arg(&preview.commit.oid), tr!(TOOLS_FAILED))?;
         return Ok(());
     }
-    if mainline.is_some()
-        || excluded.len() >= preview.files.len()
-        || excluded.last().is_some_and(|i| *i >= preview.files.len())
-    {
+    let files = preview.files_for_parent(mainline.unwrap_or(1));
+    if excluded.len() >= files.len() || excluded.last().is_some_and(|i| *i >= files.len()) {
         return Err(tr!(TOOLS_SELECTION).into());
     }
     let mut diff = checkout.command();
@@ -772,10 +786,12 @@ pub fn stage_selection(
         "--full-index",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        &preview.commit.oid,
-        "--",
     ]);
-    for (i, file) in preview.files.iter().enumerate() {
+    if let Some(n) = mainline {
+        diff.arg(&preview.commit.parents[n - 1]);
+    }
+    diff.args([&preview.commit.oid, "--"]);
+    for (i, file) in files.iter().enumerate() {
         if !excluded.contains(&i) {
             if file.status.starts_with('R')
                 && let Some(old) = &file.previous_path

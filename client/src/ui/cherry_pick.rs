@@ -1433,9 +1433,10 @@ impl DesktopView {
         let preview = state.preview.as_ref().filter(|preview| {
             current && preview.worktree() == &form.target && preview.commit().oid == form.oid
         });
-        let ready = preview
-            .is_some_and(|p| form.excluded.is_empty() || form.excluded.len() < p.files().len())
-            && self.daily_can_write();
+        let ready = preview.is_some_and(|p| {
+            form.excluded.is_empty()
+                || form.excluded.len() < p.files_for_parent(form.mainline).len()
+        }) && self.daily_can_write();
         let path = githalo::platform::display_path(&form.target.root)
             .display()
             .to_string();
@@ -1614,7 +1615,10 @@ impl DesktopView {
                                         if let Some(Overlay::Dialog(Dialog::CherryPick(form))) =
                                             &mut view.overlay
                                         {
-                                            form.mainline = num;
+                                            if form.mainline != num {
+                                                form.excluded.clear();
+                                                form.mainline = num;
+                                            }
                                             cx.notify();
                                         }
                                     },
@@ -1634,7 +1638,7 @@ impl DesktopView {
                             .text_color(rgb(theme().muted))
                             .child(tr_format!(
                                 CherryPickDialogChangedFiles,
-                                count = preview.files().len()
+                                count = preview.files_for_parent(form.mainline).len()
                             )),
                     )
                     .child(
@@ -1650,56 +1654,73 @@ impl DesktopView {
                             .flex()
                             .flex_col()
                             .gap(px(3.))
-                            .children(preview.files().iter().enumerate().map(|(i, file)| {
-                                let color = match file.status.as_bytes().first() {
-                                    Some(b'A') => theme().success,
-                                    Some(b'D') => theme().error,
-                                    Some(b'R' | b'C') => theme().warning,
-                                    _ => theme().link,
-                                };
-                                let label = file.previous_path.as_ref().map_or_else(
-                                    || file.path.display().to_string(),
-                                    |old| format!("{} → {}", old.display(), file.path.display()),
-                                );
-                                div()
-                                    .id(("pick-file", i))
-                                    .when(!preview.is_merge_commit(), |row| {
-                                        row.cursor_pointer()
-                                            .child(check_indicator(!form.excluded.contains(&i)))
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                if let Some(Overlay::Dialog(Dialog::CherryPick(
-                                                    form,
-                                                ))) = &mut view.overlay
-                                                {
-                                                    if !form.excluded.remove(&i) {
-                                                        form.excluded.insert(i);
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .text_size(px(11.5))
-                                    .child(
+                            .children(
+                                preview
+                                    .files_for_parent(form.mainline)
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, file)| {
+                                        let color = match file.status.as_bytes().first() {
+                                            Some(b'A') => theme().success,
+                                            Some(b'D') => theme().error,
+                                            Some(b'R' | b'C') => theme().warning,
+                                            _ => theme().link,
+                                        };
+                                        let label = file.previous_path.as_ref().map_or_else(
+                                            || file.path.display().to_string(),
+                                            |old| {
+                                                format!(
+                                                    "{} → {}",
+                                                    old.display(),
+                                                    file.path.display()
+                                                )
+                                            },
+                                        );
                                         div()
-                                            .w(px(20.))
-                                            .flex_shrink_0()
-                                            .text_color(rgb(color))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(file.status.clone()),
+                                            .id(("pick-file", i))
+                                            .map(|row| {
+                                                row.cursor_pointer()
+                                                    .child(check_indicator(
+                                                        !form.excluded.contains(&i),
+                                                    ))
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        if let Some(Overlay::Dialog(
+                                                            Dialog::CherryPick(form),
+                                                        )) = &mut view.overlay
+                                                        {
+                                                            if !form.excluded.remove(&i) {
+                                                                form.excluded.insert(i);
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .text_size(px(11.5))
+                                            .child(
+                                                div()
+                                                    .w(px(20.))
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(color))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(file.status.clone()),
+                                            )
+                                            .child(elide(label).flex_1())
+                                    }),
+                            )
+                            .when(
+                                preview.files_for_parent(form.mainline).is_empty(),
+                                |box_div| {
+                                    box_div.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme().subtle))
+                                            .child(tr!(CHERRY_PICK_DIALOG_NO_FILES_CHANGED_COMMIT)),
                                     )
-                                    .child(elide(label).flex_1())
-                            }))
-                            .when(preview.files().is_empty(), |box_div| {
-                                box_div.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(theme().subtle))
-                                        .child(tr!(CHERRY_PICK_DIALOG_NO_FILES_CHANGED_COMMIT)),
-                                )
-                            })
+                                },
+                            )
                             .keyboard_scroll(),
                     ),
             )

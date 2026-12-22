@@ -44,6 +44,8 @@ pub enum Operation {
 
 #[derive(Clone, Debug)]
 pub struct Preview {
+    pub offset: usize,
+    pub more: bool,
     pub target: WorktreeTarget,
     pub page: Page,
     pub head: String,
@@ -80,8 +82,14 @@ impl Preview {
     }
 
     pub fn load(target: WorktreeTarget, page: Page) -> Result<Self, String> {
+        Self::page_at(target, page, 0)
+    }
+    pub fn page_at(target: WorktreeTarget, page: Page, offset: usize) -> Result<Self, String> {
+        let skip = format!("--skip={offset}");
         let identity = git::worktree_identity(&target.root)?;
         let mut state = Self {
+            offset,
+            more: false,
             identity,
             target,
             page,
@@ -109,7 +117,8 @@ impl Preview {
                         "reflog",
                         "show",
                         "--all",
-                        "--max-count=500",
+                        "--max-count=501",
+                        &skip,
                         "--format=%H %gd · %gs",
                     ],
                 )?
@@ -147,7 +156,8 @@ impl Preview {
                     &mut state.command(),
                     &[
                         "log",
-                        "-500",
+                        "-501",
+                        &skip,
                         "--format=%H %an · %s",
                         if state.active {
                             "refs/bisect/bad"
@@ -166,6 +176,8 @@ impl Preview {
                 is_oid(oid.as_bytes()).then(|| (oid.into(), text.into()))
             })
             .collect();
+        state.more = state.rows.len() > 500;
+        state.rows.truncate(500);
         Ok(state)
     }
 
@@ -216,7 +228,15 @@ impl Preview {
                     Operation::Start(oid) if !self.active && selected(&oid) && oid != self.head => {
                         read(&mut cmd, &["bisect", "start", &self.head, &oid, "--"])?
                     }
-                    Operation::Try(oid) if self.active && selected(&oid) => {
+                    Operation::Try(oid)
+                        if self.active
+                            && (selected(&oid)
+                                || self
+                                    .found
+                                    .as_ref()
+                                    .and_then(|s| s.split_whitespace().next())
+                                    == Some(&oid.as_str())) =>
+                    {
                         read(&mut cmd, &["checkout", "--detach", &oid])?
                     }
                     Operation::Good if self.active => read(&mut cmd, &["bisect", "good"])?,
