@@ -65,6 +65,10 @@ pub struct Commit {
 }
 
 impl Commit {
+    pub fn allows_commit_commands(&self, allow_stash_commands: bool) -> bool {
+        self.stash.is_none() || allow_stash_commands
+    }
+
     /// Consume the fields following the object ID in COMMIT_LOG_FORMAT.
     pub(crate) fn from_log_fields<'a>(
         oid: String,

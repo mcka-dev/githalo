@@ -1628,6 +1628,18 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_revision_comparison(from_oid, to_oid, (from_label, to_label), None, window, cx);
+    }
+
+    pub(super) fn open_revision_comparison(
+        &mut self,
+        from_oid: String,
+        to_oid: String,
+        (from_label, to_label): (Option<String>, Option<String>),
+        stash: Option<Box<githalo::stash::StashEntry>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
@@ -1648,6 +1660,7 @@ impl DesktopView {
         );
         self.dispatch_repo_op(
             RepoOpAction::LoadCompareRevisions {
+                stash,
                 target,
                 from_oid,
                 to_oid,
@@ -2835,7 +2848,7 @@ impl DesktopView {
             RepoOpAction::LoadCompareDiff {
                 target,
                 from_oid,
-                to_oid: cmp.to_oid.clone(),
+                to_oid: cmp.diff_oid().to_owned(),
                 file,
             }
         };
@@ -2978,7 +2991,7 @@ impl DesktopView {
                     let (after, generation) = if data.to_working_tree {
                         (Version::Worktree, state.comparison_request())
                     } else {
-                        (Version::Commit(data.to_oid.clone()), 0)
+                        (Version::Commit(data.diff_oid().to_owned()), 0)
                     };
                     Request::between(
                         &data.target,
@@ -3107,7 +3120,9 @@ impl DesktopView {
         let selected_compare_file = data.and_then(|d| d.selected_file.clone());
         let fs_target = dialog.target.clone();
         let fs_from = dialog.from_oid.clone();
-        let fs_to = dialog.to_oid.clone();
+        let fs_to = data
+            .map(|d| d.diff_oid().to_owned())
+            .unwrap_or_else(|| dialog.to_oid.clone());
         let fs_from_label = from_short.clone();
         let fs_to_label = to_short.clone();
 
@@ -7312,6 +7327,19 @@ impl DesktopView {
                             cx.listener(|v, _, _, cx| {
                                 v.prioritize_changed_children = !v.prioritize_changed_children;
                                 v.sidebar_order_changed(cx);
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "settings-stash-commands",
+                            tr!(SETTINGS_STASH_COMMANDS),
+                            tr!(SETTINGS_STASH_COMMANDS_DESC),
+                            None,
+                            self.allow_stash_commands,
+                            true,
+                            cx.listener(|v, _, _, cx| {
+                                v.allow_stash_commands = !v.allow_stash_commands;
+                                v.save_preferences();
+                                cx.notify();
                             }),
                         ))
                         .child(settings_toggle_row(

@@ -196,6 +196,7 @@ fn save_and_apply_preserve_the_selected_index_and_untracked_contents() {
         message: "缓存说明\n包含两行".into(),
         include_untracked: true,
         keep_index: false,
+        keep_working_tree: false,
     };
     let saved = save_stash(&f.snapshot(), &options).unwrap();
     let list = f.snapshot();
@@ -826,48 +827,187 @@ fn a_lock_appearing_during_branch_restore_leaves_the_restored_changes_and_both_e
 }
 
 #[test]
-fn a_reftable_with_multiple_entries_can_apply_and_only_deletes_a_verified_singleton() {
+fn reftable_stash_edits_preserve_unselected_entries_and_reject_stale_requests() {
+    use githalo::stash::rename_stash;
     let Some(f) = Fixture::clone(Some("reftable")) else {
         return;
     };
-    f.write("README.md", b"older reftable snapshot\n");
+    f.write("README.md", "old\n");
+    let old = f.save("old");
+    f.write("README.md", "middle\n");
+    let middle = f.save("middle");
+    f.write("README.md", "new\n");
+    let new = f.save("new");
+    let list = f.snapshot();
+    let selected = &list.entries()[1];
+    let refs = f.git(&["show-ref"]);
+    let lock = f.target.root.join(".git/reftable/tables.list.lock");
+    fs::write(&lock, "busy").unwrap();
+    assert!(rename_stash(&list, selected, "blocked").is_err());
+    assert!(drop_stash(&list, selected).is_err());
+    assert_eq!(f.snapshot(), list);
+    fs::remove_file(lock).unwrap();
+    rename_stash(&list, selected, "Снимок").unwrap();
+    assert_eq!(f.git(&["show-ref"]), refs);
+    let renamed = f.snapshot();
+    assert_eq!(renamed.entries()[1].message, "Снимок");
+    assert_eq!(renamed.entries()[0], list.entries()[0]);
+    assert_eq!(renamed.entries()[2], list.entries()[2]);
+    assert!(drop_stash(&list, selected).is_err());
+    assert_eq!(f.stack(), [new.clone(), middle, old.clone()]);
+    drop_stash(&renamed, &renamed.entries()[1]).unwrap();
+    assert_eq!(f.stack(), [new.clone(), old.clone()]);
+    drop_stash(&list, &list.entries()[0]).unwrap();
+    assert_eq!(f.stack(), [old]);
+    rename_stash(&list, &list.entries()[2], "last").unwrap();
+    let last = f.snapshot();
+    assert_eq!(last.entries()[0].message, "last");
+    f.git(&["fsck", "--no-dangling"]);
+    drop_stash(&last, &last.entries()[0]).unwrap();
+    assert!(f.stack().is_empty());
+}
+
+#[test]
+fn reftable_stash_apply_pop_and_branch_use_the_selected_entry() {
+    let Some(f) = Fixture::clone(Some("reftable")) else {
+        return;
+    };
+    f.write("README.md", "older\n");
     let older = f.save("older");
-    f.write("README.md", b"newer reftable snapshot\n");
+    f.write("README.md", "newer\n");
     let newer = f.save("newer");
     let list = f.snapshot();
     let selected = &list.entries()[1];
-    assert!(
-        drop_stash(&list, selected)
-            .unwrap_err()
-            .contains("reftable")
-    );
-    for mode in [
-        StashRestoreMode::Pop {
+    restore_stash(
+        &list,
+        selected,
+        &StashRestoreMode::Apply {
             restore_index: true,
         },
-        StashRestoreMode::Branch {
-            name: "unsupported-branch".into(),
+    )
+    .unwrap();
+    assert_eq!(f.stack(), [newer.clone(), older]);
+    f.git(&["restore", "README.md"]);
+    restore_stash(
+        &list,
+        selected,
+        &StashRestoreMode::Pop {
+            restore_index: true,
         },
-    ] {
-        let error = restore_stash(&list, selected, &mode).unwrap_err();
-        assert!(error.contains("Choose Apply to keep the entry"));
-        assert_eq!(f.git(&["status", "--porcelain"]), "");
-        assert_eq!(f.git(&["symbolic-ref", "HEAD"]), "refs/heads/base\n");
+    )
+    .unwrap();
+    assert_eq!(f.read("README.md"), b"older\n");
+    assert_eq!(f.stack(), [newer.clone()]);
+    let saved = f.save("restored");
+    let list = f.snapshot();
+    restore_stash(
+        &list,
+        &list.entries()[1],
+        &StashRestoreMode::Branch {
+            name: "from-stash".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(f.git(&["branch", "--show-current"]), "from-stash\n");
+    assert_eq!(f.read("README.md"), b"newer\n");
+    assert_eq!(f.stack(), [saved]);
+}
+
+#[test]
+fn shared_auto_stash_restores_both_layers_after_merge_and_rebase() {
+    use githalo::{merge_ops, rebase_ops};
+    for merge in [false, true] {
+        let f = Fixture::new();
+        f.git(&["branch", "next", UPSTREAM]);
+        f.write("README.md", "old stash\n");
+        let old = f.save("older");
+        f.write("local", "index\n");
+        f.git(&["add", "local"]);
+        f.write("local", "working\n");
+        f.write("new", "untracked\n");
+        f.git(&["config", "githalo.autostash", "true"]);
+        f.git(&["config", "githalo.autostashuntracked", "true"]);
+        let source = OsStr::new("refs/heads/next");
+        if merge {
+            let p = merge_ops::preview(&f.target, source).unwrap();
+            merge_ops::execute(&p, merge_ops::MergeMode::FastForwardOnly).unwrap();
+        } else {
+            let p = rebase_ops::preview_rebase(&f.target, source).unwrap();
+            rebase_ops::execute_rebase(&p, false).unwrap();
+        }
+        assert_eq!(f.git(&["rev-parse", "HEAD"]).trim(), UPSTREAM);
+        assert_eq!(f.git(&["show", ":local"]), "index\n");
+        assert_eq!(f.read("local"), b"working\n");
+        assert_eq!(f.read("new"), b"untracked\n");
+        assert_eq!(f.stack(), [old]);
     }
-    let apply = StashRestoreMode::Apply {
-        restore_index: true,
-    };
-    assert_eq!(
-        restore_stash(&list, selected, &apply).unwrap(),
-        StashRestoreOutcome::Applied
-    );
-    assert_eq!(f.stack(), [newer, older.clone()]);
-    assert_eq!(f.read("README.md"), b"older reftable snapshot\n");
-    f.git(&["stash", "drop", "--quiet", "stash@{0}"]);
-    assert_eq!(f.stack(), [older]);
-    drop_stash(&list, selected).unwrap();
+}
+
+#[test]
+fn shared_auto_stash_preserves_untracked_collision_and_restores_after_failed_merge() {
+    use githalo::merge_ops::{MergeMode, execute, preview};
+    let f = Fixture::new();
+    f.git(&["switch", "-c", "next"]);
+    f.write("new", "incoming\n");
+    f.git(&["add", "new"]);
+    f.git(&["commit", "-m", "add new"]);
+    f.git(&["switch", "base"]);
+    f.git(&["config", "githalo.autostash", "true"]);
+    f.write("README.md", "working\n");
+    f.write("new", "local\n");
+    let p = preview(&f.target, OsStr::new("refs/heads/next")).unwrap();
+    assert!(execute(&p, MergeMode::FastForwardOnly).is_err());
+    assert_eq!(f.git(&["rev-parse", "HEAD"]).trim(), BASE);
+    assert_eq!(f.read("new"), b"local\n");
+    assert_eq!(f.read("README.md"), b"working\n");
     assert!(f.stack().is_empty());
-    assert_eq!(f.read("README.md"), b"older reftable snapshot\n");
+    f.git(&["config", "githalo.autostashuntracked", "true"]);
+    let error = execute(&p, MergeMode::FastForwardOnly).unwrap_err();
+    assert_eq!(f.read("new"), b"incoming\n");
+    assert_eq!(f.git(&["show", "refs/stash^3:new"]), "local\n");
+    assert_eq!(f.git(&["show", "refs/stash:README.md"]), "working\n");
+    assert!(error.contains(&f.stack()[0]));
+}
+
+#[test]
+fn stash_copy_preserves_index_worktree_and_compares_untracked_files() {
+    let f = Fixture::new();
+    let mut options = StashSaveOptions {
+        keep_working_tree: true,
+        ..Default::default()
+    };
+    f.write("nested/new file.txt", "untracked\n");
+    assert_eq!(
+        save_stash(&f.snapshot(), &options).unwrap(),
+        StashSaveOutcome::NoChanges
+    );
+    f.write("README.md", "staged\n");
+    f.git(&["add", "README.md"]);
+    f.write("README.md", "working\n");
+    let original = f.read(".git/index");
+    options.include_untracked = true;
+    save_stash(&f.snapshot(), &options).unwrap();
+    let list = f.snapshot();
+    let entry = &list.entries()[0];
+    assert_eq!(f.git(&["show", "stash@{0}^2:README.md"]), "staged\n");
+    assert_eq!(f.git(&["show", "stash@{0}:README.md"]), "working\n");
+    assert_eq!(
+        f.git(&["show", "stash@{0}^3:nested/new file.txt"]),
+        "untracked\n"
+    );
+    let tree = githalo::stash::comparison_tree(&f.target, entry).unwrap();
+    for oid in [BASE, UPSTREAM] {
+        let changes = githalo::history::compare_revisions(&f.target.root, oid, &tree).unwrap();
+        let change = changes
+            .iter()
+            .find(|f| f.path == Path::new("nested/new file.txt"))
+            .unwrap();
+        let diff = githalo::history::compare_file_diff(&f.target.root, oid, &tree, change).unwrap();
+        assert!(diff.contains("+untracked"), "{diff}");
+    }
+    assert_eq!(f.read(".git/index"), original);
+    assert_eq!(f.read("README.md"), b"working\n");
+    assert_eq!(f.read("nested/new file.txt"), b"untracked\n");
 }
 
 #[cfg(unix)]

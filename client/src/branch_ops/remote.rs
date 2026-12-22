@@ -918,11 +918,26 @@ fn integrate_pull(
         )
         .map(PullIntegration::Updated);
     }
-    match strategy {
-        PullStrategy::FastForwardOnly => fast_forward(preview, oid).map(PullIntegration::Updated),
-        PullStrategy::Merge => integrate_pull_merge(preview, oid),
-        PullStrategy::Rebase => integrate_pull_rebase(preview, oid),
-    }
+    use crate::stash::auto::{self, Finish};
+    auto::run(
+        preview.worktree(),
+        None,
+        || {
+            preview.state.verify()?;
+            crate::merge_ops::ensure_idle(preview.worktree())
+        },
+        || match strategy {
+            PullStrategy::FastForwardOnly => {
+                fast_forward(preview, oid).map(PullIntegration::Updated)
+            }
+            PullStrategy::Merge => integrate_pull_merge(preview, oid),
+            PullStrategy::Rebase => integrate_pull_rebase(preview, oid),
+        },
+        |outcome| match outcome {
+            PullIntegration::Updated(oid) => Finish::Updated(oid),
+            PullIntegration::Conflict => Finish::Stopped,
+        },
+    )
 }
 
 pub(super) fn fast_forward_non_current(

@@ -230,8 +230,9 @@ impl DesktopView {
         }
         items.push(menu_rule());
         let is_head = super::branches::GraphBranch::allows_undo(branch, &commit.refs);
+        let allow_commands = commit.allows_commit_commands(self.allow_stash_commands);
         let can_undo = can_pick && is_head && !commit.parents.is_empty();
-        if can_pick && commit.stash.is_none() {
+        if can_pick && allow_commands {
             let pick_oid = commit.oid.clone();
             items.push(menu_item(
                 "context-cherry-pick",
@@ -294,7 +295,7 @@ impl DesktopView {
                     },
                 ));
             }
-        } else if commit.stash.is_none() {
+        } else if allow_commands {
             let reason = if self.has_ongoing_operation() {
                 tr!(CHERRY_PICK_DIALOG_BUSY)
             } else {
@@ -313,10 +314,10 @@ impl DesktopView {
                     .into_any_element(),
             );
         }
-        if commit.stash.is_none() {
+        if allow_commands {
             items.push(menu_rule());
         }
-        if self.daily_can_write() && branch.is_none() && commit.stash.is_none() {
+        if self.daily_can_write() && branch.is_none() && allow_commands {
             let push_oid = commit.oid.clone();
             let push_subject = commit.subject.clone();
             items.push(menu_item(
@@ -330,7 +331,7 @@ impl DesktopView {
                 },
             ));
         }
-        if self.daily_can_write() && commit.stash.is_none() {
+        if self.daily_can_write() && allow_commands {
             let branch_oid = commit.oid.clone();
             let branch_subject = commit.subject.clone();
             items.push(menu_item(
@@ -578,8 +579,10 @@ impl DesktopView {
             ));
             items.push(menu_rule());
         }
-        let contains_stash = selected.iter().any(|c| c.stash.is_some());
-        if can_pick && !contains_stash {
+        let allow_commands = selected
+            .iter()
+            .all(|c| c.allows_commit_commands(self.allow_stash_commands));
+        if can_pick && allow_commands {
             let pick_oids: Vec<String> = selected.iter().map(|c| c.oid.clone()).collect();
             items.push(menu_item(
                 "multi-context-cherry-pick",
@@ -605,7 +608,7 @@ impl DesktopView {
                     view.open_batch_revert_dialog(revert_oids.clone(), window, cx);
                 },
             ));
-        } else if !contains_stash {
+        } else if allow_commands {
             let reason = if self.has_ongoing_operation() {
                 tr!(CHERRY_PICK_DIALOG_BUSY)
             } else {
@@ -624,7 +627,7 @@ impl DesktopView {
                     .into_any_element(),
             );
         }
-        if !contains_stash {
+        if allow_commands {
             items.push(menu_rule());
         }
         let all_oids = selected

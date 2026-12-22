@@ -877,22 +877,44 @@ pub fn execute_worktree_sync(
         .as_deref()
         .ok_or(tr!(REPO_CANNOT_SYNC_BASE_BRANCH_BECAUSE_WORKTREE_HAS))?;
 
+    if strategy == WorktreeSyncStrategy::FastForward && preview.ahead_count > 0 {
+        return Err(tr!(REPO_LOCAL_COMMITS_PREVENT_FAST_FORWARD_CHOOSE_REBASE).into());
+    }
+    use crate::stash::auto::{self, Finish};
+    auto::run(
+        &preview.worktree,
+        None,
+        || {
+            checkout.verify_head(&preview.head)?;
+            checkout.ensure_idle()
+        },
+        || integrate_worktree(&checkout, preview, strategy, autostash, old_head_oid),
+        |outcome| match outcome {
+            WorktreeSyncOutcome::AlreadyUpToDate => Finish::Unchanged,
+            WorktreeSyncOutcome::FastForwarded { new_head_oid }
+            | WorktreeSyncOutcome::Rebased { new_head_oid }
+            | WorktreeSyncOutcome::Merged { new_head_oid } => Finish::Updated(new_head_oid),
+            WorktreeSyncOutcome::MergeConflict { .. }
+            | WorktreeSyncOutcome::RebaseConflict { .. }
+            | WorktreeSyncOutcome::AutostashConflict { .. } => Finish::Stopped,
+        },
+    )
+}
+
+fn integrate_worktree(
+    checkout: &Checkout,
+    preview: &WorktreeSyncPreview,
+    strategy: WorktreeSyncStrategy,
+    autostash: bool,
+    old_head_oid: &str,
+) -> Result<WorktreeSyncOutcome, String> {
     match strategy {
         WorktreeSyncStrategy::FastForward => {
-            if preview.ahead_count > 0 {
-                return Err(tr!(REPO_LOCAL_COMMITS_PREVENT_FAST_FORWARD_CHOOSE_REBASE).into());
-            }
             if autostash && preview.local_changes.files > 0 {
                 let mut cmd = checkout.write_command();
                 cmd.args(["rebase", "--autostash", &preview.base.oid]);
                 let output = run(&mut cmd)?;
-                return finish_sync_rebase(
-                    &checkout,
-                    &preview.worktree,
-                    old_head_oid,
-                    true,
-                    output,
-                );
+                return finish_sync_rebase(checkout, &preview.worktree, old_head_oid, true, output);
             }
             let mut cmd = checkout.write_command();
             cmd.args(["merge", "--ff-only"]);
@@ -926,7 +948,7 @@ pub fn execute_worktree_sync(
             }
             cmd.arg(&preview.base.oid);
             let output = run(&mut cmd)?;
-            finish_sync_rebase(&checkout, &preview.worktree, old_head_oid, false, output)
+            finish_sync_rebase(checkout, &preview.worktree, old_head_oid, false, output)
         }
         WorktreeSyncStrategy::Merge => {
             let mut cmd = checkout.write_command();

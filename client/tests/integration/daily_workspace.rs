@@ -165,6 +165,11 @@ impl Case {
     }
 
     fn checkout_branch(&mut self, id: WorktreeId, branch: &str) {
+        self.try_checkout_branch(id, branch);
+        assert!(self.ws.daily.error.is_none(), "{:?}", self.ws.daily.error);
+    }
+
+    fn try_checkout_branch(&mut self, id: WorktreeId, branch: &str) {
         self.action(DailyAction::LoadBranches);
         self.wait(|w| !w.daily.branches_loading && w.daily.branches.is_some());
         self.action(DailyAction::SwitchBranch {
@@ -172,7 +177,6 @@ impl Case {
             reference: format!("refs/heads/{branch}").into(),
         });
         self.wait(|w| !w.writing(id));
-        assert!(self.ws.daily.error.is_none(), "{:?}", self.ws.daily.error);
     }
 
     fn resolve_checkout(&mut self, id: WorktreeId, choice: CheckoutChoice) {
@@ -681,13 +685,7 @@ fn checkout_auto_stash_keeps_the_stash_on_restore_conflict() {
         .save([(Key::CheckoutAutoStash, "true".into())].into(), false)
         .unwrap();
     fs::write(path.join("новый файл.txt"), "conflicting\n").unwrap();
-    c.action(DailyAction::LoadBranches);
-    c.wait(|w| !w.daily.branches_loading && w.daily.branches.is_some());
-    c.action(DailyAction::SwitchBranch {
-        snapshot: c.ws.daily.branches.clone().unwrap(),
-        reference: "refs/heads/other".into(),
-    });
-    c.wait(|w| !w.writing(id));
+    c.try_checkout_branch(id, "other");
     assert!(c.ws.daily.checkout.is_none());
     assert_eq!(git(&path, &["branch", "--show-current"]), "other");
     let saved = git(&path, &["rev-parse", "refs/stash"]);
@@ -1206,6 +1204,33 @@ fn checkout_staged_collision_keeps_both_layers_and_allows_apply_without_index() 
     assert_eq!(git(&root, &["show", &format!(":3:{name}")]), "working edit");
     assert_eq!(git(&root, &["rev-parse", "refs/stash"]), saved);
     assert!(c.ws.daily.changes_summary.has_conflicts);
+}
+
+#[test]
+fn shared_auto_stash_checkout_respects_untracked_opt_in() {
+    for include in [false, true] {
+        let mut c = Case::new();
+        let (id, path) = c.checkout_case(true);
+        git(&path, &["config", "githalo.autostash", "true"]);
+        git(
+            &path,
+            &[
+                "config",
+                "githalo.autostashuntracked",
+                if include { "true" } else { "false" },
+            ],
+        );
+        c.try_checkout_branch(id, "other");
+        if include {
+            assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+            assert!(c.ws.daily.error.is_some());
+            assert!(git(&path, &["show", "refs/stash^3:новый файл.txt"]).ends_with("local"));
+        } else {
+            assert!(c.ws.daily.checkout.is_some());
+            assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+            assert!(git(&path, &["stash", "list"]).is_empty());
+        }
+    }
 }
 
 #[test]

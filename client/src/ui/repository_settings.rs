@@ -19,7 +19,7 @@ impl Tab {
     fn keys(self) -> &'static [Key] {
         match self {
             Self::User => &[Name, Email, Encoding],
-            Self::Checkout => &[CheckoutAutoStash],
+            Self::Checkout => &[AutoStash, AutoStashUntracked, CheckoutAutoStash],
             Self::Pull => &[Rebase, FastForward, Prune, FetchModules, UpdateModules],
             Self::Push => &[PushModules],
             Self::Signing => &[Format, Program, SigningKey, SignCommits, SignTags],
@@ -248,8 +248,23 @@ impl Form {
                 }
                 Tab::Checkout => body
                     .child(self.check(
+                        "repo-auto-stash",
+                        tr!(REPO_AUTO_STASH),
+                        Some(AutoStash),
+                        false,
+                        cx,
+                    ))
+                    .child(self.check(
+                        "repo-auto-stash-untracked",
+                        tr!(REPO_AUTO_STASH_UNTRACKED),
+                        Some(AutoStashUntracked),
+                        false,
+                        cx,
+                    ))
+                    .child(note(tr!(REPO_AUTO_STASH_HINT)))
+                    .child(self.check(
                         "repo-checkout-auto-stash",
-                        tr!(CHECKOUT_AUTO_STASH),
+                        tr!(REPO_CHECKOUT_ONLY),
                         Some(CheckoutAutoStash),
                         false,
                         cx,

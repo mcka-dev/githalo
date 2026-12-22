@@ -218,6 +218,33 @@ fn switching_and_fast_forward_leave_colliding_changes_intact() {
 }
 
 #[test]
+fn shared_auto_stash_pull_restores_index_and_working_tree() {
+    let f = Fixture::new();
+    f.command(&["config", "core.autocrlf", "false"]);
+    git(command(&f.remote).args(["update-ref", "refs/heads/base", UPSTREAM]));
+    f.command(&["config", "githalo.autostash", "true"]);
+    f.command(&["config", "githalo.autostashuntracked", "true"]);
+    fs::write(f.repo.join("local"), "staged\n").unwrap();
+    f.command(&["add", "local"]);
+    fs::write(f.repo.join("local"), "working\n").unwrap();
+    fs::write(f.repo.join("extra"), "untracked\n").unwrap();
+    let preview = preview_pull(&f.target()).unwrap();
+    assert!(
+        matches!(run_remote(&preview).unwrap(), RemoteOutcome::Pulled {head_oid,..} if head_oid == UPSTREAM)
+    );
+    assert_eq!(f.command(&["show", ":local"]).trim(), "staged");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("local")).unwrap(),
+        "working\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("extra")).unwrap(),
+        "untracked\n"
+    );
+    assert!(f.command(&["stash", "list"]).is_empty());
+}
+
+#[test]
 fn pull_fast_forwards_the_exact_upstream_and_leaves_other_refs_and_fetch_head_alone() {
     let fixture = Fixture::new();
     git(command(&fixture.remote).args(["update-ref", "refs/heads/releases/stable", UPSTREAM]));

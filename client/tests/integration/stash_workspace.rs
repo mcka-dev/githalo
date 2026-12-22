@@ -605,6 +605,49 @@ fn restore_preserves_ignored_files_at_the_saved_path_or_in_its_way() {
 }
 
 #[test]
+fn stash_revision_comparison_uses_the_combined_tree_for_file_and_diff_requests() {
+    use githalo::workspace::RepoOpAction;
+    let mut case = Harness::new();
+    let (id, root) = case.clone_worktree("combined");
+    fs::write(root.join("new.txt"), "new stash content\n").unwrap();
+    git(&root, &["stash", "push", "-u"]);
+    case.select_stashes(id);
+    let snapshot = case.snapshot();
+    let entry = snapshot.entries()[0].clone();
+    let target = snapshot.worktree().clone();
+    let from_oid = snapshot.head_oid().unwrap().to_owned();
+    case.workspace.dispatch(Action::RepoOp(Box::new(
+        RepoOpAction::LoadCompareRevisions {
+            target: target.clone(),
+            from_oid: from_oid.clone(),
+            to_oid: entry.oid.clone(),
+            stash: Some(Box::new(entry.clone())),
+        },
+    )));
+    case.wait("combined stash files", |ws| !ws.repo_ops.compare_loading);
+    let comparison = case.workspace.repo_ops.compare.as_ref().unwrap();
+    assert_eq!(comparison.to_oid, entry.oid);
+    assert_ne!(comparison.diff_oid(), entry.oid);
+    assert_eq!(comparison.files.len(), 1);
+    let file = comparison.files[0].clone();
+    assert_eq!(file.path, Path::new("new.txt"));
+    let to_oid = comparison.diff_oid().to_owned();
+    case.workspace
+        .dispatch(Action::RepoOp(Box::new(RepoOpAction::LoadCompareDiff {
+            target,
+            from_oid,
+            to_oid,
+            file,
+        })));
+    case.wait("combined stash patch", |ws| {
+        !ws.repo_ops.compare_diff_loading
+    });
+    let data = case.workspace.repo_ops.compare.as_ref().unwrap();
+    assert!(data.diff.as_deref().unwrap().contains("+new stash content"));
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn workspace_saves_previews_and_applies_all_stash_layers_with_the_index() {
     let mut case = Harness::new();
     let (id, root) = case.clone_worktree("工作树 A");
@@ -626,6 +669,7 @@ fn workspace_saves_previews_and_applies_all_stash_layers_with_the_index() {
                 message: "workspace round trip".into(),
                 include_untracked: true,
                 keep_index: false,
+                keep_working_tree: false,
             },
         },
     );

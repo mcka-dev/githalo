@@ -38,7 +38,11 @@ pub(super) fn remove(
     if entries.len() == 1 {
         return remove_last(identity, head, entry, files);
     }
-    edit_log(identity, head, entry, LogEdit::Remove)
+    if files {
+        edit_log(identity, head, entry, LogEdit::Remove)
+    } else {
+        edit_reftable(identity, head, entry, LogEdit::Remove)
+    }
 }
 
 enum LogEdit<'a> {
@@ -53,7 +57,7 @@ pub(super) fn rename(
     message: &str,
 ) -> Result<(), String> {
     if !preflight(identity, &read_entries(identity)?)? {
-        return Err(tr!(STASH_RENAME_UNSUPPORTED).into());
+        return edit_reftable(identity, head, entry, LogEdit::Rename(message));
     }
     edit_log(identity, head, entry, LogEdit::Rename(message))
 }
@@ -70,7 +74,12 @@ pub(super) fn preflight(
     )?;
     let format = line_content(&format)?;
     let files = matches!(format, b"files" | b"--show-ref-format");
-    if !files && entries.len() > 1 {
+    if format == b"reftable" {
+        let list = identity.common_dir.join("reftable/tables.list");
+        verify_parent(&list)?;
+        verify_unlocked(&list)?;
+        regular_permissions(&list)?.ok_or(STALE_LOG.get())?;
+    } else if !files {
         let format = String::from_utf8_lossy(format);
         return Err(tr_format!(
             StashRemovalCannotSafelyRemoveSingleStashReferenceFormat,
@@ -253,6 +262,179 @@ fn edit_log(
             ));
         }
         return Err(error);
+    }
+    Ok(())
+}
+
+// Git has no compare-and-swap operation on an individual reflog entry. Let Git
+// edit an isolated stack, then publish its manifest under Git's stack lock.
+// Readers see either the original or the completely verified replacement.
+fn edit_reftable(
+    identity: &Arc<CheckoutIdentity>,
+    head: &ChangesHead,
+    selected: &StashEntry,
+    edit: LogEdit<'_>,
+) -> Result<(), String> {
+    let dir = identity.common_dir.join("reftable");
+    let list = dir.join("tables.list");
+    let _lock = GitLock::acquire(&list)?;
+    let permissions = regular_permissions(&list)?.ok_or(STALE_LOG.get())?;
+    let original = fs::read_to_string(&list).map_err(io_error)?;
+    let mut expected = read_entries(identity)?;
+    let index = find_entry(&expected, selected)?.index;
+    ensure_direct_stash(identity)?;
+    verify_tip(identity, &expected[0])?;
+    identity.verify_head(head)?;
+    let tmp = tempfile::tempdir_in(&identity.common_dir).map_err(io_error)?;
+    let shadow = tmp.path().join("reftable");
+    let command = || {
+        let mut cmd = crate::git::common_dir_command(&identity.worktree.root, tmp.path());
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "reftable.autoCompactionFactor=0",
+        ])
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+        cmd
+    };
+    let hash = if selected.oid.len() == 64 {
+        "sha256"
+    } else {
+        "sha1"
+    };
+    checked(
+        command().args([
+            "init",
+            "--bare",
+            "--template=",
+            "--ref-format=reftable",
+            &format!("--object-format={hash}"),
+        ]),
+        STALE_LOG.get(),
+    )?;
+    fs::create_dir_all(tmp.path().join("objects/info")).map_err(io_error)?;
+    fs::write(
+        tmp.path().join("objects/info/alternates"),
+        b"../../objects\n",
+    )
+    .map_err(io_error)?;
+    // Table files are immutable. Never interpret a manifest line as a path.
+    for name in original.lines() {
+        check_table_name(name)?;
+        let src = dir.join(name);
+        regular_permissions(&src)?.ok_or(STALE_LOG.get())?;
+        let dst = shadow.join(name);
+        if fs::hard_link(&src, &dst).is_err() {
+            fs::copy(src, dst).map_err(io_error)?;
+        }
+    }
+    fs::write(shadow.join("tables.list"), &original).map_err(io_error)?;
+    if super::entries_from(
+        identity,
+        crate::git::worktree_command(&identity.worktree.root, tmp.path()),
+    )? != expected
+    {
+        return Err(STALE_LOG.get().into());
+    }
+    match edit {
+        LogEdit::Remove => {
+            if expected.len() < 2 {
+                return Err(STALE_LOG.get().into());
+            }
+            checked(
+                command().args([
+                    "reflog",
+                    "delete",
+                    "--rewrite",
+                    "--updateref",
+                    &format!("{STASH_REF}@{{{index}}}"),
+                ]),
+                STALE_LOG.get(),
+            )?;
+            expected.remove(index);
+        }
+        LogEdit::Rename(message) => {
+            expected[index].log.message = message.as_bytes().to_vec();
+            checked(
+                command().args([
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    STASH_REF,
+                    &expected[0].oid,
+                ]),
+                STALE_LOG.get(),
+            )?;
+            for entry in expected.iter().rev() {
+                let log = &entry.log;
+                checked(
+                    command()
+                        .env("GIT_COMMITTER_NAME", crate::git::os_string(&log.name)?)
+                        .env("GIT_COMMITTER_EMAIL", crate::git::os_string(&log.email)?)
+                        .env("GIT_COMMITTER_DATE", crate::git::os_string(&log.date)?)
+                        .args(["update-ref", "--no-deref", "--create-reflog", "-m"])
+                        .arg(crate::git::os_string(&log.message)?)
+                        .args([STASH_REF, &entry.oid]),
+                    STALE_LOG.get(),
+                )?;
+            }
+        }
+    }
+    let actual = super::entries_from(
+        identity,
+        crate::git::worktree_command(&identity.worktree.root, tmp.path()),
+    )?;
+    let tip = checked(
+        command().args(["show-ref", "--verify", "--hash", STASH_REF]),
+        STALE_LOG.get(),
+    )?;
+    if actual.len() != expected.len()
+        || !actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.same_log_entry(b))
+        || object_id(line_content(&tip)?)? != expected[0].oid
+    {
+        return Err(STALE_LOG.get().into());
+    }
+    let updated = fs::read_to_string(shadow.join("tables.list")).map_err(io_error)?;
+    identity.verify_head(head)?;
+    if updated.is_empty() || fs::read_to_string(&list).map_err(io_error)? != original {
+        return Err(STALE_LOG.get().into());
+    }
+    let manifest = replacement(&list, updated.as_bytes(), permissions)?;
+    for name in updated
+        .lines()
+        .filter(|n| !original.lines().any(|old| old == *n))
+    {
+        check_table_name(name)?;
+        let src = shadow.join(name);
+        let mode = regular_permissions(&src)?.ok_or(STALE_LOG.get())?;
+        let dest = dir.join(name);
+        if fs::hard_link(&src, &dest).is_err() {
+            let mut table = Builder::new()
+                .suffix(".lock")
+                .tempfile_in(&dir)
+                .map_err(io_error)?;
+            io::copy(&mut fs::File::open(src).map_err(io_error)?, &mut table).map_err(io_error)?;
+            table.as_file().set_permissions(mode).map_err(io_error)?;
+            table.as_file().sync_all().map_err(io_error)?;
+            table
+                .persist_noclobber(dest)
+                .map_err(|e| io_error(e.error))?;
+        }
+    }
+    install(manifest, &list)
+}
+
+fn check_table_name(name: &str) -> Result<(), String> {
+    if !name.ends_with(".ref")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err(STALE_LOG.get().into());
     }
     Ok(())
 }

@@ -686,10 +686,11 @@ impl Inspector {
             state.git_unavailable = !view.git_ready_for(&log.target.root);
             if view.overlay.is_none() && view.active_worktree() == Some(&log.target) {
                 state.active = true;
-                let branch_commits = log
-                    .selection
-                    .iter()
-                    .all(|&index| log.commits.get(index).is_some_and(|c| c.stash.is_none()));
+                let branch_commits = log.selection.iter().all(|&index| {
+                    log.commits
+                        .get(index)
+                        .is_some_and(|c| c.allows_commit_commands(view.allow_stash_commands))
+                });
                 state.write = branch_commits && view.daily_can_write();
                 state.pick = branch_commits && view.can_start_cherry_pick();
                 state.compare_base = state.count == 1
@@ -930,6 +931,13 @@ mod tests {
         assert_eq!(log.branch_page.len(), 2);
         assert_eq!(log.commits.len(), 5);
         assert!(log.commits[..3].iter().all(|c| c.stash.is_some()));
+        assert!(
+            log.commits[..3]
+                .iter()
+                .all(|c| !c.allows_commit_commands(false))
+        );
+        assert!(log.commits.iter().all(|c| c.allows_commit_commands(true)));
+        assert!(log.commits[3].allows_commit_commands(false));
         assert_eq!(log.commits[3].subject, "tip");
     }
 

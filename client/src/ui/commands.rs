@@ -474,7 +474,9 @@ impl<'a> Availability<'a> {
                     .selected_commit
                     .as_deref()
                     .and_then(|oid| v.workspace.commit_position(oid))
-                    .is_some_and(|i| v.workspace.commits[i].stash.is_none())
+                    .is_some_and(|i| {
+                        v.workspace.commits[i].allows_commit_commands(v.allow_stash_commands)
+                    })
         };
         match c {
             Pull | Push | Fetch | Switch | NewBranch | SaveStash | Clean => self.writable,

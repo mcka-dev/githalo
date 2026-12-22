@@ -259,6 +259,10 @@ pub fn preview(target: &WorktreeTarget, source_ref: &OsStr) -> Result<MergePrevi
 }
 
 /// Execute a previously previewed merge using `mode`.
+pub(crate) fn ensure_idle(target: &WorktreeTarget) -> Result<(), String> {
+    Checkout::read(target)?.ensure_idle()
+}
+
 pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, String> {
     let checkout = Checkout::read(&preview.worktree)?;
     if checkout.identity != preview.identity {
@@ -307,30 +311,47 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
     }
     command.arg(&preview.source_ref);
 
-    let output = run(&mut command)?;
-    if output.status.success() {
-        if mode == MergeMode::Squash {
-            return Ok(MergeOutcome::Squashed);
-        }
-        let head = checkout.head()?;
-        let new_head_oid = head.oid.ok_or(tr!(COMMON_FAILED_READ_HEAD_AFTER_MERGING))?;
-        if new_head_oid == old_head_oid {
-            return Ok(MergeOutcome::AlreadyUpToDate);
-        }
-        if new_head_oid == preview.source_oid {
-            return Ok(MergeOutcome::FastForwarded { new_head_oid });
-        }
-        return Ok(MergeOutcome::Merged { new_head_oid });
-    }
+    use crate::stash::auto::{self, Finish};
+    auto::run(
+        &preview.worktree,
+        None,
+        || {
+            checkout.verify_head(&preview.head)?;
+            checkout.ensure_idle()
+        },
+        || {
+            let output = run(&mut command)?;
+            if output.status.success() {
+                if mode == MergeMode::Squash {
+                    return Ok(MergeOutcome::Squashed);
+                }
+                let head = checkout.head()?;
+                let new_head_oid = head.oid.ok_or(tr!(COMMON_FAILED_READ_HEAD_AFTER_MERGING))?;
+                if new_head_oid == old_head_oid {
+                    return Ok(MergeOutcome::AlreadyUpToDate);
+                }
+                if new_head_oid == preview.source_oid {
+                    return Ok(MergeOutcome::FastForwarded { new_head_oid });
+                }
+                return Ok(MergeOutcome::Merged { new_head_oid });
+            }
 
-    if let Some(status) = read_state(&preview.worktree)? {
-        return Ok(MergeOutcome::Stopped {
-            status: Box::new(status),
-            details: command_details(&output),
-        });
-    }
+            if let Some(status) = read_state(&preview.worktree)? {
+                return Ok(MergeOutcome::Stopped {
+                    status: Box::new(status),
+                    details: command_details(&output),
+                });
+            }
 
-    Err(operation_failure(tr!(MERGE_FAILED), &output))
+            Err(operation_failure(tr!(MERGE_FAILED), &output))
+        },
+        |outcome| match outcome {
+            MergeOutcome::AlreadyUpToDate | MergeOutcome::Squashed => Finish::Unchanged,
+            MergeOutcome::FastForwarded { new_head_oid }
+            | MergeOutcome::Merged { new_head_oid } => Finish::Updated(new_head_oid),
+            MergeOutcome::Stopped { .. } => Finish::Stopped,
+        },
+    )
 }
 
 /// Stage a resolved conflict path during an in-progress merge.

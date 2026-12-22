@@ -295,8 +295,7 @@ pub fn execute_rebase(preview: &RebasePreview, autostash: bool) -> Result<Rebase
         cmd.arg("--autostash");
     }
     cmd.arg(&preview.onto_oid);
-    let output = run(&mut cmd)?;
-    finish_rebase_command(&checkout, &preview.worktree, output, tr!(REBASE_FAILED))
+    start_rebase(&checkout, &preview.head, None, &mut cmd, tr!(REBASE_FAILED))
 }
 
 /// Checkout a local branch and rebase it onto `onto_ref` (`git rebase [--autostash] <onto_oid> <branch>`).
@@ -337,11 +336,11 @@ pub fn checkout_and_rebase(
         cmd.arg("--autostash");
     }
     cmd.arg(&onto_oid).arg(&branch_name);
-    let output = run(&mut cmd)?;
-    finish_rebase_command(
+    start_rebase(
         &checkout,
-        target,
-        output,
+        &checkout.head()?,
+        Some(branch_ref),
+        &mut cmd,
         tr!(REBASE_FAILED_CHECK_OUT_REBASE_BRANCH),
     )
 }
@@ -501,11 +500,11 @@ pub fn execute_interactive(
             cmd.arg("--root");
         }
     }
-    let output = run(&mut cmd)?;
-    finish_rebase_command(
+    start_rebase(
         &checkout,
-        &preview.worktree,
-        output,
+        &preview.head,
+        None,
+        &mut cmd,
         tr!(REBASE_INTERACTIVE_REBASE_FAILED),
     )
 }
@@ -606,6 +605,31 @@ pub fn abort_rebase(status: &RebaseStatus) -> Result<RebaseAbortOutcome, String>
         .oid
         .ok_or(tr!(REBASE_FAILED_READ_HEAD_AFTER_ABORTING_REBASE))?;
     Ok(RebaseAbortOutcome::Aborted { head_oid })
+}
+
+fn start_rebase(
+    checkout: &Checkout,
+    head: &ChangesHead,
+    branch: Option<&OsStr>,
+    cmd: &mut Command,
+    task: &str,
+) -> Result<RebaseOutcome, String> {
+    use crate::stash::auto::{self, Finish};
+    auto::run(
+        &checkout.worktree,
+        branch,
+        || {
+            checkout.verify_head(head)?;
+            checkout.ensure_idle()
+        },
+        || finish_rebase_command(checkout, &checkout.worktree, run(cmd)?, task),
+        |outcome| match outcome {
+            RebaseOutcome::Completed { new_head_oid } => Finish::Updated(new_head_oid),
+            RebaseOutcome::Stopped { .. } | RebaseOutcome::AutostashConflict { .. } => {
+                Finish::Stopped
+            }
+        },
+    )
 }
 
 fn finish_rebase_command(

@@ -30,6 +30,9 @@ pub fn save_stash(
     }
     identity.verify_head(&snapshot.head)?;
     ensure_direct_stash(identity)?;
+    if options.keep_working_tree {
+        return super::snapshot::save_copy(snapshot, head, options);
+    }
     let empty_index =
         (!options.include_untracked || options.keep_index) && index_is_empty(identity)?;
     if options.keep_index && !empty_index {

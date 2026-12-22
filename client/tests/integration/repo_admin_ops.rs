@@ -679,6 +679,34 @@ fn worktree_sync_fast_forward_and_autostash_preserve_local_changes() {
     let metrics = repo_admin::read_worktree_metrics(&list, 32, || false);
     assert_eq!(metrics[&wt_root].ahead_behind_main, Some((0, 0)));
     assert_eq!(metrics[&wt_root].in_progress, None);
+
+    // The shared policy also applies when native rebase --autostash is disabled.
+    git(&main_root, &["config", "githalo.autostash", "true"]);
+    git(
+        &main_root,
+        &["config", "githalo.autostashuntracked", "true"],
+    );
+    git(&main_root, &["commit", "--allow-empty", "-m", "next"]);
+    git(&wt_root, &["add", "base.txt"]);
+    fs::write(wt_root.join("extra"), "untracked\n").unwrap();
+    let next = repo_admin::preview_worktree_sync(
+        &wt_target,
+        Some(OsStr::new("refs/heads/main")),
+        None,
+        Some(OsStr::new("refs/heads/main")),
+        None,
+    )
+    .unwrap();
+    repo_admin::execute_worktree_sync(&next, WorktreeSyncStrategy::Rebase, false).unwrap();
+    assert_eq!(
+        git(&wt_root, &["show", ":base.txt"]).trim(),
+        "v1 + local wip"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_root.join("extra")).unwrap(),
+        "untracked\n"
+    );
+    assert!(git(&wt_root, &["stash", "list"]).is_empty());
 }
 
 #[test]

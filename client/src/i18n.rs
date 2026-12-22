@@ -518,6 +518,7 @@ pub struct AppPreferences {
     pub branches_group_by_dir: bool,
     pub branches_show_tags: bool,
     pub branches_show_stashes: bool,
+    pub allow_stash_commands: bool,
     pub branches_only_favorites: bool,
     pub branches_click_mode: BranchClickMode,
     pub favorite_branches: BTreeSet<String>,
@@ -642,6 +643,7 @@ impl Default for AppPreferences {
             branches_group_by_dir: true,
             branches_show_tags: true,
             branches_show_stashes: true,
+            allow_stash_commands: false,
             branches_only_favorites: false,
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
@@ -833,6 +835,7 @@ impl AppPreferences {
                 "branches_group_by_dir" => prefs.branches_group_by_dir = parse_bool(value),
                 "branches_show_tags" => prefs.branches_show_tags = parse_bool(value),
                 "branches_show_stashes" => prefs.branches_show_stashes = parse_bool(value),
+                "allow_stash_commands" => prefs.allow_stash_commands = parse_bool(value),
                 "branches_only_favorites" => prefs.branches_only_favorites = parse_bool(value),
                 "branches_click_mode" => {
                     prefs.branches_click_mode = BranchClickMode::from_key(value);
@@ -1117,7 +1120,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_show_stashes={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_show_stashes={}\nallow_stash_commands={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -1144,6 +1147,7 @@ impl AppPreferences {
             self.branches_group_by_dir,
             self.branches_show_tags,
             self.branches_show_stashes,
+            self.allow_stash_commands,
             self.branches_only_favorites,
             self.branches_click_mode.as_key(),
             favorites,
@@ -1488,6 +1492,7 @@ mod tests {
         let path = dir.path().join("preferences.ini");
         assert!(AppPreferences::default().branches_show_tags);
         assert!(AppPreferences::default().branches_show_stashes);
+        assert!(!AppPreferences::default().allow_stash_commands);
         assert_eq!(AppPreferences::load(&path), AppPreferences::default());
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
@@ -1567,6 +1572,7 @@ mod tests {
             branches_group_by_dir: false,
             branches_show_tags: false,
             branches_show_stashes: false,
+            allow_stash_commands: true,
             branches_only_favorites: true,
             branches_click_mode: BranchClickMode::Navigate,
             favorite_branches: favorites,

@@ -18,15 +18,18 @@ use crate::{
     worktree::WorktreeTarget,
 };
 
+pub(crate) mod auto;
 mod content;
 mod graph;
 mod obstructions;
 mod removal;
 mod save;
+mod snapshot;
 
 pub use content::{StashFile, StashPart, diff, diff_with_context, diff_with_options, files};
 pub use graph::StashGraph;
 pub use save::save_stash;
+pub use snapshot::comparison_tree;
 
 const STASH_REF: &str = "refs/stash";
 const STALE_WORKTREE: LocalizedText = msg::STASH_WORKTREE_CURRENT_BRANCH_OR_HEAD_CHANGED_REFRESH;
@@ -99,6 +102,7 @@ pub struct StashSaveOptions {
     pub message: String,
     pub include_untracked: bool,
     pub keep_index: bool,
+    pub keep_working_tree: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -490,8 +494,15 @@ fn read_entries(identity: &Arc<CheckoutIdentity>) -> Result<Vec<StashEntry>, Str
         }
     }
 
+    entries_from(identity, identity.command())
+}
+
+fn entries_from(
+    identity: &Arc<CheckoutIdentity>,
+    mut command: Command,
+) -> Result<Vec<StashEntry>, String> {
     let data = checked(
-        identity.command().args([
+        command.args([
             "stash",
             "list",
             "-z",

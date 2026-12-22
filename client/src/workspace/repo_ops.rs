@@ -303,6 +303,7 @@ pub enum RepoOpAction {
         path: PathBuf,
     },
     LoadCompareRevisions {
+        stash: Option<Box<crate::stash::StashEntry>>,
         target: WorktreeTarget,
         from_oid: String,
         to_oid: String,
@@ -386,10 +387,17 @@ pub struct CompareRevisionsData {
     pub target: WorktreeTarget,
     pub from_oid: String,
     pub to_oid: String,
+    comparison_tree: Option<String>,
     pub to_working_tree: bool,
     pub files: Vec<ChangedFile>,
     pub selected_file: Option<ChangedFile>,
     pub diff: Option<Arc<str>>,
+}
+
+impl CompareRevisionsData {
+    pub fn diff_oid(&self) -> &str {
+        self.comparison_tree.as_deref().unwrap_or(&self.to_oid)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2041,6 +2049,7 @@ impl Workspace {
                 });
             }
             RepoOpAction::LoadCompareRevisions {
+                stash,
                 target,
                 from_oid,
                 to_oid,
@@ -2058,18 +2067,26 @@ impl Workspace {
                 self.repo_ops.compare_loading = true;
                 self.repo_ops.compare = None;
                 self.runtime.detail.run(move || {
-                    let result =
-                        history::compare_revisions(&target.root, &from_oid, &to_oid).map(|files| {
-                            Box::new(CompareRevisionsData {
-                                target,
-                                from_oid,
-                                to_oid,
-                                to_working_tree: false,
-                                files,
-                                selected_file: None,
-                                diff: None,
-                            })
-                        });
+                    let result = (|| {
+                        let comparison_tree = stash
+                            .map(|entry| crate::stash::comparison_tree(&target, &entry))
+                            .transpose()?;
+                        let files = history::compare_revisions(
+                            &target.root,
+                            &from_oid,
+                            comparison_tree.as_deref().unwrap_or(&to_oid),
+                        )?;
+                        Ok(Box::new(CompareRevisionsData {
+                            target,
+                            from_oid,
+                            to_oid,
+                            comparison_tree,
+                            to_working_tree: false,
+                            files,
+                            selected_file: None,
+                            diff: None,
+                        }))
+                    })();
                     event(RepoOpEvent::CompareRevisions(request, result))
                 });
             }
@@ -2102,7 +2119,7 @@ impl Workspace {
                     c.target == target
                         && !c.to_working_tree
                         && c.from_oid == from_oid
-                        && c.to_oid == to_oid
+                        && c.diff_oid() == to_oid
                 }) else {
                     self.repo_ops.compare_diff_loading = false;
                     return;
@@ -2158,6 +2175,7 @@ impl Workspace {
                                 target,
                                 from_oid,
                                 to_oid: String::new(),
+                                comparison_tree: None,
                                 to_working_tree: true,
                                 files,
                                 selected_file: None,

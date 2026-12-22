@@ -57,6 +57,7 @@ pub(super) struct StashSaveForm {
     input: Entity<TextField>,
     include_untracked: bool,
     keep_index: bool,
+    keep_working_tree: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1120,11 +1121,11 @@ impl DesktopView {
                     selected
                 };
                 if let Some(from) = from {
-                    self.open_compare_revisions_labeled(
+                    self.open_revision_comparison(
                         from,
                         entry.oid.clone(),
-                        None,
-                        Some(stash_selector(entry)),
+                        (None, Some(stash_selector(entry))),
+                        Some(Box::new(entry.clone())),
                         w,
                         cx,
                     );
@@ -1305,6 +1306,7 @@ impl DesktopView {
                 input: input.clone(),
                 include_untracked: false,
                 keep_index: false,
+                keep_working_tree: false,
             }),
             window,
             cx,
@@ -1325,6 +1327,7 @@ impl DesktopView {
                 message: form.input.read(cx).text().trim().to_owned(),
                 include_untracked: form.include_untracked,
                 keep_index: form.keep_index,
+                keep_working_tree: form.keep_working_tree,
             },
         };
         self.close_overlay(window, cx);
@@ -1372,6 +1375,21 @@ impl DesktopView {
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
                         form.keep_index = !form.keep_index;
+                        form.keep_working_tree = false;
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                stash_option(
+                    "stash-keep-working-tree",
+                    tr!(STASH_PANEL_KEEP_WORKING_TREE),
+                    form.keep_working_tree,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
+                        form.keep_working_tree = !form.keep_working_tree;
+                        form.keep_index = false;
                         cx.notify();
                     }
                 })),

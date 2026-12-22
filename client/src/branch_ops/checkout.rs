@@ -91,7 +91,14 @@ impl Checkout {
             changes,
             files,
         };
-        if Values::checkout_auto_stash(&request.worktree().root) {
+        if let Some(include) = Values::auto_stash(&request.worktree().root) {
+            if include || !request.includes_untracked() {
+                request.verify()?;
+                return request
+                    .stash_and_retry(include)
+                    .map(CheckoutResult::Switched);
+            }
+        } else if Values::checkout_auto_stash(&request.worktree().root) {
             return request
                 .resolve(CheckoutChoice::SaveStash)
                 .map(CheckoutResult::Switched);
@@ -171,7 +178,7 @@ impl BlockedCheckout {
             .any(|f| f.kind == ChangeKind::Untracked && self.files.contains_key(&f.path))
     }
 
-    pub(crate) fn resolve(&self, choice: CheckoutChoice) -> Result<String, String> {
+    fn verify(&self) -> Result<(), String> {
         let current = read_branches(self.worktree())?;
         if !current.matches_action_target(&self.checkout.snapshot, Some(&self.checkout.reference)) {
             return Err(STALE.get().into());
@@ -181,6 +188,11 @@ impl BlockedCheckout {
         if staging::changes(self.worktree())? != self.changes {
             return Err(tr!(WORKING_TREE_CHANGES_WERE_UPDATED_TRY_AGAIN).into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, choice: CheckoutChoice) -> Result<String, String> {
+        self.verify()?;
         match choice {
             CheckoutChoice::Discard => {
                 if self
@@ -205,22 +217,23 @@ impl BlockedCheckout {
                 conflict_ops::rollback_files(self.worktree(), &self.changes.head, &items)?;
                 self.checkout.retry()
             }
-            CheckoutChoice::SaveStash => self.stash_and_retry(),
+            CheckoutChoice::SaveStash => self.stash_and_retry(self.includes_untracked()),
             CheckoutChoice::SaveStashAndRemember => {
                 Settings::load(&self.worktree().root)?
                     .save([(Key::CheckoutAutoStash, "true".into())].into(), false)?;
-                self.stash_and_retry()
+                self.stash_and_retry(self.includes_untracked())
             }
         }
     }
 
-    fn stash_and_retry(&self) -> Result<String, String> {
+    fn stash_and_retry(&self, include_untracked: bool) -> Result<String, String> {
         let before = stash::read_stashes(self.worktree())?;
         self.checkout.snapshot.verify_checkout()?;
         let options = stash::StashSaveOptions {
             message: format!("GitHalo checkout {}", self.branch()),
-            include_untracked: self.includes_untracked(),
+            include_untracked,
             keep_index: false,
+            keep_working_tree: false,
         };
         let stash::StashSaveOutcome::Saved { oid } = stash::save_stash(&before, &options)? else {
             return Err(tr!(WORKING_TREE_CHANGES_WERE_UPDATED_TRY_AGAIN).into());
@@ -229,23 +242,13 @@ impl BlockedCheckout {
             .checkout
             .retry()
             .map_err(|error| tr_format!(CheckoutRetryFailed, oid, error))?;
-        // Git can reuse an identical stash object created within the same second.
-        let mode = if before.entries().iter().any(|e| e.oid == oid) {
-            stash::StashRestoreMode::Apply {
-                restore_index: true,
-            }
-        } else {
-            stash::StashRestoreMode::Pop {
-                restore_index: true,
-            }
-        };
-        self.restore(&oid, &mode).map_err(|error| {
+        self.restore(&before, &oid).map_err(|error| {
             tr_format!(CheckoutRestoreFailed, branch = self.branch(), oid, error)
         })?;
         Ok(message)
     }
 
-    fn restore(&self, oid: &str, mode: &stash::StashRestoreMode) -> Result<(), String> {
+    fn restore(&self, before: &stash::StashSnapshot, oid: &str) -> Result<(), String> {
         let after = stash::read_stashes(self.worktree())?;
         let snapshot = &self.checkout.snapshot;
         let expected = if self.checkout.local_name.is_some() {
@@ -271,12 +274,6 @@ impl BlockedCheckout {
         {
             return Err(STALE.get().into());
         }
-        let entry = after
-            .entries()
-            .iter()
-            .find(|e| e.oid == oid)
-            .ok_or(tr!(STASH_SELECTED_STASH_WAS_REMOVED_OR_SAVED_AGAIN))?;
-        stash::restore_stash(&after, entry, mode)?;
-        Ok(())
+        stash::auto::restore_saved(before, &after, oid)
     }
 }
