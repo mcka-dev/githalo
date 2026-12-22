@@ -177,6 +177,28 @@ fn custom_git_routes_windows_paths_and_child_repositories_without_affecting_sibl
 }
 
 #[test]
+fn repository_path_text_works_with_cmd_cd() {
+    use std::os::windows::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let location = temp.path().join("GitHalo & Проекты [测试]");
+    let root = repo_admin::init_repository(&location, Some("main")).unwrap();
+    let text = githalo::platform::path_text(&root);
+    assert!(!text.starts_with(r"\\?\"));
+    assert_eq!(Path::new(&text).canonicalize().unwrap(), root);
+
+    // Keep the path out of the command string, including any shell metacharacters.
+    let result = Command::new("cmd.exe")
+        .current_dir(temp.path())
+        .env("GITHALO_TEST_ROOT", &text)
+        .args(["/d", "/v:off", "/c"])
+        .raw_arg(r#"cd /d "%GITHALO_TEST_ROOT%" && if not exist ".git\HEAD" exit /b 1"#)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn long_unicode_file_stages_crlf_and_preserves_working_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let location = temp.path().join("研发 & O'Brien [工作树]");

@@ -3446,7 +3446,10 @@ impl DesktopView {
             let _ = this.update(cx, |view, cx| {
                 match write_res {
                     Ok(()) => {
-                        let msg = tr_format!(ChangeSavedPatch, dest = dest.display());
+                        let msg = tr_format!(
+                            ChangeSavedPatch,
+                            dest = githalo::platform::path_text(&dest)
+                        );
                         if let Some(Overlay::Dialog(Dialog::CreatePatch(d))) = &mut view.overlay {
                             d.saved_notice = Some(msg.clone());
                         }

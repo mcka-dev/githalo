@@ -1124,10 +1124,12 @@ impl DesktopView {
                 None,
                 cx,
                 move |view, _, window, cx| {
-                    let absolute = copy.worktree.root.join(&copy.path);
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        absolute.to_string_lossy().into_owned(),
-                    ));
+                    super::commands::copy_path(
+                        super::commands::Command::CopyPath,
+                        &copy.worktree.root,
+                        &copy.path,
+                        cx,
+                    );
                     view.close_overlay(window, cx);
                 },
             ),
@@ -2909,7 +2911,7 @@ impl DesktopView {
                 let p_delete = path.clone();
                 let rel_str = path.to_string_lossy().into_owned();
                 let abs_path = repo.root.join(path);
-                let abs_str = abs_path.to_string_lossy().into_owned();
+                let abs_str = githalo::platform::path_text(&abs_path);
                 let abs_reveal = abs_path.clone();
                 let abs_default = abs_path;
 
@@ -3122,7 +3124,7 @@ impl DesktopView {
                 let p_delete = dir_path.clone();
                 let rel_str = dir_path.to_string_lossy().into_owned();
                 let abs_path = repo.root.join(dir_path);
-                let abs_str = abs_path.to_string_lossy().into_owned();
+                let abs_str = githalo::platform::path_text(&abs_path);
                 let abs_reveal = abs_path;
 
                 items.push(menu_item(
@@ -3221,7 +3223,7 @@ impl DesktopView {
             }
             ProjectEntryMenuTarget::Root => {
                 let abs_root = repo.root;
-                let abs_str = abs_root.to_string_lossy().into_owned();
+                let abs_str = githalo::platform::path_text(&abs_root);
                 items.push(menu_item(
                     "pr-new-file",
                     tr!(COMMON_NEW_FILE_ACTION),

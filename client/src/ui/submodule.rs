@@ -329,7 +329,7 @@ impl DesktopView {
             .gap(px(12.))
             .min_w_0()
             .child(
-                elide(form.snapshot.worktree().root.display().to_string())
+                elide(githalo::platform::path_text(&form.snapshot.worktree().root))
                     .text_color(rgb(theme().muted)),
             )
             .child(form.info());

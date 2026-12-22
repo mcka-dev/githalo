@@ -97,8 +97,13 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
     if cfg!(windows) && crate::wsl::is_wsl_path(root) {
         crate::git::verify_root(root)?;
     }
-    root.canonicalize()
-        .map_err(|e| tr_format!(FileCannotAccessRepositoryRoot, root = root.display(), e))
+    root.canonicalize().map_err(|e| {
+        tr_format!(
+            FileCannotAccessRepositoryRoot,
+            root = crate::platform::path_text(root),
+            e
+        )
+    })
 }
 
 pub(crate) fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -180,9 +185,13 @@ fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
             .parent()
             .ok_or_else(|| tr!(FILE_INVALID_PARENT_DIRECTORY).to_owned())?;
     }
-    let ancestor_real = probe
-        .canonicalize()
-        .map_err(|e| tr_format!(FileCannotAccessDirectory, probe = probe.display(), e))?;
+    let ancestor_real = probe.canonicalize().map_err(|e| {
+        tr_format!(
+            FileCannotAccessDirectory,
+            probe = crate::platform::path_text(probe),
+            e
+        )
+    })?;
     if !ancestor_real.starts_with(&root_real) {
         return Err(tr!(FILE_TARGET_PATH_OUTSIDE_REPOSITORY_WORKTREE).into());
     }
@@ -224,14 +233,18 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
         crate::git::verify_root(root)?;
     }
     let dir = root.join(relative);
-    let real = dir
-        .canonicalize()
-        .map_err(|e| tr_format!(FileCannotAccessDirE, dir = dir.display(), e))?;
+    let real = dir.canonicalize().map_err(|e| {
+        tr_format!(
+            FileCannotAccessDirE,
+            dir = crate::platform::path_text(&dir),
+            e
+        )
+    })?;
     if real != dir || !real.starts_with(root) {
         return Err(tr!(FILE_DIRECTORY_MOVED_RELOAD_WORKTREE).into());
     }
-    let listing =
-        fs::read_dir(&real).map_err(|e| tr_format!(FileFailedRead, real = real.display(), e))?;
+    let listing = fs::read_dir(&real)
+        .map_err(|e| tr_format!(FileFailedRead, real = crate::platform::path_text(&real), e))?;
     let depth = relative.components().count();
     let mut nested_worktree = false;
     let mut entries = Vec::new();
@@ -471,7 +484,7 @@ pub fn create_file(root: &Path, relative: &Path) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| {
             tr_format!(
                 FileFailedCreateParentDirectory,
-                parent = parent.display(),
+                parent = crate::platform::path_text(parent),
                 e
             )
         })?;
@@ -506,7 +519,7 @@ pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| {
             tr_format!(
                 FileFailedCreateParentDirectoryDestination,
-                parent = parent.display(),
+                parent = crate::platform::path_text(parent),
                 e
             )
         })?;

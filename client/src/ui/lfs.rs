@@ -309,7 +309,10 @@ impl DesktopView {
             .flex_col()
             .gap(px(12.))
             .min_w_0()
-            .child(elide(form.target.root.display().to_string()).text_color(rgb(theme().muted)))
+            .child(
+                elide(githalo::platform::path_text(&form.target.root))
+                    .text_color(rgb(theme().muted)),
+            )
             .child(form.info());
         let mut enabled = false;
         match &form.preview {

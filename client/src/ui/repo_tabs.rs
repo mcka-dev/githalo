@@ -1072,7 +1072,7 @@ impl DesktopView {
             let name = repo.name.clone();
             let tip = format!(
                 "{}\n{} · {}\n{}{}",
-                repo.target.root.display(),
+                githalo::platform::display_path(&repo.target.root).display(),
                 name,
                 repo.branch,
                 tab_state,
@@ -1308,7 +1308,7 @@ impl DesktopView {
                 },
             ));
         }
-        let path = repo.target.root.to_string_lossy().into_owned();
+        let path = githalo::platform::path_text(&repo.target.root);
         items.push(overlay::menu_item(
             "copy-repo-tab-path",
             tr!(COMMON_COPY_REPOSITORY_PATH),

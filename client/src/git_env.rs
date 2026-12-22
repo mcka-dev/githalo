@@ -358,7 +358,7 @@ pub fn resolve_git_executable(raw: &str) -> Result<Option<PathBuf>, String> {
     let meta = fs::metadata(&path).map_err(|_| {
         tr_format!(
             GitPathPathDoesNotExistOrCannotBeAccessed,
-            path = path.display()
+            path = crate::platform::path_text(&path)
         )
     })?;
 
@@ -379,11 +379,14 @@ pub fn resolve_git_executable(raw: &str) -> Result<Option<PathBuf>, String> {
         }
         return Err(tr_format!(
             GitPathNoExecutableGitBinaryFoundUnder,
-            path = path.display()
+            path = crate::platform::path_text(&path)
         ));
     }
 
-    Err(tr_format!(GitPathInvalidGitPath, path = path.display()))
+    Err(tr_format!(
+        GitPathInvalidGitPath,
+        path = crate::platform::path_text(&path)
+    ))
 }
 
 /// 在后台线程中解析并执行 `<git> --version` 校验，绝不在 UI 主线程调用。
@@ -720,7 +723,7 @@ fn validate_executable_file(path: &Path, meta: &fs::Metadata) -> Result<(), Stri
         if !is_exe {
             return Err(tr_format!(
                 GitPathPleaseSelectGitExeWindows,
-                path = path.display()
+                path = crate::platform::path_text(path)
             ));
         }
     }

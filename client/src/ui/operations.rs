@@ -218,7 +218,10 @@ impl DesktopView {
             let subtitle = if is_current {
                 Some(tr!(COMMON_CURRENT_BRANCH).into())
             } else if let Some(path) = occupied_path {
-                Some(tr_format!(ReviewCheckedOut, path = path.display()))
+                Some(tr_format!(
+                    ReviewCheckedOut,
+                    path = githalo::platform::path_text(path)
+                ))
             } else {
                 branch.upstream.as_ref().map(|upstream| {
                     format!("{}  {}", tr!(COMMON_UPSTREAM), upstream.to_string_lossy())

@@ -2083,8 +2083,11 @@ impl DesktopView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    githalo::branch_ops::format_branch_patch(&snapshot, &reference, &dest)
-                        .map(|()| tr_format!(ChangeSavedPatch, dest = dest.display()))
+                    githalo::branch_ops::format_branch_patch(&snapshot, &reference, &dest).map(
+                        |()| {
+                            tr_format!(ChangeSavedPatch, dest = githalo::platform::path_text(&dest))
+                        },
+                    )
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {

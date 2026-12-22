@@ -3817,8 +3817,8 @@ impl DesktopView {
             match effective_override_for(root) {
                 Some(eff) if eff.inherited => Some(tr_format!(
                     SettingsInheritingParentOverride,
-                    matched_repo_root = eff.matched_repo_root,
-                    configured_git_path = eff.configured_git_path
+                    matched_repo_root = githalo::platform::path_text(&eff.matched_repo_root),
+                    configured_git_path = githalo::platform::path_text(&eff.configured_git_path)
                 )),
                 _ if wsl_distro.is_some() => {
                     let distro = wsl_distro.as_deref().unwrap_or("WSL2");
@@ -3885,7 +3885,7 @@ impl DesktopView {
                             .font_family(mono_font())
                             .text_size(px(10.5))
                             .text_color(rgb(theme().muted))
-                            .child(info.executable.to_string_lossy().into_owned()),
+                            .child(githalo::platform::path_text(&info.executable)),
                     ),
                 Err(err) => div()
                     .px(px(10.))
@@ -6494,7 +6494,7 @@ impl DesktopView {
                     view.save_preferences();
                     view.notice = Some(tr_format!(
                         SettingsDefaultLocalRepositoryDirectorySet,
-                        default_clone_dir = view.default_clone_dir
+                        default_clone_dir = githalo::platform::path_text(&view.default_clone_dir)
                     ));
                 }
                 cx.notify();
@@ -6516,7 +6516,7 @@ impl DesktopView {
         let trimmed = self.default_clone_dir.trim();
         let has_default = !trimmed.is_empty();
         let path_label = if has_default {
-            trimmed.to_owned()
+            githalo::platform::path_text(trimmed)
         } else {
             tr!(SETTINGS_NOT_SET_ENTER_OR_BROWSE_DESTINATION_MANUALLY).to_owned()
         };
@@ -6649,13 +6649,13 @@ impl DesktopView {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                 })
-                .unwrap_or_else(|| repo_root.clone());
+                .unwrap_or_else(|| githalo::platform::path_text(repo_root));
             override_rows.push((
                 repo_id,
                 display_name,
                 PathBuf::from(repo_root),
-                repo_root.clone(),
-                git_path.clone(),
+                githalo::platform::path_text(repo_root),
+                githalo::platform::path_text(git_path),
             ));
         }
 

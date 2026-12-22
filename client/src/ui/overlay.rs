@@ -2476,7 +2476,7 @@ impl DesktopView {
                 let Some(repo) = self.workspace.repo(id) else {
                     return vec![];
                 };
-                let path = repo.target.root.to_string_lossy().into_owned();
+                let path = githalo::platform::path_text(&repo.target.root);
                 let has_nested = self
                     .workspace
                     .nested
@@ -3177,7 +3177,7 @@ impl DesktopView {
                 let path = self
                     .workspace
                     .repo(id)
-                    .map(|repo| repo.target.root.to_string_lossy().into_owned());
+                    .map(|repo| githalo::platform::path_text(&repo.target.root));
                 let (nested_impact, _) = self.workspace.removal_impact_for_repo(id, true);
                 let exclusive_nested = nested_impact.nested;
                 if exclusive_nested > 0 {

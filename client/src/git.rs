@@ -460,7 +460,10 @@ fn check_checkout_paths(root: &Path) -> Result<(), String> {
     // first: probing an unavailable UNC share can invoke the system installer.
     if !(cfg!(windows) && crate::wsl::is_wsl_path(root)) {
         if fs::symlink_metadata(root).is_err() {
-            return Err(tr_format!(GitCannotAccess, root = root.display()));
+            return Err(tr_format!(
+                GitCannotAccess,
+                root = crate::platform::path_text(root)
+            ));
         }
         if fs::symlink_metadata(root.join(".git")).is_err() {
             return Err(tr!(GIT_CANNOT_ACCESS_GIT_WORKTREE_GIT_MISSING).into());
@@ -475,7 +478,7 @@ fn parse_dirs(root: &Path, [top, common, git]: [&[u8]; 3]) -> Result<ResolvedRep
     if actual_root != root {
         return Err(tr_format!(
             GitWorktreeRootChanged,
-            actual_root = actual_root.display()
+            actual_root = crate::platform::path_text(&actual_root)
         ));
     }
     Ok(ResolvedRepoDirs {
@@ -1033,7 +1036,7 @@ pub(crate) fn verify_root(root: &Path) -> Result<(), String> {
     if actual != root {
         return Err(tr_format!(
             GitWorktreeRootChangedActual,
-            actual = actual.display()
+            actual = crate::platform::path_text(&actual)
         ));
     }
     Ok(())
@@ -1137,7 +1140,13 @@ fn canonical_git_path(context_path: &Path, line: &[u8]) -> Result<PathBuf, Strin
 fn canonicalize(path: &Path) -> Result<PathBuf, String> {
     crate::platform::filesystem_path(path)
         .canonicalize()
-        .map_err(|err| tr_format!(GitCannotAccessPathErr, path = path.display(), err))
+        .map_err(|err| {
+            tr_format!(
+                GitCannotAccessPathErr,
+                path = crate::platform::path_text(path),
+                err
+            )
+        })
 }
 
 enum FastHead {

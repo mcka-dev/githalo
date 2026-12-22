@@ -414,7 +414,7 @@ impl DesktopView {
                     } else {
                         let error = githalo::tr_format!(
                             GitPathPathDoesNotExistOrCannotBeAccessed,
-                            path = path.display()
+                            path = githalo::platform::path_text(&path)
                         );
                         v.finish_git_probe(seq, Err(error), cx);
                         // System Git already has a PATH/registry discovery loop.

@@ -179,14 +179,14 @@ pub(crate) fn clone_repository_with_options(
         let mut entries = fs::read_dir(destination).map_err(|e| {
             tr_format!(
                 RepoFailedInspectDestinationDirectory,
-                destination = destination.display(),
+                destination = crate::platform::path_text(destination),
                 e
             )
         })?;
         if entries.next().is_some() {
             return Err(tr_format!(
                 RepoDirectoryNotEmptyChooseEmptyDirectoryOr,
-                destination = destination.display()
+                destination = crate::platform::path_text(destination)
             ));
         }
     }
@@ -318,13 +318,13 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     if directory.join(".git").exists() {
         return Err(tr_format!(
             RepoDirectoryAlreadyContainsGitAddWorktree,
-            directory = directory.display()
+            directory = crate::platform::path_text(directory)
         ));
     }
     fs::create_dir_all(directory).map_err(|e| {
         tr_format!(
             RepoFailedCreateDirectory,
-            directory = directory.display(),
+            directory = crate::platform::path_text(directory),
             e
         )
     })?;

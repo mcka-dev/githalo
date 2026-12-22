@@ -224,6 +224,11 @@ pub fn display_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
+/// Text for UI labels and the clipboard. Keep the original path for I/O and identity.
+pub fn path_text(path: impl AsRef<Path>) -> String {
+    display_path(path.as_ref()).to_string_lossy().into_owned()
+}
+
 pub(crate) fn root_error(path: &Path, reason: String) -> String {
     #[cfg(windows)]
     {
@@ -258,6 +263,29 @@ pub fn show_startup_error(message: &str) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_text_formats_windows_paths_without_changing_the_source() {
+        for (input, expected) in [
+            (r"\\?\D:\GitHub\Test", r"D:\GitHub\Test"),
+            (r"\\?\D:\", r"D:\"),
+            (r"\\?\C:\Проекты\工作 树", r"C:\Проекты\工作 树"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+            (
+                r"\\?\UNC\wsl$\Ubuntu\home\demo ",
+                r"\\wsl$\Ubuntu\home\demo ",
+            ),
+            (r"\\server\share\repo", r"\\server\share\repo"),
+            (r"\\?\Volume{abc}\repo", r"\\?\Volume{abc}\repo"),
+            (r"\\.\pipe\demo", r"\\.\pipe\demo"),
+            (r"D:\GitHub\Test", r"D:\GitHub\Test"),
+            ("src/main.rs", "src/main.rs"),
+        ] {
+            let original = std::path::PathBuf::from(input);
+            assert_eq!(path_text(&original), expected);
+            assert_eq!(original.as_os_str(), OsStr::new(input));
+        }
+    }
 
     #[test]
     fn git_receives_dos_and_unc_paths_without_losing_characters() {

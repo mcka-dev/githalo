@@ -579,7 +579,7 @@ impl DesktopView {
             .gap(px(12.))
             .child(dialog_heading(tr!(WORKFLOW_REPO_SETTINGS)))
             .child(
-                elide(f.target.root.to_string_lossy().into_owned())
+                elide(githalo::platform::path_text(&f.target.root))
                     .text_ellipsis_start()
                     .text_color(rgb(theme().muted))
                     .text_size(px(12.)),

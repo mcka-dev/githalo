@@ -1223,6 +1223,27 @@ mod tests {
     use githalo::worktree::WorktreeTarget;
     use std::{fs, path::Path};
 
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_paths_use_the_same_windows_form_as_repository_labels() {
+        for root in [r"\\?\D:\GitHub\Тест", r"\\?\UNC\server\share\工作 树"] {
+            let root = Path::new(root);
+            let file = Path::new("src/deep file.rs");
+            let mut text = String::new();
+            append_path(&mut text, CopyPath, root, file);
+            assert_eq!(
+                text,
+                format!(r"{}\src\deep file.rs", githalo::platform::path_text(root))
+            );
+            text.clear();
+            append_path(&mut text, CopyRelative, root, file);
+            assert_eq!(text, "src/deep file.rs");
+            text.clear();
+            append_path(&mut text, CopyName, root, file);
+            assert_eq!(text, "deep file.rs");
+        }
+    }
+
     #[test]
     fn missing_git_blocks_workflow_tools_and_keeps_local_actions() {
         for history in [true, false] {

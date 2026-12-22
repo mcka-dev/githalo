@@ -958,7 +958,7 @@ impl DesktopView {
                             };
                             let tip = format!(
                                 "{} · {}\n{}\n{}",
-                                hit.target.root.display(),
+                                githalo::platform::display_path(&hit.target.root).display(),
                                 hit.oid,
                                 hit.subject,
                                 hit.body

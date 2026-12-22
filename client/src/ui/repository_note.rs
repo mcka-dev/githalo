@@ -142,7 +142,7 @@ impl DesktopView {
     }
 
     pub(super) fn repository_note_dialog(&self, form: &NoteDialog, cx: &mut Context<Self>) -> Div {
-        let path = form.target.root.to_string_lossy().into_owned();
+        let path = githalo::platform::path_text(&form.target.root);
         let existing = self.workspace.repository_note(form.target.id).is_some();
         div()
             .key_context("RepositoryNote")

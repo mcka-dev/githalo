@@ -559,7 +559,7 @@ impl DesktopView {
                     .gap(px(3.))
                     .child(dialog_heading(form.heading()))
                     .child(
-                        elide(subtitle.display().to_string())
+                        elide(githalo::platform::path_text(subtitle))
                             .text_size(px(11.5))
                             .text_color(rgb(theme().subtle)),
                     ),

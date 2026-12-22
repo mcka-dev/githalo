@@ -700,9 +700,7 @@ impl DesktopView {
             ));
         }
 
-        let copy_path = githalo::platform::display_path(&wt.path)
-            .to_string_lossy()
-            .into_owned();
+        let copy_path = githalo::platform::path_text(&wt.path);
         items.push(menu_item(
             "wt-menu-copy-path",
             tr!(WORKTREE_COPY_PATH),
@@ -2123,7 +2121,7 @@ fn render_worktree_row(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| wt.path.display().to_string());
+        .unwrap_or_else(|| githalo::platform::path_text(&wt.path));
     let full_path = abbreviate_home_path(&wt.path.to_string_lossy());
     let is_prunable = wt.prunable.is_some();
     let is_locked = wt.locked.is_some();

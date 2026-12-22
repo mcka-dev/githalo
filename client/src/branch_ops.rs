@@ -582,7 +582,7 @@ pub fn delete_branch(
     if let Some(path) = &branch.worktree_path {
         return Err(tr_format!(
             BranchCannotDeleteBranchWhileCheckedOutWorktree,
-            path = path.display()
+            path = crate::platform::path_text(path)
         ));
     }
     if exact_ref_oid(state, reference)? != branch.oid {

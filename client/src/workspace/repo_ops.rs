@@ -725,10 +725,16 @@ impl Workspace {
             };
             let notice = match relocation {
                 WorktreeRelocation::Move => {
-                    tr_format!(WorktreeMoveDone, path = relocated.display())
+                    tr_format!(
+                        WorktreeMoveDone,
+                        path = crate::platform::path_text(&relocated)
+                    )
                 }
                 WorktreeRelocation::Repair => {
-                    tr_format!(WorktreeMovedRepairDone, path = relocated.display())
+                    tr_format!(
+                        WorktreeMovedRepairDone,
+                        path = crate::platform::path_text(&relocated)
+                    )
                 }
             };
             if let Some(registered) = registered {
@@ -757,7 +763,7 @@ impl Workspace {
                     .map_err(|error| match relocation {
                         WorktreeRelocation::Move => tr_format!(
                             WorktreeMoveRegistryFailed,
-                            path = relocated.display(),
+                            path = crate::platform::path_text(&relocated),
                             error
                         ),
                         WorktreeRelocation::Repair => {
@@ -1646,7 +1652,10 @@ impl Workspace {
                         include_submodules,
                     )
                     .map(|root| {
-                        let msg = tr_format!(OperationClonedRepositoryInto, root = root.display());
+                        let msg = tr_format!(
+                            OperationClonedRepositoryInto,
+                            root = crate::platform::path_text(&root)
+                        );
                         (root, msg)
                     });
                     let cloned_proxy_rule = if save_proxy_override {
@@ -1678,8 +1687,10 @@ impl Workspace {
                 self.runtime.write.run(move || {
                     let result = repo_admin::init_repository(&directory, initial_branch.as_deref())
                         .map(|root| {
-                            let msg =
-                                tr_format!(OperationInitializedRepository, root = root.display());
+                            let msg = tr_format!(
+                                OperationInitializedRepository,
+                                root = crate::platform::path_text(&root)
+                            );
                             (root, msg)
                         });
                     event(RepoOpEvent::AdminCreated {
@@ -1859,7 +1870,10 @@ impl Workspace {
                         &commit_or_branch,
                     )
                     .map(|root| {
-                        let msg = tr_format!(OperationCreatedLinkedWorktree, root = root.display());
+                        let msg = tr_format!(
+                            OperationCreatedLinkedWorktree,
+                            root = crate::platform::path_text(&root)
+                        );
                         (root, msg)
                     });
                     event(RepoOpEvent::AdminCreated {
@@ -1883,7 +1897,7 @@ impl Workspace {
                     repo_admin::lock_worktree(&target, &path, reason.as_deref())?;
                     Ok(Effect::Changed(tr_format!(
                         OperationLockedWorktree,
-                        path = path.display()
+                        path = crate::platform::path_text(&path)
                     )))
                 });
             }
@@ -1892,7 +1906,7 @@ impl Workspace {
                     repo_admin::unlock_worktree(&target, &path)?;
                     Ok(Effect::Changed(tr_format!(
                         OperationUnlockedWorktree,
-                        path = path.display()
+                        path = crate::platform::path_text(&path)
                     )))
                 });
             }
@@ -1911,7 +1925,7 @@ impl Workspace {
                     let dir_label = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
+                        .unwrap_or_else(|| crate::platform::path_text(&path));
                     let msg = if outcome.branch_deleted {
                         let branch_name = delete_branch
                             .as_ref()
@@ -1925,7 +1939,10 @@ impl Workspace {
                     } else if let Some(warn) = outcome.branch_warning {
                         tr_format!(OperationRemovedLinkedWorktree, dir_label, warn)
                     } else {
-                        tr_format!(OperationRemovedLinkedWorktreePath, path = path.display())
+                        tr_format!(
+                            OperationRemovedLinkedWorktreePath,
+                            path = crate::platform::path_text(&path)
+                        )
                     };
                     Ok(Effect::Changed(msg))
                 });
