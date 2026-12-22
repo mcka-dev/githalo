@@ -6,10 +6,12 @@ mod editor;
 pub use editor::{CompareDocument, DraftBlock, IndexDocument, IndexRevision, compare_drafts};
 mod conflicts;
 mod local;
+mod numstat;
 mod patch;
 pub use conflicts::ConflictSelection;
 pub use local::FileOperation;
 pub(crate) use local::apply_files;
+pub use numstat::{LineCounts, LineStats};
 
 pub use commit::{
     CommitOptions, CommitPreview, CommitScope, CommitSelection, amend_with_scope, commit,
@@ -1833,6 +1835,40 @@ mod tests {
     fn git_text(target: &WorktreeTarget, args: &[&str]) -> String {
         let bytes = checked(git::read_command(&target.root).args(args), "read test data").unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn line_stats_separate_index_worktree_renames_and_untracked_text() {
+        let (_dir, target) = command_repo();
+        let root = &target.root;
+        let path = Path::new("file [1]");
+        fs::write(root.join(path), "original\nsecond\nthird\n").unwrap();
+        run_git(root, &["add", "-u"]);
+        run_git(root, &["mv", "file 1", "renamed"]);
+        fs::write(root.join(path), "original\nsecond\n").unwrap();
+        fs::write(root.join("new"), "a\r\nb").unwrap();
+        fs::write(root.join("binary"), b"a\0b").unwrap();
+        let snapshot = changes(&target).unwrap();
+        let stats = LineStats::read(&snapshot, || true);
+        let counts = |added, deleted| Some(LineCounts { added, deleted });
+        assert_eq!(stats.get(DiffSide::Staged, path), counts(2, 0));
+        assert_eq!(stats.get(DiffSide::Unstaged, path), counts(0, 1));
+        assert_eq!(
+            stats.get(DiffSide::Staged, Path::new("renamed")),
+            counts(0, 0)
+        );
+        assert_eq!(
+            stats.get(DiffSide::Unstaged, Path::new("new")),
+            counts(2, 0)
+        );
+        assert_eq!(stats.get(DiffSide::Unstaged, Path::new("binary")), None);
+        let cancelled = LineStats::read(&snapshot, || false);
+        assert!(cancelled.get(DiffSide::Staged, path).is_none());
+        assert!(
+            cancelled
+                .get(DiffSide::Unstaged, Path::new("new"))
+                .is_none()
+        );
     }
 
     #[test]

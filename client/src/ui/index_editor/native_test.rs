@@ -197,6 +197,11 @@ fn native_workflow_round_trip() {
                                         }
                                         match undo_step {
                                             0 => {
+                                                use super::super::repo_tabs::native_test::take_bounds;
+                                                let Some(total) = take_bounds("lines-2-1") else { return false };
+                                                let file = take_bounds("lines-1-1").expect("file.txt counts");
+                                                assert!(total.size.width > px(20.) && file.size.width > px(20.));
+                                                assert!(file.top() >= total.bottom());
                                                 key(w, cx, "ctrl-alt-r");
                                             }
                                             1 | 3 => {

@@ -209,6 +209,10 @@ impl DailyState {
     pub fn display_diff(&self) -> Option<&Arc<ChangeDiff>> {
         self.diff.as_ref().or(self.preview.as_ref())
     }
+    // The same status snapshot can be reused after the worktree content changes.
+    pub fn changes_request(&self) -> u64 {
+        self.changes_request
+    }
     pub fn preview_request(&self) -> u64 {
         self.diff_request
     }

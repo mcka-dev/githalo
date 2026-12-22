@@ -1,5 +1,5 @@
 pub mod filters;
-mod git_paths;
+pub(crate) mod git_paths;
 pub(crate) mod ignored;
 pub mod large;
 pub mod search;

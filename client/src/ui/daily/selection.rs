@@ -20,7 +20,7 @@ fn span(rows: &[CommitTreeRow], index: usize) -> Option<Range<usize>> {
 // File indices refer to the full tree. Folding and check marks do not change this order.
 pub(in crate::ui) struct WorkingSelection {
     snapshot: Weak<ChangesSnapshot>,
-    rows: Rc<Vec<CommitTreeRow>>,
+    rows: Arc<Vec<CommitTreeRow>>,
     indices: Vec<usize>,
     anchor: usize,
     lead: usize,
@@ -38,7 +38,7 @@ pub(in crate::ui) struct WorkingSelection {
 impl WorkingSelection {
     fn new(
         snapshot: &Arc<ChangesSnapshot>,
-        rows: Rc<Vec<CommitTreeRow>>,
+        rows: Arc<Vec<CommitTreeRow>>,
         split: bool,
         grouped: bool,
     ) -> Self {
@@ -480,7 +480,7 @@ mod tests {
             let (rows, _) =
                 build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
             let index = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
-            let pair = WorkingSelection::new(&snap, Rc::new(rows), split, false)
+            let pair = WorkingSelection::new(&snap, Arc::new(rows), split, false)
                 .update(None, None, index, Gesture::All)
                 .unwrap();
             assert_eq!(pair.len(), 2);
@@ -509,7 +509,7 @@ mod tests {
         std::fs::write(root.join("a"), "local\n").unwrap();
         let snap = Arc::new(staging::changes(&target).unwrap());
         let (rows, _) = build_commit_tree_rows(&snap, true, true, None, &WorkingFilter::default());
-        let rows = Rc::new(rows);
+        let rows = Arc::new(rows);
         let files: Vec<_> = (0..rows.len())
             .filter(|&i| file(&rows, i).is_some())
             .collect();
@@ -574,7 +574,7 @@ mod tests {
         }
         let snap = Arc::new(staging::changes(&target).unwrap());
         let (rows, _) = build_commit_tree_rows(&snap, true, true, None, &WorkingFilter::default());
-        let rows = Rc::new(rows);
+        let rows = Arc::new(rows);
         let folder = |name| {
             rows.iter()
                 .position(|row| {
@@ -662,7 +662,7 @@ mod tests {
             for grouped in [true, false] {
                 let (rows, _) =
                     build_commit_tree_rows(&snap, split, grouped, None, &WorkingFilter::default());
-                let rows = Rc::new(rows);
+                let rows = Arc::new(rows);
                 let collapsed = rows
                     .iter()
                     .filter_map(|row| match row {
@@ -717,7 +717,7 @@ mod tests {
                 let (rows, stats) = build_commit_tree_rows(&snap, split, grouped, None, &filter);
                 assert_eq!(stats.checked_count, 1);
                 let lead = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
-                let selection = WorkingSelection::new(&snap, Rc::new(rows), split, grouped)
+                let selection = WorkingSelection::new(&snap, Arc::new(rows), split, grouped)
                     .update(None, None, lead, Gesture::All)
                     .unwrap();
                 assert_eq!(selection.len(), 3);
@@ -782,7 +782,7 @@ mod tests {
                 let (rows, _) =
                     build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
                 let lead = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
-                let group = WorkingSelection::new(&snap, Rc::new(rows), split, false)
+                let group = WorkingSelection::new(&snap, Arc::new(rows), split, false)
                     .update(None, None, lead, Gesture::All)
                     .unwrap();
                 assert_eq!(group.len(), 2);
@@ -810,7 +810,7 @@ mod tests {
         for split in [true, false] {
             let (rows, _) =
                 build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
-            let rows = Rc::new(rows);
+            let rows = Arc::new(rows);
             for lead in (0..rows.len()).filter(|&i| file(&rows, i).is_some()) {
                 let group = WorkingSelection::new(&snap, rows.clone(), split, false)
                     .update(None, None, lead, Gesture::All)
@@ -833,7 +833,7 @@ mod tests {
         let snap = Arc::new(staging::changes(&target).unwrap());
         let (rows, _) =
             build_commit_tree_rows(&snap, false, false, None, &WorkingFilter::default());
-        let rows = Rc::new(rows);
+        let rows = Arc::new(rows);
         let select = |paths: &[&str]| {
             let mut group: Option<WorkingSelection> = None;
             for &path in paths {

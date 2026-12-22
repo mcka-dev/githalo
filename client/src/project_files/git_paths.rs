@@ -10,7 +10,7 @@ use std::time::Duration;
 /// Read at most cap + 1 bytes. A search may display a partial list, but
 /// check-ignore must reject truncated input or output. Drain both pipes
 /// concurrently and stop the whole process group on cancellation.
-pub(super) fn read(
+pub(crate) fn read(
     mut cmd: Command,
     input: Option<&[u8]>,
     cap: usize,

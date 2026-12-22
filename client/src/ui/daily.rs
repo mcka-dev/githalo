@@ -33,6 +33,7 @@ use super::history::{
 
 mod columns;
 mod conflicts;
+mod line_counts;
 pub(super) use conflicts::ConflictConfirmation;
 mod selection;
 use super::list_keys::Gesture;
@@ -642,7 +643,7 @@ struct CommitTreeCache {
     group_by_dir: bool,
     visible: Option<Rc<Vec<usize>>>,
     inclusion_version: u64,
-    rows: Option<Rc<Vec<CommitTreeRow>>>,
+    rows: Option<Arc<Vec<CommitTreeRow>>>,
     matches: Option<Rc<Vec<usize>>>,
     stats: CommitTreeStats,
 }
@@ -664,6 +665,7 @@ pub(super) struct DailyUi {
     inclusion_version: u64,
     last_pruned_snapshot: Option<Weak<ChangesSnapshot>>,
     tree_cache: std::cell::RefCell<CommitTreeCache>,
+    line_counts: std::cell::RefCell<line_counts::Cache>,
     file_selection: Option<Rc<WorkingSelection>>,
     cleared_selection: Option<Weak<ChangesSnapshot>>,
     pub(super) files_scroll: UniformListScrollHandle,
@@ -734,6 +736,7 @@ impl Default for DailyUi {
             inclusion_version: 0,
             last_pruned_snapshot: None,
             tree_cache: std::cell::RefCell::new(CommitTreeCache::default()),
+            line_counts: Default::default(),
             file_selection: None,
             cleared_selection: None,
             files_scroll: UniformListScrollHandle::new(),
@@ -906,6 +909,13 @@ impl DesktopView {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
         }
         let worktree = self.active_worktree().cloned();
+        if self.daily_ui.worktree != worktree
+            || self.workspace.daily.changes.is_none()
+            || self.workspace.panel != Panel::Commit
+            || !self.commit_staging_view
+        {
+            *self.daily_ui.line_counts.get_mut() = Default::default();
+        }
         if self.daily_ui.worktree != worktree {
             self.daily_ui.worktree = worktree;
             self.daily_ui.amend = None;
@@ -2684,7 +2694,7 @@ impl DesktopView {
         &self,
         snapshot: &Arc<ChangesSnapshot>,
         cx: &mut Context<Self>,
-    ) -> (Rc<Vec<CommitTreeRow>>, CommitTreeStats) {
+    ) -> (Arc<Vec<CommitTreeRow>>, CommitTreeStats) {
         let weak = Arc::downgrade(snapshot);
         let mut cache = self.daily_ui.tree_cache.borrow_mut();
         let staging_view = self.commit_staging_view;
@@ -2741,7 +2751,7 @@ impl DesktopView {
                     let cache = view.daily_ui.tree_cache.get_mut();
                     cache.visible = None;
                     cache.matches = None;
-                    cache.rows = Some(Rc::new(rows));
+                    cache.rows = Some(Arc::new(rows));
                     cache.stats = stats;
                     cache.build = None;
                     cx.notify();
@@ -2757,7 +2767,7 @@ impl DesktopView {
             );
             cache.visible = None;
             cache.matches = None;
-            cache.rows = Some(Rc::new(rows));
+            cache.rows = Some(Arc::new(rows));
             cache.stats = stats;
         }
         (cache.rows.clone().unwrap_or_default(), cache.stats)
@@ -3061,6 +3071,7 @@ impl DesktopView {
         if rows.is_empty() {
             return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
         }
+        self.sync_line_counts(snapshot, &rows, cx);
         let visible = self.visible_working_rows(&rows);
         let panel = div()
             .id("commit-changes")
@@ -3161,7 +3172,7 @@ impl DesktopView {
         &self,
         id: &'static str,
         snapshot: &Arc<ChangesSnapshot>,
-        rows: &Rc<Vec<CommitTreeRow>>,
+        rows: &Arc<Vec<CommitTreeRow>>,
         range: Range<usize>,
         scroll: &UniformListScrollHandle,
         cx: &mut Context<Self>,
@@ -3323,6 +3334,7 @@ impl DesktopView {
                     .child(selection_count_label(selected, file_count)),
             )
             .child(div().flex_1())
+            .children(self.working_line_counts(row_idx))
             .when(show_stage_btn, |row| {
                 let tip = if is_stage {
                     tr!(COMMIT_STAGE_ALL)
@@ -3473,6 +3485,7 @@ impl DesktopView {
                     .text_color(rgb(theme().subtle))
                     .child(selection_count_label(selected, file_count)),
             )
+            .children(self.working_line_counts(row_idx))
             .when(show_stage_btn, |row| {
                 let tip = if in_group {
                     if is_stage {
@@ -3789,6 +3802,7 @@ impl DesktopView {
                         .child(mark),
                 )
             })
+            .children(self.working_line_counts(row_idx))
             .when(staging_view, |row| {
                 if is_conflicted {
                     row.child(div().w(px(20.)).flex_shrink_0())
