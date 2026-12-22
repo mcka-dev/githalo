@@ -86,7 +86,8 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         let daily = &self.workspace.daily;
-        if self.working_patch_open()
+        if self.overlay.is_none()
+            && self.working_patch_open()
             && !daily.diff_loading
             && daily.diff.as_ref().is_some_and(|d| {
                 d.file == file

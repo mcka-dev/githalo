@@ -15,6 +15,7 @@ use super::components::{Icon, icon, icon_button, theme};
 use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
 
 mod edit_menu;
+mod paths;
 
 actions!(
     text_field,
@@ -38,6 +39,8 @@ actions!(
         SelectHome,
         SelectEnd,
         Newline,
+        AcceptPath,
+        DismissPaths,
         SelectAll,
         Cut,
         Copy,
@@ -48,6 +51,10 @@ actions!(
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings());
+}
+
+fn bindings() -> Vec<KeyBinding> {
     const CONTEXT: Option<&str> = Some("TextField");
     const MULTILINE: Option<&str> = Some("TextField && multiline");
     let (
@@ -116,6 +123,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", SelectUp, MULTILINE),
         KeyBinding::new("shift-down", SelectDown, MULTILINE),
         KeyBinding::new("enter", Newline, MULTILINE),
+        KeyBinding::new("tab", AcceptPath, Some("TextField && PathCompletion")),
+        KeyBinding::new("escape", DismissPaths, Some("TextField && PathCompletion")),
         KeyBinding::new(home, Home, CONTEXT),
         KeyBinding::new(end, End, CONTEXT),
         KeyBinding::new(select_home, SelectHome, CONTEXT),
@@ -130,7 +139,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     if !cfg!(target_os = "macos") {
         bindings.push(KeyBinding::new("ctrl-y", Redo, CONTEXT));
     }
-    cx.bind_keys(bindings);
+    bindings
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +192,7 @@ pub(super) struct TextField {
     layout: Option<FieldLayout>,
     dragging: bool,
     edit_menu: Option<EditMenu>,
+    paths: Option<Box<paths::Suggestions>>,
     /// 多行模式下由鼠标滚轮控制的垂直滚动偏移。
     scroll_y: Pixels,
     /// 为 true 时下一帧 layout 将光标自动滚入视口；滚轮滚动时保持 false 防止被弹回。
@@ -235,6 +245,7 @@ impl TextField {
             layout: None,
             dragging: false,
             edit_menu: None,
+            paths: None,
             scroll_y: px(0.),
             follow_caret: true,
             undo_stack: Vec::new(),
@@ -318,6 +329,7 @@ impl TextField {
         self.marked = None;
         self.layout = None;
         self.edit_menu = None;
+        self.paths = None;
         self.scroll_y = px(0.);
         self.follow_caret = true;
         self.undo_stack.clear();
@@ -374,6 +386,7 @@ impl TextField {
     }
 
     pub(super) fn undo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.paths = None;
         if self.is_composing() {
             return;
         }
@@ -400,6 +413,7 @@ impl TextField {
     }
 
     pub(super) fn redo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.paths = None;
         if self.is_composing() {
             return;
         }
@@ -538,6 +552,7 @@ impl TextField {
     }
 
     fn move_caret(&mut self, target: usize, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        self.paths = None;
         self.edit_menu = None;
         if !extend {
             self.anchor = target;
@@ -625,6 +640,7 @@ impl TextField {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.paths = None;
         self.focus.focus(window, cx);
         window.request_virtual_keyboard();
         let target = self.byte_at(event.position);
@@ -848,6 +864,7 @@ impl EntityInputHandler for TextField {
         self.text.replace_range(target.clone(), &text);
         self.anchor = target.start + text.len();
         self.caret = self.anchor;
+        self.filter_paths(target, &text);
         self.marked = None;
         self.layout = None;
         self.follow_caret = true;
@@ -863,6 +880,7 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let was_marked = self.marked.is_some();
+        self.paths = None;
         let target = range
             .map(|range| self.byte_range(range))
             .or_else(|| self.marked.clone())
@@ -1073,6 +1091,9 @@ impl TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        if !focused || self.edit_menu.is_some() {
+            self.paths = None;
+        }
         let line_height = Self::scaled_line_height(window);
         let measure_entity = cx.entity();
         let paint_entity = cx.entity();
@@ -1170,6 +1191,8 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .key_context(if self.edit_menu.is_some() {
                 "TextField EditMenuTarget EditMenuOpen"
+            } else if self.paths.is_some() {
+                "TextField multiline EditMenuTarget PathCompletion"
             } else if self.multiline {
                 "TextField multiline EditMenuTarget"
             } else {
@@ -1215,10 +1238,10 @@ impl Render for TextField {
             .on_action(
                 cx.listener(|field, _: &SelectWordRight, w, cx| field.step_word(true, true, w, cx)),
             )
-            .on_action(cx.listener(|field, _: &Up, w, cx| field.move_vertical(false, false, w, cx)))
-            .on_action(
-                cx.listener(|field, _: &Down, w, cx| field.move_vertical(true, false, w, cx)),
-            )
+            .on_action(cx.listener(|field, _: &Up, w, cx| field.step_or_move(false, w, cx)))
+            .on_action(cx.listener(|field, _: &Down, w, cx| field.step_or_move(true, w, cx)))
+            .on_action(cx.listener(|field, _: &AcceptPath, w, cx| field.accept_path(w, cx)))
+            .on_action(cx.listener(|field, _: &DismissPaths, _, cx| field.dismiss_paths(cx)))
             .on_action(
                 cx.listener(|field, _: &SelectUp, w, cx| field.move_vertical(false, true, w, cx)),
             )
@@ -1240,7 +1263,9 @@ impl Render for TextField {
                 cx.listener(|field, _: &SelectEnd, w, cx| field.move_line_edge(true, true, w, cx)),
             )
             .on_action(cx.listener(|field, _: &Newline, w, cx| {
-                if !field.is_composing() {
+                if field.paths.is_some() {
+                    field.accept_path(w, cx);
+                } else if !field.is_composing() {
                     field.replace_text_in_range(None, "\n", w, cx);
                 }
             }))
@@ -1268,7 +1293,9 @@ impl Render for TextField {
                 field.gap(px(5.)).child(icon(Icon::Search, theme().subtle))
             })
             .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()));
-        let input = self.attach_edit_menu(input, window, cx);
+        let input = self
+            .attach_edit_menu(input, window, cx)
+            .children(self.path_popup(window, cx));
         if !self.search {
             return input.into_any_element();
         }

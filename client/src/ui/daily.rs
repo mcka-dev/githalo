@@ -2295,6 +2295,7 @@ impl DesktopView {
 
         let commit_box = div()
             .key_context("CommitMessageInput")
+            .on_action(cx.listener(Self::complete_commit_path))
             .flex()
             .flex_col()
             .flex_shrink_0()

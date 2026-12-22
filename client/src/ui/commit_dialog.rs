@@ -1,3 +1,6 @@
+#[cfg(all(test, windows))]
+mod native_test;
+
 use crate::ui::list_keys::RowKeys;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +13,9 @@ use crate::ui::list_keys::ScrollKeys;
 use githalo::{
     history::{self, Commit},
     i18n::msg,
-    staging::{ChangeKind, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, FileChange},
+    staging::{
+        ChangeKind, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
+    },
     tr, tr_format,
     workspace::{Action, Panel},
     worktree::WorktreeTarget,
@@ -24,7 +29,7 @@ use super::{
     CommitAndPushNow, CommitNow, DesktopView, TextField,
     components::*,
     daily::{WorkingSelection, check_indicator},
-    overlay::{Dialog, Overlay, dialog_heading},
+    overlay::{Dialog, Overlay, cursor_menu, dialog_heading, menu_item_row, menu_panel},
     text_field,
 };
 
@@ -125,8 +130,14 @@ impl MessageLog {
     }
 }
 
+struct FileMenu {
+    position: gpui::Point<Pixels>,
+    path: Rc<Path>,
+}
+
 pub(super) struct CommitDialog {
     file_cursor: Option<usize>,
+    file_menu: Option<Box<FileMenu>>,
     file_scroll: gpui::UniformListScrollHandle,
     target: WorktreeTarget,
     source: Option<Source>,
@@ -143,6 +154,26 @@ pub(super) struct CommitDialog {
 }
 
 impl CommitDialog {
+    fn preview_file(
+        &self,
+        snapshot: &ChangesSnapshot,
+        index: usize,
+    ) -> Option<(DiffSide, FileChange)> {
+        let (side, file) = match self.source(Some(snapshot)) {
+            Source::Staged => (DiffSide::Staged, snapshot.staged.get(index)?),
+            Source::Local => (DiffSide::Unstaged, snapshot.unstaged.get(index)?),
+            Source::Selected => {
+                let (side, path) = self.selected.as_ref()?.entries().nth(index)?;
+                let files = match side {
+                    DiffSide::Staged => &snapshot.staged,
+                    DiffSide::Unstaged => &snapshot.unstaged,
+                };
+                (side, files.iter().find(|f| f.path == path)?)
+            }
+        };
+        Some((side, file.clone()))
+    }
+
     fn toggle_file(&mut self, source: Source, path: &std::path::Path, checked: bool) {
         if source == Source::Staged {
             if checked {
@@ -160,6 +191,7 @@ impl CommitDialog {
             target,
             source: None,
             file_cursor: None,
+            file_menu: None,
             file_scroll: gpui::UniformListScrollHandle::new(),
             selected: None,
             selection: BTreeMap::new(),
@@ -232,6 +264,102 @@ impl CommitDialog {
 }
 
 impl DesktopView {
+    fn preview_commit_file(&mut self, expected: Option<&Path>, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::Commit(form))) = &self.overlay else {
+            return;
+        };
+        let Some(snapshot) = self.form_snapshot(form) else {
+            return;
+        };
+        let Some((side, file)) = form
+            .file_cursor
+            .and_then(|i| form.preview_file(snapshot, i))
+        else {
+            return;
+        };
+        if expected.is_some_and(|path| path != file.path) {
+            return;
+        }
+        if let Some(snapshot) = self.workspace.daily.changes.clone() {
+            self.compare_working_file(snapshot, side, file, cx);
+        }
+    }
+
+    fn commit_file_menu(&self, form: &CommitDialog, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let FileMenu { position, path } = form.file_menu.as_deref()?;
+        let show = menu_item_row(
+            "commit-file-show",
+            tr!(WORKFLOW_SHOW).into(),
+            false,
+            Some(file_name(path)),
+        );
+        #[cfg(all(test, windows))]
+        let show = super::repo_tabs::native_test::track(show);
+        let panel = menu_panel("commit-file-menu", px(256.), px(96.))
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                if let Some(form) = view.commit_form_mut() {
+                    form.file_menu = None;
+                    cx.notify();
+                }
+            }))
+            .child(show.on_click(cx.listener(|view, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(menu) = view.commit_form_mut().and_then(|f| f.file_menu.take()) {
+                    cx.notify();
+                    view.preview_commit_file(Some(&menu.path), cx);
+                }
+            })));
+        Some(
+            gpui::deferred(cursor_menu(*position).child(panel))
+                .with_priority(3)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn complete_commit_path(
+        &mut self,
+        _: &super::CompleteCommitPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.draft().cloned() else {
+            return;
+        };
+        if !draft.focus_handle(cx).is_focused(window) || draft.read(cx).is_composing() {
+            return;
+        }
+        let Some(snapshot) = self
+            .workspace
+            .daily
+            .changes
+            .as_deref()
+            .filter(|s| Some(&s.worktree) == self.active_worktree())
+        else {
+            return;
+        };
+        let paths: Vec<&Path> = match &self.overlay {
+            Some(Overlay::Dialog(Dialog::Commit(form))) if self.form_snapshot(form).is_some() => {
+                match form.source(Some(snapshot)) {
+                    Source::Staged => snapshot.staged.iter().map(|f| f.path.as_path()).collect(),
+                    Source::Local => snapshot.unstaged.iter().map(|f| f.path.as_path()).collect(),
+                    Source::Selected => form
+                        .selected
+                        .iter()
+                        .flat_map(|group| group.entries().map(|(_, p)| p))
+                        .collect(),
+                }
+            }
+            None => snapshot
+                .staged
+                .iter()
+                .chain(&snapshot.unstaged)
+                .map(|f| f.path.as_path())
+                .collect(),
+            _ => return,
+        };
+        draft.update(cx, |field, cx| field.complete_paths(paths, window, cx));
+    }
+
     #[cfg(all(test, windows))]
     pub(in crate::ui) fn test_commit_log_status(&self, oid: &str) -> (Option<usize>, bool) {
         let Some(Overlay::Dialog(Dialog::Commit(form))) = &self.overlay else {
@@ -300,6 +428,12 @@ impl DesktopView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(form) = self.commit_form_mut()
+            && form.file_menu.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
         #[cfg(windows)]
         if let Some(form) = self.commit_form_mut()
             && form.spelling.take().is_some()
@@ -836,45 +970,85 @@ impl DesktopView {
                             Source::Local => file.is_some_and(|f| form.includes_local(f)),
                             Source::Selected => true,
                         };
+                        let clicked_path = Rc::<Path>::from(path);
+                        let menu_path = clicked_path.clone();
+                        let toggle_path = clicked_path.clone();
+                        let row = div().id(("commit-form-file", index));
+                        #[cfg(all(test, windows))]
+                        let row = if index == 0 {
+                            super::repo_tabs::native_test::track_as(row, "commit-first-file".into())
+                        } else {
+                            row
+                        };
                         Some(
-                            div()
-                                .id(("commit-form-file", index))
-                                .when(form.file_cursor == Some(index), |r| {
-                                    r.bg(rgb(theme().active))
-                                })
-                                .h(px(28.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .when(enabled, |row| {
-                                    let toggle_path = path.to_owned();
-                                    row.role(Role::CheckBox)
-                                        .aria_toggled(if checked {
-                                            Toggled::True
-                                        } else {
-                                            Toggled::False
-                                        })
-                                        .button_feedback()
-                                        .on_click(cx.listener(move |view, _, _, cx| {
+                            row.when(form.file_cursor == Some(index), |r| {
+                                r.bg(rgb(theme().active))
+                            })
+                            .h(px(28.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .selectable_button_feedback(form.file_cursor == Some(index))
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(form) = view.commit_form_mut() {
+                                        form.file_cursor = Some(index);
+                                        form.file_menu = Some(Box::new(FileMenu {
+                                            position: event.position,
+                                            path: menu_path.clone(),
+                                        }));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
+                                let Some(form) = view.commit_form_mut() else {
+                                    return;
+                                };
+                                form.file_cursor = Some(index);
+                                cx.notify();
+                                if event.click_count() == 2 {
+                                    view.preview_commit_file(Some(&clicked_path), cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .id(("commit-check", index))
+                                    .pl(px(8.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .child(check_indicator(checked))
+                                    .role(Role::CheckBox)
+                                    .aria_label(file_name(path))
+                                    .aria_toggled(if checked {
+                                        Toggled::True
+                                    } else {
+                                        Toggled::False
+                                    })
+                                    .aria_disabled(!enabled)
+                                    .when(enabled, |mark| {
+                                        mark.on_click(cx.listener(move |view, _, _, cx| {
+                                            cx.stop_propagation();
                                             if let Some(form) = view.commit_form_mut() {
                                                 form.file_cursor = Some(index);
                                                 form.toggle_file(source, &toggle_path, checked);
                                                 cx.notify();
                                             }
                                         }))
-                                })
-                                .child(
-                                    check_indicator(checked)
-                                        .when(!enabled, |mark| mark.opacity(0.5)),
-                                )
-                                .child(super::file_icons::file_type_icon(path).size(px(16.)))
-                                .child(elide(file_name(path)).w(px(200.)))
-                                .child(
-                                    elide(directory_name(path))
-                                        .flex_1()
-                                        .text_color(rgb(theme().muted)),
-                                ),
+                                    })
+                                    .when(!enabled, |mark| mark.opacity(0.5)),
+                            )
+                            .child(super::file_icons::file_type_icon(path).size(px(16.)))
+                            .child(elide(file_name(path)).w(px(200.)))
+                            .child(
+                                elide(directory_name(path))
+                                    .flex_1()
+                                    .text_color(rgb(theme().muted)),
+                            ),
                         )
                     })
                     .collect()
@@ -936,16 +1110,20 @@ impl DesktopView {
                     if let Some(form) = view.commit_form_mut() {
                         form.source = Some(value);
                         form.file_cursor = None;
+                        form.file_menu = None;
                         form.file_scroll = gpui::UniformListScrollHandle::new();
                         cx.notify();
                     }
                 }),
             )
         };
+        let can_preview = git_ready && form.file_cursor.is_some_and(|i| i < rows);
         div().min_h_0().child(
             div()
                 .id("commit-form")
+                .children(self.commit_file_menu(form, cx))
                 .key_context("CommitMessageInput")
+                .on_action(cx.listener(Self::complete_commit_path))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -967,6 +1145,7 @@ impl DesktopView {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(px(8.))
                         .items_center()
                         .when(form.selected.is_some(), |row| {
@@ -990,7 +1169,22 @@ impl DesktopView {
                             cx,
                         ))
                         .child(div().flex_1())
-                        .child(tr_format!(CommitFormFileCount, count)),
+                        .child(tr_format!(CommitFormFileCount, count))
+                        .child(
+                            command_button(
+                                "commit-show-changes",
+                                tr!(WORKFLOW_SHOW),
+                                false,
+                                can_preview,
+                            )
+                            .when(can_preview, |button| {
+                                button.on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.preview_commit_file(None, cx)
+                                    }),
+                                )
+                            }),
+                        ),
                 )
                 .child(
                     div()
@@ -1441,6 +1635,12 @@ mod tests {
         let snapshot = changes(&target).unwrap();
         let mut form = CommitDialog::new(target, CommitOptions::default());
         assert_eq!(form.scope(&snapshot), CommitScope::AllStaged);
+        let (side, file) = form.preview_file(&snapshot, 0).unwrap();
+        assert_eq!(side, DiffSide::Staged);
+        let staged = githalo::staging::diff(&snapshot, side, &file).unwrap();
+        assert!(staged.text.contains("+staged"));
+        assert!(!staged.text.contains("local edit"));
+        assert!(form.preview_file(&snapshot, 2).is_none());
         form.excluded_staged.insert("b.txt".into());
         assert_eq!(
             form.scope(&snapshot),
@@ -1450,6 +1650,11 @@ mod tests {
             }
         );
         form.source = Some(Source::Local);
+        let (side, file) = form.preview_file(&snapshot, 0).unwrap();
+        assert_eq!(side, DiffSide::Unstaged);
+        let local = githalo::staging::diff(&snapshot, side, &file).unwrap();
+        assert!(local.text.contains("-staged"));
+        assert!(local.text.contains("+local edit"));
         assert_eq!(
             form.scope(&snapshot),
             CommitScope::CheckedPaths {

@@ -162,6 +162,7 @@ actions!(
         RenameSelectedBranch,
         DeleteSelectedBranch,
         SaveFile,
+        CompleteCommitPath,
         CommitNow,
         CommitAndPushNow,
         LogExpand,
@@ -401,6 +402,11 @@ fn main_bindings() -> impl IntoIterator<Item = KeyBinding> {
         ),
         KeyBinding::new(primary_keystroke!("b"), ToggleBranches, Some("GitClient")),
         KeyBinding::new(primary_keystroke!("s"), SaveFile, Some("GitClient")),
+        KeyBinding::new(
+            "ctrl-space",
+            CompleteCommitPath,
+            Some("CommitMessageInput > TextField"),
+        ),
         KeyBinding::new(
             primary_keystroke!("enter"),
             CommitNow,
