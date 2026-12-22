@@ -47,6 +47,7 @@ pub(in crate::ui) fn double_click(id: &'static str, w: &Window, cx: &mut App) {
             MouseButton::Left,
             Default::default(),
             count,
+            Default::default(),
             w,
             cx,
         );
@@ -84,6 +85,7 @@ pub(in crate::ui) fn drag_right(
         MouseButton::Left,
         gpui::point(delta, px(0.)),
         1,
+        Default::default(),
         w,
         cx,
     );
@@ -100,13 +102,22 @@ pub(in crate::ui) fn drag_down(
         MouseButton::Left,
         gpui::point(px(0.), delta),
         1,
+        Default::default(),
         w,
         cx,
     );
 }
 
 fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: &mut App) {
-    pointer_gesture(position, button, Default::default(), 1, w, cx);
+    pointer_gesture(
+        position,
+        button,
+        Default::default(),
+        1,
+        Default::default(),
+        w,
+        cx,
+    );
 }
 
 fn pointer_gesture(
@@ -114,6 +125,7 @@ fn pointer_gesture(
     button: MouseButton,
     delta: gpui::Point<Pixels>,
     click_count: usize,
+    modifiers: gpui::Modifiers,
     w: &Window,
     cx: &mut App,
 ) {
@@ -132,7 +144,7 @@ fn pointer_gesture(
                 button,
                 click_count,
                 first_mouse: false,
-                modifiers: Default::default(),
+                modifiers,
             }),
             cx,
         );
@@ -152,7 +164,7 @@ fn pointer_gesture(
                 position,
                 button,
                 click_count,
-                modifiers: Default::default(),
+                modifiers,
             }),
             cx,
         );
@@ -334,8 +346,151 @@ fn tab_close_step(
             );
             v.close_overlay(w, cx);
         }
-        27 => click(repo, Middle, false, w, cx),
+        27 => {
+            let scroll = v.project_scroll.0.borrow();
+            let b = v.project_tree_cursor().unwrap();
+            click_at(
+                scroll.base_handle.bounds_for_item(b).unwrap().center()
+                    + scroll.base_handle.offset(),
+                Left,
+                w,
+                cx,
+            );
+        }
         28 => {
+            w.defer(cx, |w, cx| {
+                for key in ["shift-up", "menu"] {
+                    assert!(
+                        w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
+                        "{key}"
+                    );
+                }
+            });
+        }
+        29 | 31 | 37 => {
+            use super::super::file_viewer::ProjectEntryMenuTarget;
+            let Some(MenuKind::ProjectEntry(ProjectEntryMenuTarget::Multiple(batch))) =
+                v.visible_menu(cx).cloned()
+            else {
+                panic!("expected a multi-selection popup at {step}")
+            };
+            let mixed = step == 37;
+            let expected = if mixed {
+                vec!["folder", "a.txt", "b.txt"]
+            } else {
+                vec!["a.txt", "b.txt"]
+            };
+            assert_eq!(
+                batch.paths.as_ref(),
+                expected.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+            );
+            // These are untracked files. Only open, delete and copy are common.
+            assert!(!batch.can_index(v));
+            let items = v.project_entry_menu_items(&ProjectEntryMenuTarget::Multiple(batch), cx);
+            assert_eq!(items.len(), if mixed { 4 } else { 6 });
+            v.close_overlay(w, cx);
+        }
+        30 | 32 => {
+            let scroll = v.project_scroll.0.borrow();
+            let i = if step == 30 { 2 } else { 0 };
+            click_at(
+                scroll.base_handle.bounds_for_item(i).unwrap().center()
+                    + scroll.base_handle.offset(),
+                Right,
+                w,
+                cx,
+            );
+        }
+        33 => {
+            use super::super::file_viewer::ProjectEntryMenuTarget;
+            assert!(matches!(
+                v.visible_menu(cx),
+                Some(MenuKind::ProjectEntry(ProjectEntryMenuTarget::Dir(_)))
+            ));
+            v.close_overlay(w, cx);
+        }
+        34 => {
+            let scroll = v.project_scroll.0.borrow();
+            click_at(
+                scroll.base_handle.bounds_for_item(1).unwrap().center()
+                    + scroll.base_handle.offset(),
+                Left,
+                w,
+                cx,
+            );
+        }
+        35 | 36 => {
+            if step == 36 {
+                assert!((0..3).all(|i| v.project_row_selected(i)));
+            }
+            let key = if step == 35 { "ctrl-a" } else { "shift-f10" };
+            w.defer(cx, move |w, cx| {
+                assert!(
+                    w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx),
+                    "{key}"
+                );
+            });
+        }
+        38 => {
+            let scroll = v.project_scroll.0.borrow();
+            let position = scroll.base_handle.bounds_for_item(0).unwrap().center()
+                + scroll.base_handle.offset();
+            pointer_gesture(
+                position,
+                Left,
+                Default::default(),
+                1,
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+        }
+        39 => {
+            assert!(!v.project_row_selected(0) && !v.workspace.tree[0].expanded);
+            assert!(v.project_row_selected(1) && v.project_row_selected(2));
+            w.defer(cx, |w, cx| {
+                assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+            });
+        }
+        40 => {
+            assert_eq!(v.workspace.open_project_files.len(), 2);
+            v.file_options.group = githalo::project_files::search::FileGrouping::Extension;
+            v.file_viewer_ui
+                .tree_filter
+                .update(cx, |field, cx| field.set_text("txt".into(), cx));
+        }
+        41 => {
+            use super::super::list_keys::Gesture;
+            let Some((rows, _)) = v.selected_search_hit(cx) else {
+                return false;
+            };
+            assert_eq!(rows.row_count(), 3);
+            assert!(v.project_single_selection());
+            v.select_project_row(0, Gesture::Single, cx);
+            v.move_search_selection(&super::super::list_keys::Move::Last, Gesture::Range, w, cx);
+            assert!(v.project_row_selected(0) && v.project_row_selected(1));
+            v.project_row_menu(0, gpui::point(px(300.), px(270.)), w, cx);
+        }
+        42 => {
+            use super::super::file_viewer::ProjectEntryMenuTarget;
+            let Some(MenuKind::ProjectEntry(ProjectEntryMenuTarget::Multiple(batch))) =
+                v.visible_menu(cx).cloned()
+            else {
+                panic!("expected a grouped search popup")
+            };
+            assert_eq!(batch.paths.len(), 2);
+            v.close_overlay(w, cx);
+            v.file_viewer_ui
+                .tree_filter
+                .update(cx, |field, cx| field.set_text("a.txt".into(), cx));
+            v.sync_file_search(cx);
+            assert!(!batch.current(v));
+        }
+        43 => click(repo, Middle, false, w, cx),
+        44 => {
             assert!(v.overlay.is_none());
             assert!(v.repo_tabs.ids().is_empty() && v.workspace.selected.is_none());
         }
@@ -359,6 +514,7 @@ fn native_tab_middle_click_and_close_all() {
                 .unwrap()
                 .success()
         );
+        std::fs::create_dir(path.join("folder")).unwrap();
         std::fs::write(path.join("a.txt"), "first").unwrap();
         std::fs::write(path.join("b.txt"), "second").unwrap();
         path.canonicalize().unwrap()
@@ -396,11 +552,11 @@ fn native_tab_middle_click_and_close_all() {
                     if advance {
                         step += 1;
                     }
-                    if step == 29 {
+                    if step == 45 {
                         break;
                     }
                 }
-                *done.lock().unwrap() = step == 29;
+                *done.lock().unwrap() = step == 45;
                 cx.update(|cx| cx.quit());
             })
             .detach();

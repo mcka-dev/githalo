@@ -116,10 +116,18 @@ impl DesktopView {
         &self,
         items: &mut Vec<AnyElement>,
         repo: &WorktreeTarget,
-        path: &Path,
+        target: &super::file_viewer::ProjectEntryMenuTarget,
         cx: &mut Context<Self>,
     ) {
+        use super::file_viewer::ProjectEntryMenuTarget as Target;
         use Command::*;
+        let (paths, batch) = match target {
+            Target::File(path) | Target::SearchFile { path, .. } => {
+                (std::rc::Rc::<[PathBuf]>::from([path.clone()]), None)
+            }
+            Target::Multiple(batch) if batch.can_index(self) => (batch.paths.clone(), Some(batch)),
+            _ => return,
+        };
         for (id, command) in [
             ("pf-trace", Investigate),
             ("pf-exec", SetExec),
@@ -129,13 +137,23 @@ impl DesktopView {
             ("pf-remove-index", Remove),
         ] {
             let repo = repo.clone();
-            let path = path.to_owned();
-            let expected = path.clone();
+            if batch.is_some() && command == Investigate {
+                continue;
+            }
+            let paths = paths.clone();
+            let expected = paths.clone();
+            let batch = batch.cloned();
             items.push(self.git_menu_item(
                 id,
                 command.label(),
                 "",
-                move |v| v.project_command_available(command, &expected),
+                move |v| {
+                    if let Some(batch) = &batch {
+                        batch.can_index(v)
+                    } else {
+                        v.project_command_available(command, &expected[0])
+                    }
+                },
                 cx,
                 move |v, _, w, cx| {
                     v.close_overlay(w, cx);
@@ -144,10 +162,10 @@ impl DesktopView {
                     }
                     if command == Investigate {
                         if let Some(oid) = v.local_head() {
-                            v.open_investigate(oid, path.clone(), w, cx);
+                            v.open_investigate(oid, paths[0].clone(), w, cx);
                         }
                     } else {
-                        v.open_local_files(command, vec![path.clone()], w, cx);
+                        v.open_local_files(command, paths.to_vec(), w, cx);
                     }
                 },
             ));

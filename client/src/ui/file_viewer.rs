@@ -35,6 +35,7 @@ use super::repo_tabs::CloseScope;
 use super::{Confirm, DesktopView, TextField, text_field};
 use githalo::project_files::filters::{Flags, Rule, file_key};
 mod filters;
+pub(super) mod selection;
 
 pub(super) struct FileTabTarget {
     worktree: WorktreeTarget,
@@ -149,6 +150,7 @@ pub(super) struct FileViewerUi {
     filter_scrollbar: super::scrollbar::ListScrollbar,
     pub(super) goto_bar_open: bool,
     pub(super) selected_tree_path: Option<PathBuf>,
+    pub(super) selection: Option<selection::Selection>,
     pub(super) pending_focus_path: Option<PathBuf>,
     pub(super) pending_inline_blame: BTreeSet<PathBuf>,
     pub(super) force_reload_paths: HashSet<PathBuf>,
@@ -220,6 +222,7 @@ impl FileViewerUi {
             filter_scrollbar: Default::default(),
             goto_bar_open: false,
             selected_tree_path: None,
+            selection: None,
             pending_focus_path: None,
             pending_inline_blame: BTreeSet::new(),
             force_reload_paths: HashSet::new(),
@@ -336,6 +339,7 @@ impl FileViewerUi {
 
 #[derive(Clone)]
 pub(super) enum ProjectEntryMenuTarget {
+    Multiple(Rc<selection::Batch>),
     File(PathBuf),
     SearchFile {
         path: PathBuf,
@@ -371,8 +375,10 @@ pub(super) struct ProjectEntryForm {
 }
 
 pub(super) struct DeleteProjectEntryDialog {
-    pub(super) path: PathBuf,
-    pub(super) is_dir: bool,
+    repo: WorktreeTarget,
+    paths: Rc<[PathBuf]>,
+    summary: SharedString,
+    folders: bool,
 }
 
 pub(super) struct GutterHunkPreviewDialog {
@@ -462,6 +468,7 @@ impl DesktopView {
             self.panes.cancel_if("results-divider");
             self.file_search_ui = Default::default();
             self.file_viewer_ui.worktree = worktree;
+            self.file_viewer_ui.selection = None;
             self.file_viewer_ui.selected_tree_path = None;
             self.file_viewer_ui.pending_focus_path = None;
             self.file_viewer_ui.pending_inline_blame.clear();
@@ -901,6 +908,7 @@ impl DesktopView {
             }
             ResolvedLink::RepoDir(relative) => {
                 self.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
+                self.file_viewer_ui.selection = None;
                 self.file_viewer_ui.selected_tree_path = Some(relative.clone());
                 self.dispatch(Action::ExpandProjectDir(relative), cx);
                 self.refresh_app_menus(cx);
@@ -947,6 +955,7 @@ impl DesktopView {
         if self.shelf_patch_open() {
             self.show_shelf_patch(false, cx);
         }
+        self.file_viewer_ui.selection = None;
         self.file_viewer_ui.selected_tree_path = Some(path.clone());
         let show_image =
             githalo::image_diff::supported(&path) || self.file_viewer_ui.previews_svg(&path);
@@ -1243,6 +1252,7 @@ impl DesktopView {
             self.workspace
                 .dispatch(Action::CloseProjectFile(path.clone()));
             if self.file_viewer_ui.selected_tree_path.as_ref() == Some(path) {
+                self.file_viewer_ui.selection = None;
                 self.file_viewer_ui.selected_tree_path = self.workspace.active_project_file.clone();
             }
         }
@@ -2854,7 +2864,10 @@ impl DesktopView {
     }
 
     pub(super) fn open_selected_project_file_log(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.panel != Panel::ProjectFiles || self.overlay.is_some() {
+        if self.workspace.panel != Panel::ProjectFiles
+            || self.overlay.is_some()
+            || !self.project_single_selection()
+        {
             return;
         }
         let path = if self.file_search_ui.active() {
@@ -2887,6 +2900,7 @@ impl DesktopView {
         };
         let mut items = Vec::new();
         match target {
+            ProjectEntryMenuTarget::Multiple(batch) => return self.project_batch_menu(batch, cx),
             ProjectEntryMenuTarget::File(path)
             | ProjectEntryMenuTarget::SearchFile { path, .. } => {
                 let open = target.clone();
@@ -2972,7 +2986,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| view.open_project_entry(&blame, true, window, cx),
                 ));
-                self.append_local_file_items(&mut items, &repo, path, cx);
+                self.append_local_file_items(&mut items, &repo, target, cx);
                 self.append_lfs_items(&mut items, Some(path), cx);
                 if let Some(head_oid) = self
                     .active_branch_snapshot()
@@ -3054,7 +3068,12 @@ impl DesktopView {
                     None,
                     cx,
                     move |view, _, window, cx| {
-                        view.open_delete_project_entry_dialog(p_delete.clone(), false, window, cx);
+                        view.open_delete_project_entry_dialog(
+                            Rc::from([p_delete.clone()]),
+                            false,
+                            window,
+                            cx,
+                        );
                     },
                 ));
                 items.push(menu_rule());
@@ -3172,7 +3191,12 @@ impl DesktopView {
                     None,
                     cx,
                     move |view, _, window, cx| {
-                        view.open_delete_project_entry_dialog(p_delete.clone(), true, window, cx);
+                        view.open_delete_project_entry_dialog(
+                            Rc::from([p_delete.clone()]),
+                            true,
+                            window,
+                            cx,
+                        );
                     },
                 ));
                 items.push(menu_rule());
@@ -3398,13 +3422,21 @@ impl DesktopView {
 
     pub(super) fn open_delete_project_entry_dialog(
         &mut self,
-        path: PathBuf,
-        is_dir: bool,
+        paths: Rc<[PathBuf]>,
+        folders: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(repo) = self.active_worktree().cloned() else {
+            return;
+        };
         self.open_confirmation(
-            Dialog::DeleteProjectEntry(DeleteProjectEntryDialog { path, is_dir }),
+            Dialog::DeleteProjectEntry(DeleteProjectEntryDialog {
+                repo,
+                summary: selection::paths_text(&paths, None).into(),
+                paths,
+                folders,
+            }),
             window,
             cx,
         );
@@ -3415,25 +3447,37 @@ impl DesktopView {
         dialog: &DeleteProjectEntryDialog,
         cx: &mut Context<Self>,
     ) -> Div {
-        let path = dialog.path.clone();
+        let paths = dialog.paths.clone();
+        let repo = dialog.repo.clone();
+        let count = paths.len();
+        let title: SharedString = if count > 1 {
+            tr_format!(EditorDeleteSelectionTitle, count).into()
+        } else if dialog.folders {
+            tr!(EDITOR_DELETE_FOLDER).into()
+        } else {
+            tr!(EDITOR_DELETE_FILE).into()
+        };
+        let enabled =
+            self.active_worktree() == Some(&repo) && self.can_delete_project_paths(&paths, cx);
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(if dialog.is_dir {
-                tr!(EDITOR_DELETE_FOLDER)
-            } else {
-                tr!(EDITOR_DELETE_FILE)
-            }))
-            .child(review_detail(
-                tr!(EDITOR_PATH),
-                dialog.path.display().to_string(),
-            ))
+            .child(dialog_heading(title))
+            .child(
+                div()
+                    .id("delete-project-paths")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .child(review_detail(tr!(EDITOR_PATH), dialog.summary.clone())),
+            )
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme().warning))
-                    .child(if dialog.is_dir {
+                    .child(if count > 1 {
+                        tr!(EDITOR_DELETE_SELECTION_WARNING)
+                    } else if dialog.folders {
                         tr!(EDITOR_PERMANENTLY_DELETES_FOLDER_ALL_ITS_CONTENTS_DISK)
                     } else {
                         tr!(EDITOR_PERMANENTLY_DELETES_FILE_DISK_COMMITTED_HISTORY_CAN)
@@ -3450,12 +3494,15 @@ impl DesktopView {
                         ),
                     )
                     .child(
-                        danger_button("confirm-delete-entry", tr!(EDITOR_DELETE), true).on_click(
-                            cx.listener(move |view, _, window, cx| {
+                        danger_button("confirm-delete-entry", tr!(EDITOR_DELETE), enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.dispatch(Action::DeleteProjectEntry(path.clone()), cx);
-                            }),
-                        ),
+                                if view.active_worktree() == Some(&repo)
+                                    && view.can_delete_project_paths(&paths, cx)
+                                {
+                                    view.dispatch(Action::DeleteProjectEntries(paths.to_vec()), cx);
+                                }
+                            })),
                     ),
             )
     }

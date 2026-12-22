@@ -305,6 +305,7 @@ pub fn bind_keys(cx: &mut App) {
     app_menu::bind_keys(cx);
     cx.bind_keys(main_bindings());
     cx.bind_keys(list_keys::bindings());
+    cx.bind_keys(file_viewer::selection::bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
     app_menu::set_menus(cx, app_menu::AppMenuState::default());
     workflow::bind_keys(cx);

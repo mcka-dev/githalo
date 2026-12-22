@@ -29,6 +29,7 @@ pub struct ProjectEntry {
     pub expanded: bool,
     /// The enclosing directory or an expanded ancestor owns a separate Git index.
     pub(crate) nested_worktree: bool,
+    pub(crate) regular_file: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,6 +269,7 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
             depth,
             expanded: false,
             nested_worktree: false,
+            regular_file: ty.is_file(),
         });
     }
     if nested_worktree {
@@ -562,6 +564,37 @@ pub(crate) fn delete_working_entries(
         }
     }
     Ok(())
+}
+
+// Preflight every independent target before deleting anything. Selecting a
+// folder and one of its visible descendants must remove the folder only once.
+pub(crate) fn delete_entries(
+    root: &Path,
+    mut paths: Vec<PathBuf>,
+) -> Result<(Vec<PathBuf>, Option<String>), String> {
+    if paths.is_empty() {
+        return Err(tr!(COMMON_FILE_PATH_CANNOT_BE_EMPTY).into());
+    }
+    if paths.len() > 1 {
+        for path in &paths {
+            validate_relative(path, false)?;
+        }
+        paths.sort_unstable();
+        paths.dedup_by(|path, prev| path.starts_with(prev.as_path()));
+        for path in &paths {
+            resolve_existing_nofollow_leaf(root, path)?;
+        }
+    }
+    for (i, path) in paths.iter().enumerate() {
+        if let Err(error) = delete_entry(root, path) {
+            if i == 0 {
+                return Err(error);
+            }
+            paths.truncate(i);
+            return Ok((paths, Some(error)));
+        }
+    }
+    Ok((paths, None))
 }
 
 pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
@@ -876,6 +909,34 @@ pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_delete_removes_selected_roots_once_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        for path in ["a/file", "ab", "other"] {
+            fs::write(root.join(path), "content").unwrap();
+        }
+        let paths = ["other", "a/file", "a", "other"].map(PathBuf::from);
+        let (deleted, error) = delete_entries(&root, paths.into()).unwrap();
+        assert_eq!(error, None);
+        assert_eq!(deleted, [PathBuf::from("a"), PathBuf::from("other")]);
+        assert!(!root.join("a").exists());
+        assert!(!root.join("other").exists());
+        assert!(root.join("ab").exists());
+    }
+
+    #[test]
+    fn invalid_batch_delete_does_not_remove_valid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("a"), "keep").unwrap();
+        for invalid in ["missing", "../outside", "a/../outside", ".git/config", ""] {
+            assert!(delete_entries(&root, vec!["a".into(), invalid.into()]).is_err());
+            assert!(root.join("a").exists());
+        }
+    }
 
     #[test]
     fn file_crud_and_security_boundaries() {

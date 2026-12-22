@@ -28,6 +28,7 @@ use gpui::{
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::{ProjectEntryFormKind, ProjectEntryMenuTarget};
+use super::list_keys::Gesture;
 use super::overlay::{MenuKind, PathOperation};
 use super::repo_tabs::RepoSyncRequest;
 use super::workflow::OpenProjectFileLog;
@@ -4031,16 +4032,26 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.move_tree_selection(key, Gesture::Single, window, cx);
+    }
+
+    pub(super) fn move_tree_selection(
+        &mut self,
+        key: &super::list_keys::Move,
+        gesture: Gesture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use super::list_keys::{Move, page};
         if self.overlay.is_some() || self.file_search_ui.active() {
             return;
         }
         let rows = &self.workspace.tree;
-        let current = self
-            .file_viewer_ui
-            .selected_tree_path
-            .as_ref()
-            .and_then(|path| rows.iter().position(|row| &row.path == path));
+        let current = self.project_tree_cursor();
+        if *key == Move::Open && !self.project_single_selection() {
+            self.open_project_selection(window, cx);
+            return;
+        }
         let Some(mut index) = key.target(current, rows.len(), page(&self.project_scroll)) else {
             return;
         };
@@ -4075,10 +4086,9 @@ impl DesktopView {
             }
             _ => {}
         }
-        self.file_viewer_ui.selected_tree_path = Some(rows[index].path.clone());
+        self.select_project_row(index, gesture, cx);
         self.project_scroll
             .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
-        cx.notify();
     }
 
     fn project_files(&self, cx: &mut Context<Self>) -> Div {
@@ -4091,11 +4101,11 @@ impl DesktopView {
         };
         let filtering = self.file_search_ui.active();
         let visible_empty = self.workspace.tree.is_empty();
-        let selected_tree_path = self.file_viewer_ui.selected_tree_path.clone();
         let weak_view = cx.weak_entity();
         let tree = div()
             .id("project-tree")
-            .key_context("ProjectFileTree RowList RowTree")
+            .key_context("ProjectFileTree ProjectRows RowList RowTree")
+            .on_action(cx.listener(Self::select_project_rows))
             .tab_index(0)
             .on_action(cx.listener(Self::move_project_tree))
             .on_action(
@@ -4103,19 +4113,12 @@ impl DesktopView {
                     if view.overlay.is_some() || view.file_search_ui.active() {
                         return;
                     }
-                    let Some(path) = &view.file_viewer_ui.selected_tree_path else {
-                        return;
-                    };
-                    if let Some((index, row)) = view
-                        .workspace
-                        .tree
-                        .iter()
-                        .enumerate()
-                        .find(|(_, row)| row.path == *path)
+                    if let Some(index) = view
+                        .project_tree_cursor()
+                        .filter(|&i| view.project_row_selected(i))
                     {
-                        let target = ProjectEntryMenuTarget::from_tree(path.clone(), row.is_dir);
-                        view.open_menu(
-                            MenuKind::ProjectEntry(target),
+                        view.project_row_menu(
+                            index,
                             row_menu_anchor(&view.project_scroll, index),
                             window,
                             cx,
@@ -4155,7 +4158,7 @@ impl DesktopView {
                                     })
                                     .and_then(|s| s.submodule_at(&entry_path));
                                 let expanded = entry.expanded;
-                                let is_selected = selected_tree_path.as_ref() == Some(&entry_path);
+                                let is_selected = view.project_row_selected(source_idx);
                                 let (status, ignored) = if folder {
                                     (None, view.workspace.project_path_ignored(&entry_path))
                                 } else {
@@ -4179,8 +4182,7 @@ impl DesktopView {
                                     None if dimmed => theme().subtle,
                                     None => theme().text,
                                 };
-                                let click_path = entry_path.clone();
-                                let menu_path = entry_path.clone();
+                                let tree_version = view.workspace.tree_version;
                                 let entry_icon = if folder {
                                     folder_type_icon(&name, expanded)
                                 } else {
@@ -4289,55 +4291,52 @@ impl DesktopView {
                                                   event: &gpui::MouseDownEvent,
                                                   window,
                                                   cx| {
-                                                view.file_viewer_ui.selected_tree_path =
-                                                    Some(menu_path.clone());
-                                                let menu_target = ProjectEntryMenuTarget::from_tree(
-                                                    menu_path.clone(),
-                                                    folder,
-                                                );
-                                                view.open_menu(
-                                                    MenuKind::ProjectEntry(menu_target),
-                                                    event.position,
-                                                    window,
-                                                    cx,
-                                                );
+                                                if view.workspace.tree_version == tree_version
+                                                    && !view.file_search_ui.active()
+                                                {
+                                                    view.project_row_menu(
+                                                        source_idx,
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
                                                 cx.stop_propagation();
                                             },
                                         ),
                                     );
-                                Some(if folder {
-                                    row.aria_expanded(expanded).on_click(window.listener_for(
-                                        &entity,
-                                        move |view, event: &gpui::ClickEvent, _, cx| {
-                                            view.file_viewer_ui.selected_tree_path =
-                                                Some(click_path.clone());
-                                            if event.click_count() == 1 {
-                                                view.dispatch(
-                                                    Action::ToggleDir(click_path.clone()),
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                } else {
-                                    row.on_click(window.listener_for(
-                                        &entity,
-                                        move |view, event: &gpui::ClickEvent, window, cx| {
-                                            view.file_viewer_ui.selected_tree_path =
-                                                Some(click_path.clone());
-                                            if event.click_count() >= 2 {
-                                                view.open_project_file_tab(
-                                                    click_path.clone(),
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                })
+                                Some(
+                                    row.when(folder, |row| row.aria_expanded(expanded))
+                                        .on_click(window.listener_for(
+                                            &entity,
+                                            move |view, event: &gpui::ClickEvent, window, cx| {
+                                                if view.workspace.tree_version != tree_version
+                                                    || view.file_search_ui.active()
+                                                {
+                                                    return;
+                                                }
+                                                let mods = event.modifiers();
+                                                let gesture =
+                                                    Gesture::click(mods.shift, mods.secondary(cx));
+                                                view.select_project_row(source_idx, gesture, cx);
+                                                if gesture == Gesture::Single {
+                                                    if folder && event.click_count() == 1 {
+                                                        view.dispatch(
+                                                            Action::ToggleDir(entry_path.clone()),
+                                                            cx,
+                                                        );
+                                                    } else if !folder && event.click_count() >= 2 {
+                                                        view.open_project_file_tab(
+                                                            entry_path.clone(),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        )),
+                                )
                             })
                             .collect::<Vec<_>>()
                     },

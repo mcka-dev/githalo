@@ -34,6 +34,7 @@ struct Entry {
     key_len: u16,
     basename: u16,
     untracked: bool,
+    regular_index_file: bool,
 }
 
 #[derive(Default)]
@@ -141,7 +142,12 @@ impl SearchResults {
         Some((index, entry))
     }
 
-    // Materialize only rows in the viewport. Never use a lossy label for opening.
+    pub fn regular_index_file(&self, i: usize) -> bool {
+        self.entry(i)
+            .is_some_and(|(_, entry)| entry.regular_index_file)
+    }
+
+    // Materialize only requested rows. Never use a lossy label for opening.
     pub fn get(&self, i: usize) -> Option<FileHit> {
         let (index, entry) = self.entry(i)?;
         let ignored = self.order[i] & IGNORED != 0;
@@ -228,6 +234,7 @@ impl FileIndex {
                 return Err(SearchError::Unavailable);
             };
             let untracked = *tag == b'?';
+            let mut regular_index_file = false;
             let name = if untracked {
                 body
             } else {
@@ -237,6 +244,9 @@ impl FileIndex {
                 if body.starts_with(b"160000 ") || *tag == b'S' {
                     continue;
                 }
+                regular_index_file = !ignored
+                    && (body.starts_with(b"100644 ") || body.starts_with(b"100755 "))
+                    && body[..tab].ends_with(b" 0");
                 &body[tab + 1..]
             };
             // Git reports nested repositories as directories, and a conflict
@@ -283,6 +293,7 @@ impl FileIndex {
                 key_len: key.len() as u16,
                 basename: key.rfind('/').map_or(0, |n| n + 1) as u16,
                 untracked,
+                regular_index_file,
             });
             index.paths.extend_from_slice(name);
             index.keys.push_str(&key);
@@ -838,6 +849,19 @@ mod tests {
                 .name,
             vec![0..2]
         );
+    }
+
+    #[test]
+    fn index_commands_require_regular_stage_zero_files() {
+        let hits = results(b"H 100644 oid 0\ta.js\0H 100755 oid 0\tb.js\0H 120000 oid 0\tlink.js\0M 100644 oid 2\tconflict.js\0? other.js\0","js");
+        assert_eq!(hits.len(), 5);
+        for i in 0..hits.len() {
+            let path = hits.get(i).unwrap().path;
+            assert_eq!(
+                hits.regular_index_file(i),
+                matches!(path.to_str(), Some("a.js" | "b.js"))
+            );
+        }
     }
 
     #[test]

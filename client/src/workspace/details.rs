@@ -1474,7 +1474,7 @@ impl Workspace {
         });
     }
 
-    pub(super) fn delete_project_entry(&mut self, path: PathBuf) {
+    pub(super) fn delete_project_entries(&mut self, paths: Vec<PathBuf>) {
         let Some(target) = self.current_target() else {
             return;
         };
@@ -1484,8 +1484,8 @@ impl Workspace {
         }
         let target_clone = target.clone();
         self.runtime.file_io.run(move || {
-            let result = project_files::delete_entry(&target_clone.root, &path)
-                .map(|()| ProjectFileMutation::Deleted(path));
+            let result = project_files::delete_entries(&target_clone.root, paths)
+                .map(|(paths, error)| ProjectFileMutation::Deleted { paths, error });
             Event::ProjectFileMutated {
                 target: target_clone,
                 result,
@@ -1683,17 +1683,24 @@ impl Workspace {
                 self.reload_tree();
                 self.load_working_changes();
             }
-            Ok(ProjectFileMutation::Deleted(path)) => {
+            Ok(ProjectFileMutation::Deleted { paths, error }) => {
                 let to_close: Vec<PathBuf> = self
                     .open_project_files
                     .iter()
-                    .filter(|f| f.path == path || f.path.starts_with(&path))
+                    .filter(|f| paths.iter().any(|path| f.path.starts_with(path)))
                     .map(|f| f.path.clone())
                     .collect();
                 for p in to_close {
                     self.close_project_file(&p);
                 }
-                self.message = Some(tr_format!(WorkspaceDetailsDeleted, path = path.display()));
+                let count = paths.len();
+                self.message = Some(if let Some(error) = error {
+                    tr_format!(WorkspaceDeletePartial, count, error)
+                } else if count == 1 {
+                    tr_format!(WorkspaceDetailsDeleted, path = paths[0].display())
+                } else {
+                    tr_format!(WorkspaceDeletedItems, count)
+                });
                 self.reload_tree();
                 self.load_working_changes();
             }

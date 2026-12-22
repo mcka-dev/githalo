@@ -257,6 +257,7 @@ pub enum Action {
         to: PathBuf,
     },
     DeleteProjectEntry(PathBuf),
+    DeleteProjectEntries(Vec<PathBuf>),
     ToggleNested(WorktreeId),
     ScanNested(WorktreeId),
     AdoptNested {
@@ -411,8 +412,14 @@ enum Event {
 enum ProjectFileMutation {
     CreatedFile(PathBuf),
     CreatedDir(PathBuf),
-    Renamed { from: PathBuf, to: PathBuf },
-    Deleted(PathBuf),
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Deleted {
+        paths: Vec<PathBuf>,
+        error: Option<String>,
+    },
 }
 
 pub struct Workspace {
@@ -1451,7 +1458,8 @@ impl Workspace {
             Action::CreateProjectFile(path) => self.create_project_file(path),
             Action::CreateProjectDir(path) => self.create_project_dir(path),
             Action::RenameProjectEntry { from, to } => self.rename_project_entry(from, to),
-            Action::DeleteProjectEntry(path) => self.delete_project_entry(path),
+            Action::DeleteProjectEntry(path) => self.delete_project_entries(vec![path]),
+            Action::DeleteProjectEntries(paths) => self.delete_project_entries(paths),
             Action::ToggleNested(parent) => {
                 let mut next_expanded = None;
                 let mut children_to_refresh = Vec::new();

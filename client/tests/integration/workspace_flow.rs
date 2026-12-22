@@ -3269,6 +3269,45 @@ fn file_search_uses_a_worktree_snapshot_and_preserves_the_tree_during_refresh() 
 }
 
 #[test]
+fn batch_delete_closes_only_affected_project_tabs_and_refreshes_the_tree() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "web-app", "base");
+    fs::create_dir(repo.join("folder")).unwrap();
+    let paths = ["folder/child.txt", "other.txt", "keep.txt"].map(PathBuf::from);
+    for path in &paths {
+        fs::write(repo.join(path), "content").unwrap();
+    }
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::Select(id));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    for path in &paths {
+        h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    }
+    h.wait("open selected and unrelated files", |w| {
+        w.open_project_files.len() == 3
+            && w.open_project_files.iter().all(|f| !f.loading)
+            && has_tree_entry(w, "folder")
+    });
+    h.workspace.dispatch(Action::DeleteProjectEntries(vec![
+        paths[0].clone(),
+        paths[1].clone(),
+        "folder".into(),
+    ]));
+    h.wait("refresh deleted paths", |w| {
+        w.open_project_files.len() == 1
+            && !w.tree_loading
+            && !has_tree_entry(w, "folder")
+            && !has_tree_entry(w, "other.txt")
+    });
+    assert_eq!(h.workspace.open_project_files[0].path, paths[2]);
+    assert!(repo.join(&paths[2]).exists());
+    assert!(!repo.join("folder").exists());
+    assert!(!repo.join(&paths[1]).exists());
+}
+
+#[test]
 fn project_file_status_resolves_untracked_directories_without_marking_ignored_or_nested_files() {
     use githalo::workspace::FileGitStatus::{Added, Untracked};
     let tmp = tempdir().unwrap();
@@ -3315,6 +3354,20 @@ fn project_file_status_resolves_untracked_directories_without_marking_ignored_or
     let viewport = (0..h.workspace.tree.len()).collect::<Vec<_>>();
     h.workspace.request_project_ignores(&viewport);
     h.wait("check mixed contents", |w| w.project_path_ignored(ignored));
+    for path in [file, ignored, nested, sibling, Path::new("src/main.rs")] {
+        let entry = h
+            .workspace
+            .tree
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap();
+        assert_eq!(
+            h.workspace.project_index_candidate(entry),
+            path == Path::new("src/main.rs"),
+            "{}",
+            path.display()
+        );
+    }
     assert_eq!(h.workspace.project_file_status(file), Some(Untracked));
     assert_eq!(h.workspace.project_file_status(ignored), None);
     assert_eq!(h.workspace.project_file_status(nested), None);

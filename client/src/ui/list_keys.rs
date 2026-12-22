@@ -3,6 +3,26 @@ use gpui::{
     App, Context, InteractiveElement, KeyBinding, ScrollStrategy, UniformListScrollHandle, Window,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gesture {
+    Single,
+    Toggle,
+    Range,
+    AddRange,
+    All,
+}
+
+impl Gesture {
+    pub(super) fn click(shift: bool, toggle: bool) -> Self {
+        match (shift, toggle) {
+            (false, false) => Self::Single,
+            (false, true) => Self::Toggle,
+            (true, false) => Self::Range,
+            (true, true) => Self::AddRange,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, gpui::Action)]
 #[action(no_json)]
 pub(super) enum Move {

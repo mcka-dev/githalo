@@ -35,7 +35,7 @@ mod columns;
 mod conflicts;
 pub(super) use conflicts::ConflictConfirmation;
 mod selection;
-use selection::Gesture;
+use super::list_keys::Gesture;
 pub(super) use selection::WorkingSelection;
 
 const MAX_WORKING_UNDO_STEPS: usize = 20;

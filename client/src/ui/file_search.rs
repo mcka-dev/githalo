@@ -3,8 +3,8 @@
 use super::DesktopView;
 use super::components::*;
 use super::file_icons::file_type_icon;
-use super::file_viewer::ProjectEntryMenuTarget;
-use super::overlay::{MenuKind, marked_menu_item, menu_item, menu_rule};
+use super::list_keys::Gesture;
+use super::overlay::{marked_menu_item, menu_item, menu_rule};
 use super::scrollbar::ListScrollbar;
 use githalo::project_files::search::{
     FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort,
@@ -140,6 +140,7 @@ impl DesktopView {
         {
             return;
         }
+        self.file_viewer_ui.selection = None;
         if !options.indexed(query) {
             self.file_search_ui = Default::default();
             self.workspace.set_file_search("", false);
@@ -217,12 +218,26 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.move_search_selection(key, Gesture::Single, window, cx);
+    }
+
+    pub(super) fn move_search_selection(
+        &mut self,
+        key: &super::list_keys::Move,
+        gesture: Gesture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use super::list_keys::{Move, page};
         if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
             return;
         }
         if *key == Move::Open {
-            self.open_search_hit(window, cx);
+            if self.project_single_selection() {
+                self.open_search_hit(window, cx);
+            } else {
+                self.open_project_selection(window, cx);
+            }
             return;
         }
         let Some(rows) = self.workspace.file_search.results() else {
@@ -236,8 +251,7 @@ impl DesktopView {
         }) && let Some(FileRow::Hit(index)) = rows.row(i)
         {
             scroll.scroll_to_item(i, ScrollStrategy::Nearest);
-            self.workspace.file_search.select(index);
-            cx.notify();
+            self.select_project_row(index, gesture, cx);
         }
     }
 
@@ -255,6 +269,7 @@ impl DesktopView {
         let Some(cursor) = super::search_nav::next(Some(old), count, down) else {
             return;
         };
+        self.file_viewer_ui.selection = None;
         self.workspace.file_search.select(cursor);
         if let Some(rows) = self.workspace.file_search.results() {
             ui.scroll
@@ -276,7 +291,9 @@ impl DesktopView {
     }
 
     pub(super) fn open_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((rows, hit)) = self.selected_search_hit(cx) {
+        if self.project_single_selection()
+            && let Some((rows, hit)) = self.selected_search_hit(cx)
+        {
             let rows = Arc::clone(rows);
             self.with_search_path(&rows, &hit.path, window, cx, |view, path, window, cx| {
                 view.open_project_file_tab(path, true, window, cx);
@@ -306,6 +323,27 @@ impl DesktopView {
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.with_search_paths(
+            rows,
+            vec![path.to_owned()],
+            window,
+            cx,
+            move |v, mut paths, w, cx| {
+                if let Some(path) = paths.pop() {
+                    apply(v, path, w, cx);
+                }
+            },
+        );
+    }
+
+    pub(super) fn with_search_paths(
+        &mut self,
+        rows: &Arc<SearchResults>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         // A popup can outlive its query or worktree. Only act on the row
         // that originally opened it, never the current cursor or editor.
         if !self.accepts_file_row(rows) {
@@ -317,17 +355,22 @@ impl DesktopView {
                 return;
             };
             let rows = rows.clone();
-            let path = path.to_owned();
             cx.spawn_in(window, async move |weak, cx| {
                 let root = target.root.clone();
-                let path = cx
+                let paths = cx
                     .background_executor()
-                    .spawn(async move { githalo::project_files::disk_spelling(&root, &path) })
+                    .spawn(async move {
+                        let mut paths = paths;
+                        for path in &mut paths {
+                            *path = githalo::project_files::disk_spelling(&root, path);
+                        }
+                        paths
+                    })
                     .await;
                 let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         if view.active_worktree() == Some(&target) && view.accepts_file_row(&rows) {
-                            apply(view, path, window, cx);
+                            apply(view, paths, window, cx);
                         }
                     });
                 });
@@ -335,7 +378,7 @@ impl DesktopView {
             .detach();
         }
         #[cfg(not(windows))]
-        apply(self, path.to_owned(), window, cx);
+        apply(self, paths, window, cx);
     }
 
     fn reveal_project_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -535,19 +578,18 @@ impl DesktopView {
             )
             .track_scroll(&ui.scroll)
             .tab_index(0)
-            .key_context("RowList RowOpen ContextMenuTarget")
+            .key_context("ProjectRows RowList RowOpen ContextMenuTarget")
+            .on_action(cx.listener(Self::select_project_rows))
             .on_action(
                 cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
                     if view.overlay.is_none()
-                        && let Some((results, hit)) = view.selected_search_hit(cx)
+                        && let Some((results, _)) = view.selected_search_hit(cx)
+                        && view.project_row_selected(view.workspace.file_search.cursor())
                     {
-                        let index = results.hit_row(view.workspace.file_search.cursor());
-                        let target = ProjectEntryMenuTarget::SearchFile {
-                            path: hit.path,
-                            results: Arc::downgrade(results),
-                        };
-                        view.open_menu(
-                            MenuKind::ProjectEntry(target),
+                        let cursor = view.workspace.file_search.cursor();
+                        let index = results.hit_row(cursor);
+                        view.project_row_menu(
+                            cursor,
                             row_menu_anchor(&view.file_search_ui.scroll, index),
                             window,
                             cx,
@@ -610,7 +652,7 @@ impl DesktopView {
             ignored,
             untracked,
         } = hit;
-        let selected = self.workspace.file_search.cursor() == index;
+        let selected = self.project_row_selected(index);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let parent = path.parent().unwrap_or(Path::new("")).to_string_lossy();
         let marks = rows.highlights(index);
@@ -717,11 +759,11 @@ impl DesktopView {
                         if !view.accepts_file_row(&open_rows) {
                             return;
                         }
-                        view.workspace.file_search.select(index);
-                        if event.click_count() >= 2 {
-                            view.open_search_hit(window, cx)
-                        } else {
-                            cx.notify();
+                        let mods = event.modifiers();
+                        let gesture = Gesture::click(mods.shift, mods.secondary(cx));
+                        view.select_project_row(index, gesture, cx);
+                        if gesture == Gesture::Single && event.click_count() >= 2 {
+                            view.open_search_hit(window, cx);
                         }
                     },
                 ))
@@ -733,16 +775,7 @@ impl DesktopView {
                             if !view.accepts_file_row(&menu_rows) {
                                 return;
                             }
-                            view.workspace.file_search.select(index);
-                            view.open_menu(
-                                MenuKind::ProjectEntry(ProjectEntryMenuTarget::SearchFile {
-                                    path: path.clone(),
-                                    results: Arc::downgrade(&menu_rows),
-                                }),
-                                event.position,
-                                window,
-                                cx,
-                            );
+                            view.project_row_menu(index, event.position, window, cx);
                             cx.stop_propagation();
                         },
                     ),

@@ -2,26 +2,6 @@ use super::*;
 use githalo::staging::ConflictSelection;
 use std::cell::OnceCell;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Gesture {
-    Single,
-    Toggle,
-    Range,
-    AddRange,
-    All,
-}
-
-impl Gesture {
-    pub(super) fn click(shift: bool, toggle: bool) -> Self {
-        match (shift, toggle) {
-            (false, false) => Self::Single,
-            (false, true) => Self::Toggle,
-            (true, false) => Self::Range,
-            (true, true) => Self::AddRange,
-        }
-    }
-}
-
 fn file(rows: &[CommitTreeRow], index: usize) -> Option<&MergedChange> {
     match rows.get(index)? {
         CommitTreeRow::File { entry, .. } => Some(entry),

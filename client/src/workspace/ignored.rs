@@ -125,6 +125,23 @@ impl Workspace {
         (status, status.is_none() && mark == Some(PathMark::Ignored))
     }
 
+    // Menu hint only. The index writer revalidates every selected entry.
+    pub fn project_index_candidate(&self, row: &crate::project_files::ProjectEntry) -> bool {
+        row.regular_file
+            && !row.nested_worktree
+            && self
+                .project_ignores
+                .entries
+                .get(row.path.as_path())
+                .is_some_and(|(tag, mark)| {
+                    *tag == self.project_status_request && *mark == PathMark::CanInherit
+                })
+            && !matches!(
+                self.project_file_status(&row.path),
+                Some(FileGitStatus::Conflicted | FileGitStatus::Untracked)
+            )
+    }
+
     pub fn project_path_ignored(&self, path: &Path) -> bool {
         self.path_mark(path) == Some(PathMark::Ignored)
             && !self.project_git_status.contains_key(path)
