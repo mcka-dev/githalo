@@ -793,6 +793,143 @@ fn normal_hooks_run_and_cannot_expand_a_confirmed_selection() {
 }
 
 #[test]
+fn conflict_quick_actions_reject_stale_working_files_and_index_stages() {
+    use githalo::conflict_ops::{ConflictAction::*, apply_conflict_action};
+    let fixture = Fixture::empty("sha1");
+    let name = "both [1].txt";
+    fixture.seed(&[(name, "base\n")]);
+    fixture.git(&["switch", "-c", "incoming"]);
+    fixture.seed(&[(name, "theirs\n")]);
+    fixture.git(&["switch", "main"]);
+    fixture.seed(&[(name, "ours\n")]);
+    assert!(!fixture.git_output(&["merge", "incoming"]).status.success());
+
+    let state = fixture.changes();
+    let preview =
+        staging::diff_with_context(&state, DiffSide::Unstaged, &state.unstaged[0], true).unwrap();
+    assert!(preview.text.contains("+<<<<<<<"));
+    let stages = fixture.git(&["ls-files", "-u"]);
+    fixture.write(name, "manual edit\n");
+    for action in [TakeOurs, TakeTheirs, Recreate, Stage, RestoreHead] {
+        assert!(apply_conflict_action(&preview, action).is_err());
+        assert_eq!(fixture.read(name), b"manual edit\n");
+        assert_eq!(fixture.git(&["ls-files", "-u"]), stages);
+    }
+
+    let manual = lookup(&fixture.changes(), DiffSide::Unstaged, name);
+    assert!(manual.conflict.as_ref().unwrap().allows(Stage));
+    fixture.git(&["add", "."]);
+    assert!(apply_conflict_action(&manual, Recreate).is_err());
+    assert!(fixture.git(&["ls-files", "-u"]).is_empty());
+    assert_eq!(fixture.read(name), b"manual edit\n");
+}
+
+#[test]
+fn batch_index_commands_reject_mixed_and_stale_paths_without_partial_updates() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("a", "base\n"), ("b", "base\n"), ("c", "base\n")]);
+    for path in ["a", "b", "c"] {
+        fixture.write(path, "edit\n");
+    }
+    fixture.git(&["add", "c"]);
+    let mixed = ["a", "c"].map(PathBuf::from);
+    let pair = ["a", "b"].map(PathBuf::from);
+    let snapshot = fixture.changes();
+    assert!(staging::batch_stage_paths(&fixture.target, &snapshot, &mixed).is_err());
+    assert!(staging::batch_unstage_paths(&fixture.target, &snapshot, &mixed).is_err());
+    assert_eq!(fixture.git(&["diff", "--cached", "--name-only"]), "c\n");
+    fixture.git(&["add", "b"]);
+    assert!(staging::batch_stage_paths(&fixture.target, &snapshot, &pair).is_err());
+    assert_eq!(fixture.git(&["show", ":a"]), "base\n");
+    fixture.git(&["add", "a"]);
+    let snapshot = fixture.changes();
+    fixture.write("b", "another edit\n");
+    fixture.git(&["add", "b"]);
+    assert!(staging::batch_unstage_paths(&fixture.target, &snapshot, &pair).is_err());
+    assert_eq!(fixture.git(&["show", ":a"]), "edit\n");
+    assert_eq!(fixture.git(&["show", ":b"]), "another edit\n");
+    assert_eq!(
+        staging::batch_unstage_paths(&fixture.target, &fixture.changes(), &pair).unwrap(),
+        2
+    );
+    assert_eq!(fixture.git(&["diff", "--cached", "--name-only"]), "c\n");
+    assert_eq!(
+        staging::batch_stage_paths(&fixture.target, &fixture.changes(), &pair).unwrap(),
+        2
+    );
+    assert_eq!(fixture.git(&["show", ":b"]), "another edit\n");
+}
+
+#[test]
+fn group_discard_rechecks_every_path_before_overwriting_any_file() {
+    use githalo::staging::ConflictSelection;
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("a", "base\n"), ("b", "base\n")]);
+    fixture.git(&["switch", "-c", "incoming"]);
+    fixture.seed(&[("a", "theirs\n"), ("b", "theirs\n")]);
+    fixture.git(&["switch", "main"]);
+    fixture.seed(&[("a", "ours\n"), ("b", "ours\n")]);
+    assert!(!fixture.git_output(&["merge", "incoming"]).status.success());
+    fixture.write("a", "manual\n");
+    let file = fixture.target.root.join("b");
+    fs::remove_file(&file).unwrap();
+    let preview =
+        ConflictSelection::prepare(fixture.changes().into(), vec!["a".into(), "b".into()]).unwrap();
+    assert!(preview.can_discard() && preview.can_stage());
+    let stages = fixture.git(&["ls-files", "-u"]);
+    fixture.write("b", "new work\n");
+    assert!(preview.discard().is_err());
+    assert!(preview.stage().is_err());
+    assert_eq!(fixture.read("a"), b"manual\n");
+    assert_eq!(fixture.read("b"), b"new work\n");
+    assert_eq!(fixture.git(&["ls-files", "-u"]), stages);
+    fs::remove_file(file).unwrap();
+    fixture.write("a", "edited\n");
+    assert!(preview.discard().is_err());
+    assert_eq!(fixture.read("a"), b"edited\n");
+    fixture.write("a", "manual\n");
+    fixture.git(&["add", "b"]);
+    assert!(preview.discard().is_err());
+    assert_eq!(fixture.read("a"), b"manual\n");
+}
+
+#[test]
+fn conflict_missing_file_can_be_recovered_or_staged_as_deleted() {
+    use githalo::conflict_ops::{ConflictAction::*, apply_conflict_action};
+    let fixture = Fixture::empty("sha1");
+    let name = "both [1].txt";
+    fixture.seed(&[(name, "base\n")]);
+    fixture.git(&["switch", "-c", "incoming"]);
+    fixture.seed(&[(name, "theirs\n")]);
+    fixture.git(&["switch", "main"]);
+    fixture.seed(&[(name, "ours\n")]);
+    assert!(!fixture.git_output(&["merge", "incoming"]).status.success());
+    let file = fixture.target.root.join(name);
+    let current = || lookup(&fixture.changes(), DiffSide::Unstaged, name);
+    fs::remove_file(&file).unwrap();
+    let missing = current();
+    fixture.write(name, "new edits\n");
+    for action in [Stage, RestoreHead, TakeOurs, TakeTheirs, Recreate] {
+        assert!(apply_conflict_action(&missing, action).is_err());
+        assert_eq!(fixture.read(name), b"new edits\n");
+    }
+    fs::remove_file(&file).unwrap();
+    apply_conflict_action(&current(), TakeTheirs).unwrap();
+    assert_eq!(fixture.read(name), b"theirs\n");
+    assert!(!fixture.git(&["ls-files", "-u"]).is_empty());
+    fs::remove_file(&file).unwrap();
+    apply_conflict_action(&current(), Stage).unwrap();
+    assert!(!file.exists());
+    assert!(fixture.git(&["ls-files", "-u"]).is_empty());
+    assert_eq!(
+        fixture
+            .git(&["diff", "--cached", "--name-only", "--diff-filter=D"])
+            .trim(),
+        name
+    );
+}
+
+#[test]
 fn conflicts_are_visible_and_do_not_offer_text_hunks() {
     let fixture = Fixture::empty("sha1");
     fixture.seed(&[("conflict.txt", "base\n")]);

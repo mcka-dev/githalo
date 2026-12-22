@@ -1062,6 +1062,12 @@ impl DesktopView {
             } else {
                 tr!(NAV_PREVIEW_TIP)
             };
+            let marker = repo_marker(repo);
+            let tab_state = if marker == RepoMarker::Conflict {
+                format!("{tab_state}{}", tr!(SIDEBAR_UNRESOLVED_CONFLICTS))
+            } else {
+                tab_state.to_owned()
+            };
             let draft = self.has_repo_draft(&repo.target, cx);
             let name = repo.name.clone();
             let tip = format!(
@@ -1110,7 +1116,7 @@ impl DesktopView {
                         row.child(repository_icon(
                             Icon::RepoBook,
                             if active { t.brand } else { t.muted },
-                            remote_sync_counts(repo),
+                            marker,
                         ))
                     })
                     .child(elide(name).flex_1().when(!pinned, |l| l.italic()))

@@ -3255,6 +3255,10 @@ impl DesktopView {
             &repo.branch
         };
         let mut description = format!("{} · {branch_label}", repo.name);
+        let marker = repo_marker(repo);
+        if marker == RepoMarker::Conflict {
+            description.push_str(tr!(SIDEBAR_UNRESOLVED_CONFLICTS));
+        }
         append_sync_summary(&mut description, remote_counts);
 
         let more_btn = icon_button(
@@ -3503,7 +3507,7 @@ impl DesktopView {
                     } else {
                         theme().muted
                     },
-                    remote_counts,
+                    marker,
                 ))
                 .child(
                     elide(repo.name.clone())
@@ -3609,7 +3613,7 @@ impl DesktopView {
                 } else {
                     theme().muted
                 },
-                remote_counts,
+                marker,
             ))
             .child(
                 elide(repo.name.clone())
@@ -4694,6 +4698,41 @@ mod tests {
         row.counts = counts;
         row.issue = issue.map(str::to_owned);
         row
+    }
+
+    #[test]
+    fn conflict_icon_overrides_push_until_resolution_without_hiding_counts() {
+        let mut repo = fake_repo(
+            1,
+            "test",
+            "main",
+            Some(SyncCounts {
+                ahead: 2,
+                behind: 0,
+            }),
+            None,
+        );
+        repo.stale = false;
+        let push = RepoMarker::Sync {
+            incoming: false,
+            outgoing: true,
+        };
+        assert_eq!(repo_marker(&repo), push);
+        repo.local_changes = Some(githalo::git::LocalChangesCount {
+            files: 2,
+            has_conflicts: true,
+        });
+        assert_eq!(repo_marker(&repo), RepoMarker::Conflict);
+        assert_eq!(remote_sync_counts(&repo).unwrap().ahead, 2);
+        repo.counts = None;
+        assert_eq!(repo_marker(&repo), RepoMarker::Conflict);
+        repo.local_changes.as_mut().unwrap().has_conflicts = false;
+        assert_eq!(repo_marker(&repo), RepoMarker::None);
+        repo.counts = Some(SyncCounts {
+            ahead: 2,
+            behind: 0,
+        });
+        assert_eq!(repo_marker(&repo), push);
     }
 
     #[test]

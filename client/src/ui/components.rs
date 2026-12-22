@@ -528,6 +528,9 @@ fn selected_text_stands_out_in_both_themes() {
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
     for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
+        let badge = luminance(palette.error);
+        let ink = luminance(palette.sidebar_bg);
+        assert!((badge.max(ink) + 0.05) / (badge.min(ink) + 0.05) >= 4.5);
         let bg = luminance(palette.editor_selection_bg);
         let contrast = |color| {
             let other = luminance(color);
@@ -604,11 +607,11 @@ pub(super) enum Icon {
 }
 
 pub(super) fn icon(kind: Icon, color: u32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.25, None).size(rems(1.0))
+    icon_canvas(kind, color, 1.25, RepoMarker::None).size(rems(1.0))
 }
 
 pub(super) fn icon_sized(kind: Icon, color: u32, size_px: f32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.55, None).size(px(size_px))
+    icon_canvas(kind, color, 1.55, RepoMarker::None).size(px(size_px))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -692,22 +695,39 @@ pub(super) fn remote_sync_counts(repo: &RepoRow) -> Option<SyncCounts> {
         .filter(|_| !repo.stale && !repo.upstream_is_local && repo.comparison_issue().is_none())
 }
 
-pub(super) fn repository_icon(
-    kind: Icon,
-    color: u32,
-    counts: Option<SyncCounts>,
-) -> impl IntoElement {
-    icon_canvas(kind, color, 1.25, counts).size(rems(1.0))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RepoMarker {
+    None,
+    Conflict,
+    Sync { incoming: bool, outgoing: bool },
 }
 
-fn icon_canvas(
-    kind: Icon,
-    color: u32,
-    base_stroke: f32,
-    counts: Option<SyncCounts>,
-) -> gpui::Canvas<()> {
-    let incoming = counts.is_some_and(|c| c.behind > 0);
-    let outgoing = counts.is_some_and(|c| c.ahead > 0);
+pub(super) fn repo_marker(repo: &RepoRow) -> RepoMarker {
+    repository_marker(
+        remote_sync_counts(repo),
+        repo.local_changes.is_some_and(|c| c.has_conflicts),
+    )
+}
+
+pub(super) fn repository_marker(counts: Option<SyncCounts>, conflicted: bool) -> RepoMarker {
+    // Keep sync counts on the row, but give conflicts priority in the 16 DIP icon.
+    if conflicted {
+        return RepoMarker::Conflict;
+    }
+    match counts {
+        Some(c) if c.behind > 0 || c.ahead > 0 => RepoMarker::Sync {
+            incoming: c.behind > 0,
+            outgoing: c.ahead > 0,
+        },
+        _ => RepoMarker::None,
+    }
+}
+
+pub(super) fn repository_icon(kind: Icon, color: u32, marker: RepoMarker) -> impl IntoElement {
+    icon_canvas(kind, color, 1.25, marker).size(rems(1.0))
+}
+
+fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -1217,12 +1237,44 @@ fn icon_canvas(
             for &(x, y) in dots {
                 dot(window, at(x, y), px(2.5 * s), color);
             }
-            // Opposite corners keep both directions legible on a diverged branch.
-            if incoming {
-                paint_sync_arrow(window, at(4., 15.), s, 1., SyncDirection::Pull.colors().2);
-            }
-            if outgoing {
-                paint_sync_arrow(window, at(12., 1.), s, -1., SyncDirection::Push.colors().2);
+            match marker {
+                RepoMarker::None => {}
+                RepoMarker::Conflict => {
+                    let ink = rgb(theme().sidebar_bg);
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(at(5., 5.), size(px(11. * s), px(11. * s))),
+                        px(2.5 * s),
+                        rgb(theme().error),
+                        px(0.8 * s),
+                        ink,
+                        gpui::BorderStyle::Solid,
+                    ));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(at(9.6, 6.9), size(px(1.8 * s), px(4.6 * s))),
+                        ink,
+                    ));
+                    dot(window, at(10.5, 13.3), px(1.9 * s), ink.into());
+                }
+                RepoMarker::Sync { incoming, outgoing } => {
+                    if incoming {
+                        paint_sync_arrow(
+                            window,
+                            at(4., 15.),
+                            s,
+                            1.,
+                            SyncDirection::Pull.colors().2,
+                        );
+                    }
+                    if outgoing {
+                        paint_sync_arrow(
+                            window,
+                            at(12., 1.),
+                            s,
+                            -1.,
+                            SyncDirection::Push.colors().2,
+                        );
+                    }
+                }
             }
         },
     )
@@ -1417,7 +1469,10 @@ pub(super) fn command_button(
     primary: bool,
     availability: impl Into<ButtonAvailability>,
 ) -> Stateful<Div> {
-    action_button(id.into(), None, text.into(), primary, availability.into())
+    let button = action_button(id.into(), None, text.into(), primary, availability.into());
+    #[cfg(all(test, windows))]
+    let button = super::repo_tabs::native_test::track(button);
+    button
 }
 
 /// A short validation read keeps the normal tone but never receives
@@ -1551,8 +1606,10 @@ pub(super) fn danger_button(
 ) -> Stateful<Div> {
     let t = theme();
     let text = text.into();
-    div()
-        .id(id)
+    let button = div().id(id);
+    #[cfg(all(test, windows))]
+    let button = super::repo_tabs::native_test::track(button);
+    button
         .role(Role::Button)
         .aria_label(text.clone())
         .aria_disabled(!enabled)

@@ -521,6 +521,36 @@ pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
+pub(crate) fn delete_working_entries(
+    root: &Path,
+    paths: &std::collections::BTreeSet<&Path>,
+    untracked_directories: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    // A selected file must never turn into a recursive deletion after confirmation.
+    let mut files = Vec::with_capacity(paths.len());
+    for &relative in paths {
+        let full = resolve_existing_nofollow_leaf(root, relative)?;
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
+        let directory = untracked_directories.contains(relative);
+        if directory != meta.is_dir() || !(directory || meta.is_file() || meta.is_symlink()) {
+            return Err(tr!(LOCAL_DELETE_FILES_ONLY).into());
+        }
+        files.push((relative, full, directory));
+    }
+    for (relative, full, directory) in files {
+        if directory {
+            fs::remove_dir_all(full).map_err(|e| {
+                tr_format!(FileFailedDeleteFolder, relative = relative.display(), e)
+            })?;
+        } else {
+            fs::remove_file(full)
+                .map_err(|e| tr_format!(FileFailedDeleteFile, relative = relative.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
     let full = resolve_existing_nofollow_leaf(root, relative)?;
     let meta = fs::symlink_metadata(&full)

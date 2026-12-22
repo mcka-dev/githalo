@@ -63,6 +63,7 @@ pub(super) struct StashSaveForm {
 enum StashOperation {
     Apply,
     Pop,
+    Rename,
     Drop,
     Branch,
 }
@@ -72,13 +73,14 @@ pub(super) struct StashReview {
     entry: StashEntry,
     operation: StashOperation,
     restore_index: bool,
-    branch_input: Option<Entity<TextField>>,
+    name_input: Option<Entity<TextField>>,
 }
 
 impl StashReview {
     pub(super) fn title(&self) -> &'static str {
         match self.operation {
             StashOperation::Apply => tr!(STASH_PANEL_APPLY_STASH),
+            StashOperation::Rename => tr!(STASH_PANEL_RENAME),
             StashOperation::Pop => tr!(STASH_PANEL_POP_STASH),
             StashOperation::Drop => tr!(STASH_PANEL_DROP_STASH),
             StashOperation::Branch => tr!(STASH_PANEL_CREATE_BRANCH_STASH),
@@ -659,17 +661,14 @@ impl DesktopView {
             .child(
                 workspace_header(title.to_owned(), context)
                     .child(
-                        command_button(
-                            "stash-apply",
-                            tr!(STASH_PANEL_APPLY_KEEP_ACTION),
-                            true,
+                        command_button("stash-apply", tr!(WORKFLOW_APPLY), true, writable).when(
                             writable,
-                        )
-                        .when(writable, |b| {
-                            b.on_click(cx.listener(|v, _, w, cx| {
-                                v.open_stash_review(StashOperation::Apply, w, cx)
-                            }))
-                        }),
+                            |b| {
+                                b.on_click(cx.listener(|v, _, w, cx| {
+                                    v.open_stash_review(StashOperation::Apply, w, cx)
+                                }))
+                            },
+                        ),
                     )
                     .child(
                         icon_button(
@@ -682,7 +681,7 @@ impl DesktopView {
                                 if v.stash_ui.holding {
                                     return;
                                 }
-                                v.open_menu(MenuKind::StashActions, e.position(), w, cx)
+                                v.open_stash_menu(e, w, cx)
                             },
                         )),
                     ),
@@ -816,156 +815,151 @@ impl DesktopView {
                 p.unified_block_rows.len()
             }
         });
-        let header =
-            self.fullscreen_header_shell(cx)
-                .child(
-                    command_button("fs-stash-prev-diff", "↑", false, diff_count > 0)
-                        .when(picture, |button| button.hidden())
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
-                        .when(diff_count > 0, |btn| {
-                            btn.on_click(cx.listener(|view, _, _, cx| {
-                                view.jump_stash_diff_block(-1, cx);
-                            }))
-                        }),
-                )
-                .child(
-                    command_button("fs-stash-next-diff", "↓", false, diff_count > 0)
-                        .when(picture, |button| button.hidden())
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
-                        .when(diff_count > 0, |btn| {
-                            btn.on_click(cx.listener(|view, _, _, cx| {
-                                view.jump_stash_diff_block(1, cx);
-                            }))
-                        }),
-                )
-                .child(
+        let header = self
+            .fullscreen_header_shell(cx)
+            .child(
+                command_button("fs-stash-prev-diff", "↑", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_stash_diff_block(-1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                command_button("fs-stash-next-diff", "↓", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_stash_diff_block(1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(2.))
+                    .bg(rgb(theme().border)),
+            )
+            .child(
+                command_button("fs-stash-prev-file", "←", false, prev_file.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_FILE).to_owned()))
+                    .when_some(prev_file, |btn, prev| {
+                        let e = entry.clone();
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.dispatch_stash(
+                                StashAction::SelectFile {
+                                    entry: e.clone(),
+                                    file: prev.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                    }),
+            )
+            .when_some(counter, |bar, text| {
+                bar.child(
                     div()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .mx(px(2.))
-                        .bg(rgb(theme().border)),
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(text),
                 )
-                .child(
-                    command_button("fs-stash-prev-file", "←", false, prev_file.is_some())
-                        .h(px(23.))
-                        .px(px(7.))
-                        .tooltip(tooltip(tr!(COMMON_PREVIOUS_FILE).to_owned()))
-                        .when_some(prev_file, |btn, prev| {
-                            let e = entry.clone();
-                            btn.on_click(cx.listener(move |view, _, _, cx| {
-                                view.dispatch_stash(
-                                    StashAction::SelectFile {
-                                        entry: e.clone(),
-                                        file: prev.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                        }),
-                )
-                .when_some(counter, |bar, text| {
-                    bar.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme().subtle))
-                            .child(text),
+            })
+            .child(
+                command_button("fs-stash-next-file", "→", false, next_file.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_FILE).to_owned()))
+                    .when_some(next_file, |btn, next| {
+                        let e = entry.clone();
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.dispatch_stash(
+                                StashAction::SelectFile {
+                                    entry: e.clone(),
+                                    file: next.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                    }),
+            )
+            .child(
+                self.fullscreen_drag_region()
+                    .child(pill(
+                        part,
+                        theme().card,
+                        theme().border_strong,
+                        theme().muted,
+                    ))
+                    .child(pill(
+                        title.to_owned(),
+                        theme().brand_bg,
+                        theme().brand_border,
+                        theme().brand_text,
+                    ))
+                    .child(
+                        elide(path)
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM),
                     )
-                })
-                .child(
-                    command_button("fs-stash-next-file", "→", false, next_file.is_some())
-                        .h(px(23.))
-                        .px(px(7.))
-                        .tooltip(tooltip(tr!(COMMON_NEXT_FILE).to_owned()))
-                        .when_some(next_file, |btn, next| {
-                            let e = entry.clone();
-                            btn.on_click(cx.listener(move |view, _, _, cx| {
-                                view.dispatch_stash(
-                                    StashAction::SelectFile {
-                                        entry: e.clone(),
-                                        file: next.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                        }),
-                )
-                .child(
-                    self.fullscreen_drag_region()
-                        .child(pill(
-                            part,
-                            theme().card,
-                            theme().border_strong,
-                            theme().muted,
-                        ))
-                        .child(pill(
-                            title.to_owned(),
-                            theme().brand_bg,
-                            theme().brand_border,
-                            theme().brand_text,
-                        ))
-                        .child(
-                            elide(path)
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::MEDIUM),
+                    .when(state.diff_loading, |bar| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr!(COMMON_LOADING_ACTION)),
                         )
-                        .when(state.diff_loading, |bar| {
-                            bar.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme().subtle))
-                                    .child(tr!(COMMON_LOADING_ACTION)),
-                            )
-                        }),
-                )
-                .when(!picture, |row| {
-                    row.child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
-                        .child(self.diff_context_toggle(
-                            "fs-stash-diff-context",
-                            self.workspace.stashes.diff_full_context,
-                            true,
-                            None,
-                            |view, full, cx| {
-                                view.dispatch(
-                                    Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
-                                    cx,
-                                );
-                            },
-                            cx,
-                        ))
-                        .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
-                })
-                .child(
-                    command_button(
-                        "fs-stash-apply",
-                        tr!(STASH_PANEL_APPLY_KEEP_ACTION),
+                    }),
+            )
+            .when(!picture, |row| {
+                row.child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
+                    .child(self.diff_context_toggle(
+                        "fs-stash-diff-context",
+                        self.workspace.stashes.diff_full_context,
                         true,
-                        writable,
-                    )
+                        None,
+                        |view, full, cx| {
+                            view.dispatch(
+                                Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
+            })
+            .child(
+                command_button("fs-stash-apply", tr!(WORKFLOW_APPLY), true, writable)
                     .h(px(23.))
                     .when(writable, |b| {
                         b.on_click(cx.listener(|v, _, w, cx| {
                             v.open_stash_review(StashOperation::Apply, w, cx)
                         }))
                     }),
+            )
+            .child(
+                icon_button(
+                    "fs-stash-more",
+                    Icon::More,
+                    tr!(STASH_PANEL_MORE_STASH_ACTIONS),
                 )
-                .child(
-                    icon_button(
-                        "fs-stash-more",
-                        Icon::More,
-                        tr!(STASH_PANEL_MORE_STASH_ACTIONS),
-                    )
-                    .size(px(23.))
-                    .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
-                        v.open_menu(MenuKind::StashActions, e.position(), w, cx)
-                    })),
-                );
+                .size(px(23.))
+                .on_click(
+                    cx.listener(|v, e: &gpui::ClickEvent, w, cx| v.open_stash_menu(e, w, cx)),
+                ),
+            );
 
         let body = if let Some(error) = &state.error {
             workspace_empty(
@@ -1012,12 +1006,72 @@ impl DesktopView {
             .child(body)
     }
 
-    pub(super) fn stash_operation_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(entry) = self.workspace.stashes.selected.clone() else {
+    fn open_stash_menu(&mut self, e: &gpui::ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.workspace.stashes.selected.clone() {
+            self.open_menu(MenuKind::StashActions(Box::new(entry)), e.position(), w, cx);
+        }
+    }
+
+    pub(super) fn stash_operation_items(
+        &self,
+        entry: &StashEntry,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if self.workspace.stashes.selected.as_ref() != Some(entry) {
             return vec![];
-        };
-        let mut items = Vec::new();
+        }
+        let message = entry.message.clone();
+        let mut items = vec![menu_item(
+            "stash-copy-message",
+            tr!(STASH_PANEL_COPY_MESSAGE),
+            None,
+            cx,
+            move |v, _, w, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(message.clone()));
+                v.close_overlay(w, cx);
+            },
+        )];
+        let head = self
+            .stash_snapshot()
+            .and_then(|s| s.head_oid())
+            .map(str::to_owned);
+        for (id, label, from) in [
+            ("stash-compare-head", tr!(STASH_PANEL_COMPARE_HEAD), head),
+            (
+                "stash-compare-commit",
+                tr!(STASH_PANEL_COMPARE_COMMIT),
+                self.workspace.selected_commit.clone(),
+            ),
+        ] {
+            if let Some(from) = from {
+                let expected = entry.clone();
+                items.push(menu_item(id, label, None, cx, move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    if v.workspace.stashes.selected.as_ref() == Some(&expected) {
+                        v.open_compare_revisions_labeled(
+                            from.clone(),
+                            expected.oid.clone(),
+                            None,
+                            Some(stash_selector(&expected)),
+                            w,
+                            cx,
+                        );
+                    }
+                }));
+            }
+        }
+        items.push(menu_rule());
         for (key, label, op) in [
+            (
+                "stash-apply",
+                tr!(STASH_PANEL_APPLY_STASH),
+                StashOperation::Apply,
+            ),
+            (
+                "stash-rename",
+                tr!(STASH_PANEL_RENAME),
+                StashOperation::Rename,
+            ),
             (
                 "stash-pop",
                 tr!(STASH_PANEL_APPLY_REMOVE_ACTION),
@@ -1040,7 +1094,7 @@ impl DesktopView {
             let expected = entry.clone();
             items.push(menu_item(key, label, None, cx, move |v, _, w, cx| {
                 v.close_overlay(w, cx);
-                if v.stash_can_write() && v.workspace.stashes.selected.as_ref() == Some(&expected) {
+                if v.workspace.stashes.selected.as_ref() == Some(&expected) {
                     v.open_stash_review(op, w, cx);
                 }
             }));
@@ -1290,6 +1344,35 @@ impl DesktopView {
             ))
     }
 
+    pub(super) fn select_tree_stash(&mut self, entry: &StashEntry, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self
+            .stash_snapshot()
+            .filter(|s| s.entries().get(entry.index) == Some(entry))
+            .cloned()
+        else {
+            return false;
+        };
+        if !self.stash_patch_available() {
+            self.open_stash_panel(Some(StashSubTab::Stash), cx);
+        }
+        self.task_workspace_active = true;
+        self.stash_ui
+            .entries_scroll
+            .scroll_to_item(entry.index, gpui::ScrollStrategy::Nearest);
+        self.dispatch_stash(
+            StashAction::SelectEntry {
+                snapshot,
+                entry: entry.clone(),
+            },
+            cx,
+        );
+        self.workspace.stashes.selected.as_ref() == Some(entry)
+    }
+
+    pub(super) fn review_tree_stash(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_stash_review(StashOperation::Apply, w, cx);
+    }
+
     pub(super) fn choose_stash_to_apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.panel == githalo::workspace::Panel::Stash
             && self.stash_can_write()
@@ -1307,7 +1390,8 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.stash_can_write() {
+        // Opening the tab refreshes the list. Confirmation waits for that refresh.
+        if !self.daily_can_write() {
             return;
         }
         let (Some(snapshot), Some(entry)) = (
@@ -1316,25 +1400,30 @@ impl DesktopView {
         ) else {
             return;
         };
-        let branch_input = (operation == StashOperation::Branch).then(|| {
-            let input =
-                cx.new(|cx| TextField::new(msg::COMMON_NEW_BRANCH_NAME, String::new(), false, cx));
-            cx.subscribe(&input, |_, _, _: &text_field::Changed, cx| cx.notify())
-                .detach();
-            input
-        });
+        let name_input =
+            matches!(operation, StashOperation::Branch | StashOperation::Rename).then(|| {
+                let (placeholder, initial) = if operation == StashOperation::Rename {
+                    (msg::STASH_PANEL_MESSAGE, entry.message.clone())
+                } else {
+                    (msg::COMMON_NEW_BRANCH_NAME, String::new())
+                };
+                let input = cx.new(|cx| TextField::new(placeholder, initial, false, cx));
+                cx.subscribe(&input, |_, _, _: &text_field::Changed, cx| cx.notify())
+                    .detach();
+                input
+            });
         self.open_confirmation(
             Dialog::ReviewStash(StashReview {
                 snapshot,
                 entry,
                 operation,
                 restore_index: false,
-                branch_input: branch_input.clone(),
+                name_input: name_input.clone(),
             }),
             window,
             cx,
         );
-        if let Some(input) = branch_input {
+        if let Some(input) = name_input {
             input.focus_handle(cx).focus(window, cx);
         }
     }
@@ -1361,8 +1450,18 @@ impl DesktopView {
                 mode: StashRestoreMode::Pop { restore_index },
             },
             StashOperation::Drop => StashAction::Drop { snapshot, entry },
+            StashOperation::Rename => {
+                let Some(input) = &review.name_input else {
+                    return;
+                };
+                StashAction::Rename {
+                    snapshot,
+                    entry,
+                    message: input.read(cx).text().trim().to_owned(),
+                }
+            }
             StashOperation::Branch => {
-                let Some(input) = &review.branch_input else {
+                let Some(input) = &review.name_input else {
                     return;
                 };
                 StashAction::Restore {
@@ -1380,7 +1479,8 @@ impl DesktopView {
 
     pub(super) fn stash_review_dialog(&self, review: &StashReview, cx: &mut Context<Self>) -> Div {
         let description = match review.operation {
-            StashOperation::Apply => tr!(STASH_PANEL_APPLY_CHANGES_WORKING_TREE_KEEP_STASH_ENTRY),
+            StashOperation::Apply => tr!(STASH_PANEL_APPLY_OPTIONS),
+            StashOperation::Rename => tr!(STASH_PANEL_RENAME_DESCRIPTION),
             StashOperation::Pop => {
                 tr!(STASH_PANEL_APPLY_CHANGES_DROP_STASH_CLEAN_KEPT_CONFLICTS_OCCUR)
             }
@@ -1438,24 +1538,71 @@ impl DesktopView {
                     )
                 },
             )
-            .when_some(review.branch_input.clone(), |body, input| {
+            .when_some(review.name_input.clone(), |body, input| {
                 body.key_context("StashForm")
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         view.confirm_stash_review(window, cx);
                     }))
-                    .child(review_detail(
-                        tr!(STASH_PANEL_BASE_STASH_PANEL),
-                        review.entry.base_oid.clone(),
-                    ))
+                    .when(review.operation == StashOperation::Branch, |body| {
+                        body.child(review_detail(
+                            tr!(STASH_PANEL_BASE_STASH_PANEL),
+                            review.entry.base_oid.clone(),
+                        ))
+                    })
                     .child(input)
             })
-            .child(self.review_buttons(
-                "confirm-stash-review",
-                review.title(),
-                enabled,
-                Self::confirm_stash_review,
-                cx,
-            ))
+            .child(if review.operation == StashOperation::Apply {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        command_button(
+                            "confirm-stash-review",
+                            tr!(STASH_PANEL_APPLY),
+                            true,
+                            enabled,
+                        )
+                        .w(px(120.))
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|v, _, w, cx| v.confirm_stash_review(w, cx)))
+                        }),
+                    )
+                    .child(
+                        command_button(
+                            "apply-drop-stash",
+                            tr!(STASH_PANEL_APPLY_DROP),
+                            false,
+                            enabled,
+                        )
+                        .w(px(120.))
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|v, _, w, cx| {
+                                if let Some(Overlay::Dialog(Dialog::ReviewStash(review))) =
+                                    &mut v.overlay
+                                    && review.operation == StashOperation::Apply
+                                {
+                                    review.operation = StashOperation::Pop;
+                                    v.confirm_stash_review(w, cx);
+                                }
+                            }))
+                        }),
+                    )
+                    .child(
+                        text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false)
+                            .w(px(120.))
+                            .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
+                    )
+            } else {
+                self.review_buttons(
+                    "confirm-stash-review",
+                    review.title(),
+                    enabled,
+                    Self::confirm_stash_review,
+                    cx,
+                )
+            })
     }
 
     fn stash_dialog_can_write(&self, snapshot: &StashSnapshot) -> bool {
@@ -1466,7 +1613,11 @@ impl DesktopView {
 
     fn stash_review_can_write(&self, review: &StashReview, cx: &Context<Self>) -> bool {
         self.stash_dialog_can_write(&review.snapshot)
-            && review.branch_input.as_ref().is_none_or(|input| {
+            && self
+                .stash_snapshot()
+                .is_some_and(|s| Arc::ptr_eq(s, &review.snapshot))
+            && self.workspace.stashes.selected.as_ref() == Some(&review.entry)
+            && review.name_input.as_ref().is_none_or(|input| {
                 let input = input.read(cx);
                 !input.is_composing() && !input.text().trim().is_empty()
             })

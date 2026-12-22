@@ -433,6 +433,7 @@ pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
 
 pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
 pub const DEFAULT_COMMIT_DRAFT_HEIGHT: u16 = 92;
+pub const DEFAULT_WORKING_NAME_PER_MILLE: u16 = 390;
 pub const DEFAULT_MULTI_COMMIT_DETAILS_HEIGHT: u16 = 220;
 
 /// Child ID → parent ID → path revision. A manual position takes precedence
@@ -464,6 +465,8 @@ pub struct AppPreferences {
     pub workflow_keys: bool,
     pub show_workflow_toolbar: bool,
     pub working_files_height: u16,
+    pub working_name_per_mille: u16,
+    pub working_state_width: Option<u16>,
     pub working_journal_height: Option<u16>,
     pub working_journal_collapsed: bool,
     pub commit_draft_height: u16,
@@ -514,6 +517,7 @@ pub struct AppPreferences {
     pub prefer_branches_column: Option<bool>,
     pub branches_group_by_dir: bool,
     pub branches_show_tags: bool,
+    pub branches_show_stashes: bool,
     pub branches_only_favorites: bool,
     pub branches_click_mode: BranchClickMode,
     pub favorite_branches: BTreeSet<String>,
@@ -633,6 +637,7 @@ impl Default for AppPreferences {
             prefer_branches_column: None,
             branches_group_by_dir: true,
             branches_show_tags: true,
+            branches_show_stashes: true,
             branches_only_favorites: false,
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
@@ -655,6 +660,8 @@ impl Default for AppPreferences {
             spelling: SpellSettings::default(),
             show_workflow_toolbar: true,
             working_files_height: 300,
+            working_name_per_mille: DEFAULT_WORKING_NAME_PER_MILLE,
+            working_state_width: None,
             working_journal_height: None,
             working_journal_collapsed: false,
             commit_draft_height: DEFAULT_COMMIT_DRAFT_HEIGHT,
@@ -818,6 +825,7 @@ impl AppPreferences {
                 "prefer_branches_column" => prefs.prefer_branches_column = Some(parse_bool(value)),
                 "branches_group_by_dir" => prefs.branches_group_by_dir = parse_bool(value),
                 "branches_show_tags" => prefs.branches_show_tags = parse_bool(value),
+                "branches_show_stashes" => prefs.branches_show_stashes = parse_bool(value),
                 "branches_only_favorites" => prefs.branches_only_favorites = parse_bool(value),
                 "branches_click_mode" => {
                     prefs.branches_click_mode = BranchClickMode::from_key(value);
@@ -888,6 +896,16 @@ impl AppPreferences {
                 "working_files_height" => {
                     if let Ok(height) = value.parse::<u16>() {
                         prefs.working_files_height = height.clamp(160, 900);
+                    }
+                }
+                "working_name_per_mille" => {
+                    if let Ok(value) = value.parse::<u16>() {
+                        prefs.working_name_per_mille = value.clamp(180, 680);
+                    }
+                }
+                "working_state_width" => {
+                    if let Ok(value) = value.parse::<u16>() {
+                        prefs.working_state_width = Some(value.max(48));
                     }
                 }
                 "working_journal_collapsed" => prefs.working_journal_collapsed = parse_bool(value),
@@ -1072,7 +1090,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\nuse_gravatar={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_show_stashes={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nmarkdown_scroll_sync={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -1098,6 +1116,7 @@ impl AppPreferences {
             self.show_branches_drawer,
             self.branches_group_by_dir,
             self.branches_show_tags,
+            self.branches_show_stashes,
             self.branches_only_favorites,
             self.branches_click_mode.as_key(),
             favorites,
@@ -1135,6 +1154,13 @@ impl AppPreferences {
             SyncOrder::PushThenPull => "sync_order=push_then_pull\n",
             SyncOrder::PullThenPush => "sync_order=pull_then_push\n",
         });
+        content.push_str(&format!(
+            "working_name_per_mille={}\n",
+            self.working_name_per_mille
+        ));
+        if let Some(width) = self.working_state_width {
+            content.push_str(&format!("working_state_width={width}\n"));
+        }
         if let Some(height) = self.working_journal_height {
             content.push_str(&format!("working_journal_height={height}\n"));
         }
@@ -1404,6 +1430,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.ini");
         assert!(AppPreferences::default().branches_show_tags);
+        assert!(AppPreferences::default().branches_show_stashes);
         assert_eq!(AppPreferences::load(&path), AppPreferences::default());
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
@@ -1482,6 +1509,7 @@ mod tests {
             prefer_branches_column: Some(true),
             branches_group_by_dir: false,
             branches_show_tags: false,
+            branches_show_stashes: false,
             branches_only_favorites: true,
             branches_click_mode: BranchClickMode::Navigate,
             favorite_branches: favorites,
@@ -1505,6 +1533,8 @@ mod tests {
             workflow_keys: true,
             show_workflow_toolbar: false,
             working_files_height: 360,
+            working_name_per_mille: 431,
+            working_state_width: Some(175),
             working_journal_height: Some(280),
             working_journal_collapsed: true,
             spelling: SpellSettings {
@@ -1681,6 +1711,7 @@ mod tests {
         assert!(loaded.editor_show_git_markers);
         assert!(!loaded.editor_show_inline_blame);
         assert!(loaded.branches_show_tags);
+        assert!(loaded.branches_show_stashes);
     }
 
     #[test]

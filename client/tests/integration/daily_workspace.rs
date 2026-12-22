@@ -1,6 +1,7 @@
 use async_channel::{Receiver, TryRecvError};
 use githalo::{
-    branch_ops::RemoteOperation,
+    branch_ops::{CheckoutChoice, RemoteOperation},
+    repository_settings::{Key, Settings},
     staging::{CommitOptions, CommitScope, DiffSide},
     workspace::{Action, DailyAction, Panel, ReviewKind, Update, Workspace, WorktreeId},
 };
@@ -83,6 +84,10 @@ impl Case {
                 name,
             ],
         );
+        let path = self.configure(name);
+        self.register(path)
+    }
+    fn configure(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
         for (key, value) in [
             ("user.name", "Workspace Test"),
@@ -93,6 +98,9 @@ impl Case {
         ] {
             git(&path, &["config", "--local", key, value]);
         }
+        path
+    }
+    fn register(&mut self, path: PathBuf) -> (WorktreeId, PathBuf) {
         self.ws.dispatch(Action::AddRepo {
             path: path.clone(),
             group: None,
@@ -130,6 +138,55 @@ impl Case {
     fn action(&mut self, action: DailyAction) {
         self.ws.dispatch(Action::Daily(action));
     }
+    fn checkout_case(&mut self, untracked: bool) -> (WorktreeId, PathBuf) {
+        git(
+            &self.root,
+            &["clone", "-q", "--branch", "base", BUNDLE, "checkout"],
+        );
+        let path = self.configure("checkout");
+        let file = path.join("новый файл.txt");
+        if !untracked {
+            fs::write(&file, "first\n2\n3\n4\n5\nlast\n").unwrap();
+            git(&path, &["add", "."]);
+            git(&path, &["commit", "-qm", "start"]);
+        }
+        git(&path, &["switch", "-qc", "other"]);
+        fs::write(&file, "branch\n2\n3\n4\n5\nlast\n").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-qm", "other"]);
+        git(&path, &["update-ref", "refs/remotes/origin/other", "other"]);
+        git(&path, &["switch", "-q", "base"]);
+        fs::write(file, "first\n2\n3\n4\n5\nlocal\n").unwrap();
+        self.register(path)
+    }
+
+    fn checkout_other(&mut self, id: WorktreeId) {
+        self.checkout_branch(id, "other");
+    }
+
+    fn checkout_branch(&mut self, id: WorktreeId, branch: &str) {
+        self.action(DailyAction::LoadBranches);
+        self.wait(|w| !w.daily.branches_loading && w.daily.branches.is_some());
+        self.action(DailyAction::SwitchBranch {
+            snapshot: self.ws.daily.branches.clone().unwrap(),
+            reference: format!("refs/heads/{branch}").into(),
+        });
+        self.wait(|w| !w.writing(id));
+        assert!(self.ws.daily.error.is_none(), "{:?}", self.ws.daily.error);
+    }
+
+    fn resolve_checkout(&mut self, id: WorktreeId, choice: CheckoutChoice) {
+        let request = self
+            .ws
+            .daily
+            .checkout
+            .clone()
+            .expect("expected checkout dialog");
+        self.action(DailyAction::ResolveCheckout { request, choice });
+        self.wait(|w| !w.writing(id));
+        assert!(self.ws.daily.checkout.is_none());
+    }
+
     fn open_file(&mut self, side: DiffSide, path: &str) {
         let snapshot = self.ws.daily.changes.clone().unwrap();
         self.action(DailyAction::OpenChange {
@@ -477,6 +534,729 @@ fn preview_and_execute_use_separate_pull_and_push_destinations() {
     });
     c.wait(|w| !w.writing(id));
     assert_eq!(git(&path, &["symbolic-ref", "--short", "HEAD"]), "base");
+}
+
+#[test]
+fn checkout_without_overlap_switches_immediately() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    git(&path, &["restore", "--", "новый файл.txt"]);
+    fs::write(path.join("unrelated"), "keep").unwrap();
+    c.checkout_other(id);
+    assert!(c.ws.daily.checkout.is_none());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    assert_eq!(fs::read_to_string(path.join("unrelated")).unwrap(), "keep");
+}
+
+#[test]
+fn checkout_tracking_branch_retries_original_target() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    c.action(DailyAction::LoadBranches);
+    c.wait(|w| !w.daily.branches_loading && w.daily.branches.is_some());
+    c.ws.dispatch(Action::RepoOp(Box::new(
+        githalo::workspace::RepoOpAction::CheckoutRemoteBranch {
+            snapshot: c.ws.daily.branches.clone().unwrap(),
+            remote_ref: "refs/remotes/origin/other".into(),
+            local_name: "tracking".into(),
+        },
+    )));
+    c.wait(|w| !w.writing(id));
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(c.ws.daily.checkout.as_ref().unwrap().branch(), "tracking");
+    c.resolve_checkout(id, CheckoutChoice::Discard);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(git(&path, &["branch", "--show-current"]), "tracking");
+    assert_eq!(
+        git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/other"
+    );
+}
+
+#[test]
+fn checkout_cancel_preserves_worktree_and_invalidates_request() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    let before = git(&path, &["diff"]);
+    c.checkout_other(id);
+    let request = c.ws.daily.checkout.clone().unwrap();
+    assert_eq!(
+        request.paths().collect::<Vec<_>>(),
+        [Path::new("новый файл.txt")]
+    );
+    c.action(DailyAction::CancelReview);
+    c.action(DailyAction::ResolveCheckout {
+        request,
+        choice: CheckoutChoice::Discard,
+    });
+    assert!(!c.ws.writing(id));
+    assert!(c.ws.daily.checkout.is_none());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+    assert_eq!(git(&path, &["diff"]), before);
+    assert_eq!(git(&path, &["stash", "list"]), "");
+}
+
+#[test]
+fn checkout_stash_reapplies_edits_and_preserves_older_entry() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    git(&path, &["stash", "push", "-qm", "older"]);
+    let old = git(&path, &["rev-parse", "refs/stash"]);
+    git(&path, &["stash", "apply"]);
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    assert_eq!(
+        fs::read_to_string(path.join("новый файл.txt")).unwrap(),
+        "branch\n2\n3\n4\n5\nlocal\n"
+    );
+    assert_eq!(git(&path, &["stash", "list", "--format=%H"]), old);
+    assert!(!Settings::load(&path).unwrap().local(Key::CheckoutAutoStash));
+}
+
+#[test]
+fn checkout_auto_stash_is_local_reapplies_changes_and_can_be_disabled() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStashAndRemember);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(
+        git(
+            &path,
+            &["config", "--local", "--get", "githalo.checkoutautostash"]
+        ),
+        "true"
+    );
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+
+    // The local edit at the end of the file also blocks the return trip.
+    c.checkout_branch(id, "base");
+    assert!(c.ws.daily.checkout.is_none());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+    assert_eq!(
+        fs::read_to_string(path.join("новый файл.txt")).unwrap(),
+        "first\n2\n3\n4\n5\nlocal\n"
+    );
+    assert_eq!(git(&path, &["stash", "list"]), "");
+
+    let mut other = Case::new();
+    let (other_id, other_path) = other.checkout_case(false);
+    other.checkout_other(other_id);
+    assert!(other.ws.daily.checkout.is_some());
+    assert!(
+        !Settings::load(&other_path)
+            .unwrap()
+            .local(Key::CheckoutAutoStash)
+    );
+
+    let linked = c.root.join("linked");
+    git(
+        &path,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let settings = Settings::load(&linked).unwrap();
+    assert_eq!(settings.value(Key::CheckoutAutoStash), "true");
+    settings
+        .save([(Key::CheckoutAutoStash, "false".into())].into(), false)
+        .unwrap();
+    c.checkout_other(id);
+    assert!(c.ws.daily.checkout.is_some());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+}
+
+#[test]
+fn checkout_auto_stash_keeps_the_stash_on_restore_conflict() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    Settings::load(&path)
+        .unwrap()
+        .save([(Key::CheckoutAutoStash, "true".into())].into(), false)
+        .unwrap();
+    fs::write(path.join("новый файл.txt"), "conflicting\n").unwrap();
+    c.action(DailyAction::LoadBranches);
+    c.wait(|w| !w.daily.branches_loading && w.daily.branches.is_some());
+    c.action(DailyAction::SwitchBranch {
+        snapshot: c.ws.daily.branches.clone().unwrap(),
+        reference: "refs/heads/other".into(),
+    });
+    c.wait(|w| !w.writing(id));
+    assert!(c.ws.daily.checkout.is_none());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    let saved = git(&path, &["rev-parse", "refs/stash"]);
+    assert!(c.ws.daily.error.as_deref().unwrap().contains(&saved));
+    assert_eq!(
+        git(&path, &["show", "refs/stash:новый файл.txt"]),
+        "conflicting"
+    );
+}
+
+#[test]
+fn checkout_auto_stash_never_runs_on_unrelated_changes() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    git(
+        &path,
+        &["config", "--local", "githalo.checkoutautostash", "true"],
+    );
+    git(&path, &["restore", "--", "новый файл.txt"]);
+    fs::write(path.join("unrelated"), "local edit").unwrap();
+    git(&path, &["add", "unrelated"]);
+    // Prevent any attempt to create a stash, while leaving checkout available.
+    fs::write(path.join(".git/refs/stash.lock"), "").unwrap();
+    c.checkout_other(id);
+    assert!(c.ws.daily.checkout.is_none());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    assert_eq!(git(&path, &["show", ":unrelated"]), "local edit");
+}
+
+#[test]
+fn checkout_stash_restore_conflict_keeps_recoverable_copy() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    fs::write(path.join("новый файл.txt"), "conflicting\n").unwrap();
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    let saved = git(&path, &["rev-parse", "refs/stash"]);
+    assert_eq!(c.ws.repo_ops.conflict_attention_seq, 1);
+    assert_eq!(
+        c.ws.repo_ops.conflict_attention_target.as_ref(),
+        Some(&c.ws.repo(id).unwrap().target)
+    );
+    assert!(c.ws.daily.error.as_deref().unwrap().contains(&saved));
+    assert_eq!(
+        git(&path, &["show", "refs/stash:новый файл.txt"]),
+        "conflicting"
+    );
+}
+
+#[test]
+fn delete_working_conflict_and_untracked_file_refreshes_the_list_without_staging() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    let name = "новый файл.txt";
+    fs::write(path.join(name), "conflicting\n").unwrap();
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    let stages = git(&path, &["ls-files", "-u"]);
+    assert!(!stages.is_empty());
+    fs::write(path.join("new.txt"), "untracked\n").unwrap();
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.action(DailyAction::ReloadChanges);
+    c.wait(|w| {
+        !w.daily.changes_loading
+            && w.daily
+                .changes
+                .as_ref()
+                .is_some_and(|s| s.unstaged.len() == 2)
+    });
+    c.action(DailyAction::LocalFiles {
+        snapshot: c.ws.daily.changes.clone().unwrap(),
+        paths: vec![name.into(), "new.txt".into()],
+        operation: githalo::staging::FileOperation::Delete,
+        message: String::new(),
+    });
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert!(!path.join(name).exists() && !path.join("new.txt").exists());
+    assert_eq!(git(&path, &["ls-files", "-u"]), stages);
+    let snapshot = c.ws.daily.changes.as_ref().unwrap();
+    assert_eq!(snapshot.unstaged.len(), 1);
+    let missing = &snapshot.unstaged[0];
+    assert!(!snapshot.can_delete_entry(&missing.path, &missing.kind));
+}
+
+#[test]
+fn group_discard_and_stage_preserve_unselected_conflicts_and_refresh_badge() {
+    use githalo::staging::ConflictSelection;
+    use githalo::workspace::RepoOpAction;
+
+    let mut c = Case::new();
+    git(&c.root, &["init", "-q", "multi"]);
+    let root = c.configure("multi");
+    let names = ["one [1].txt", "два файла.txt", "one 1.txt", "last.txt"];
+    for (text, message) in [
+        ("base\n", "base"),
+        ("incoming\n", "stash"),
+        ("ours\n", "ours"),
+    ] {
+        for name in names {
+            fs::write(root.join(name), text).unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        if message == "stash" {
+            git(&root, &["stash", "push"]);
+        } else {
+            git(&root, &["commit", "-qm", message]);
+        }
+    }
+    assert!(
+        !Command::new("git")
+            .current_dir(&root)
+            .args(["stash", "apply"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let stash = git(&root, &["rev-parse", "refs/stash"]);
+    fs::remove_file(root.join(names[1])).unwrap();
+    fs::remove_file(root.join(names[3])).unwrap();
+    fs::write(root.join("outside.txt"), "keep staged\n").unwrap();
+    git(&root, &["add", "outside.txt"]);
+    fs::write(root.join("outside.txt"), "keep unstaged\n").unwrap();
+    let outside = git(&root, &["ls-files", "-u", "--", names[2]]);
+    assert!(!outside.is_empty());
+    let (id, root) = c.register(root);
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.action(DailyAction::ReloadChanges);
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    let snapshot = c.ws.daily.changes.clone().unwrap();
+    let preview = Arc::new(
+        ConflictSelection::prepare(snapshot, vec![names[0].into(), names[1].into()]).unwrap(),
+    );
+    assert!(preview.can_discard() && !preview.can_stage() && preview.includes_deletion());
+    assert!(preview.stage().is_err());
+    c.ws.dispatch(Action::RefreshActive);
+    c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::DiscardConflicts(
+        preview,
+    ))));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    for name in &names[..2] {
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap().trim(), "ours");
+        assert_eq!(
+            git(&root, &["rev-parse", &format!(":{name}")]),
+            git(&root, &["rev-parse", &format!("HEAD:{name}")])
+        );
+    }
+    assert_eq!(git(&root, &["ls-files", "-u", "--", names[2]]), outside);
+    assert!(c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts);
+    assert!(!root.join(names[3]).exists());
+
+    fs::write(root.join(names[2]), "merged\n").unwrap();
+    let snapshot = c.ws.daily.changes.clone().unwrap();
+    let preview = Arc::new(
+        ConflictSelection::prepare(snapshot, vec![names[2].into(), names[3].into()]).unwrap(),
+    );
+    assert!(preview.can_stage() && preview.includes_deletion());
+    c.ws.dispatch(Action::RefreshActive);
+    c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::StageConflicts(
+        preview,
+    ))));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert!(!c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts);
+    assert!(git(&root, &["ls-files", "-u"]).is_empty());
+    assert_eq!(git(&root, &["show", ":one 1.txt"]), "merged");
+    assert_eq!(
+        git(
+            &root,
+            &["diff", "--cached", "--diff-filter=D", "--name-only"]
+        ),
+        names[3]
+    );
+    assert_eq!(git(&root, &["show", ":outside.txt"]), "keep staged");
+    assert_eq!(
+        fs::read(root.join("outside.txt")).unwrap(),
+        b"keep unstaged\n"
+    );
+    assert_eq!(git(&root, &["rev-parse", "refs/stash"]), stash);
+}
+
+#[test]
+fn stash_solver_stages_each_strategy_once_and_only_clears_the_last_badge() {
+    use githalo::conflict_ops::{BlockChoice, ConflictStrategy::*, choose_next_block};
+    use githalo::workspace::RepoOpAction;
+
+    let mut c = Case::new();
+    git(&c.root, &["init", "-q", "solver"]);
+    let root = c.configure("solver");
+    let cases = [
+        ("ours", AcceptYours, "ours"),
+        ("theirs", AcceptTheirs, "stash"),
+        ("ours first", KeepBothYoursFirst, "ours\nstash"),
+        ("theirs first", KeepBothTheirsFirst, "stash\nours"),
+        ("manual", CustomContent("edited\n".into()), "edited"),
+        ("blocks", CustomContent(String::new()), "ours\nstash"),
+    ];
+    for version in ["base", "stash", "ours"] {
+        for (name, ..) in &cases {
+            fs::write(root.join(name), format!("before\n{version}\nafter\n")).unwrap();
+        }
+        if version == "stash" {
+            git(&root, &["stash", "push"]);
+        } else {
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-qm", version]);
+        }
+    }
+    let stash = git(&root, &["rev-parse", "refs/stash"]);
+    let (id, root) = c.register(root);
+    c.ws.dispatch(Action::ShowPanel(Panel::Stash));
+    c.wait(|w| !w.stashes.loading && w.stashes.selected.is_some());
+    c.ws.dispatch(Action::Stash(Box::new(
+        githalo::workspace::StashAction::Restore {
+            snapshot: c.ws.stashes.snapshot.clone().unwrap(),
+            entry: c.ws.stashes.selected.clone().unwrap(),
+            mode: githalo::stash::StashRestoreMode::Pop {
+                restore_index: true,
+            },
+        },
+    )));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert!(
+        c.ws.daily
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains(&stash))
+    );
+    assert!(c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts);
+    assert_eq!(c.ws.repo_ops.conflict_attention_seq, 1);
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    let count = cases.len();
+    for (i, (name, mut strategy, expected)) in cases.into_iter().enumerate() {
+        c.open_file(DiffSide::Unstaged, name);
+        c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::OpenConflict {
+            target: c.ws.repo(id).unwrap().target.clone(),
+            path: name.into(),
+        })));
+        c.wait(|w| !w.repo_ops.conflict_loading);
+        let conflict = c.ws.repo_ops.conflict.clone().unwrap();
+        let text = conflict.editable_working_copy().unwrap();
+        assert!(text.contains("<<<<<<<"));
+        if name == "blocks" {
+            strategy = CustomContent(choose_next_block(text, BlockChoice::Both).unwrap());
+        }
+        c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::ResolveConflict {
+            conflict,
+            strategy,
+        })));
+        assert!(c.ws.writing(id));
+        c.wait(|w| !w.writing(id) && !w.daily.changes_loading && !w.daily.diff_loading);
+        assert!(c.ws.daily.error.is_none(), "{name}: {:?}", c.ws.daily.error);
+        let result = if name == "manual" {
+            expected.into()
+        } else {
+            format!("before\n{expected}\nafter")
+        };
+        assert_eq!(git(&root, &["show", &format!(":{name}")]), result);
+        assert_eq!(
+            fs::read_to_string(root.join(name)).unwrap(),
+            format!("{result}\n")
+        );
+        assert!(git(&root, &["ls-files", "-u", "--", name]).is_empty());
+        assert_eq!(git(&root, &["rev-parse", "refs/stash"]), stash);
+        assert_eq!(c.ws.daily.changes_summary.has_conflicts, i + 1 < count);
+        assert_eq!(
+            c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts,
+            i + 1 < count
+        );
+    }
+    assert!(git(&root, &["ls-files", "-u"]).is_empty());
+    assert_eq!(c.ws.daily.changes.as_ref().unwrap().staged.len(), count - 1);
+}
+
+#[test]
+fn confirmed_stash_discard_survives_activation_and_keeps_nested_repository() {
+    use githalo::conflict_ops::ConflictAction::*;
+    use githalo::workspace::RepoOpAction;
+    let mut c = Case::new();
+    let (id, root) = c.checkout_case(false);
+    let name = "новый файл.txt";
+    git(&root, &["init", "-q", "submodule2"]);
+    fs::write(root.join("submodule2/local"), "preserve").unwrap();
+    fs::write(root.join(name), "local\n").unwrap();
+    c.checkout_other(id);
+    assert_eq!(
+        c.ws.daily
+            .checkout
+            .as_ref()
+            .unwrap()
+            .paths()
+            .collect::<Vec<_>>(),
+        [Path::new(name)]
+    );
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    let stash = git(&root, &["rev-parse", "refs/stash"]);
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    c.open_file(DiffSide::Unstaged, name);
+    for action in [TakeTheirs, Recreate, RestoreHead] {
+        let diff = c.ws.daily.diff.clone().unwrap();
+        assert!(diff.conflict.as_ref().unwrap().allows(action));
+        if action != Recreate {
+            assert!(
+                fs::read_to_string(root.join(name))
+                    .unwrap()
+                    .contains("<<<<<<<")
+            );
+        }
+        // Returning from a prompt can start or even finish a refresh before submission.
+        c.ws.dispatch(Action::RefreshActive);
+        assert!(c.ws.daily.changes_loading);
+        if action == TakeTheirs {
+            c.wait(|w| !w.daily.changes_loading && !w.daily.diff_loading);
+            assert_eq!(diff.conflict, c.ws.daily.diff.as_ref().unwrap().conflict);
+        }
+        c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::ConflictAction {
+            diff,
+            action,
+        })));
+        assert!(c.ws.writing(id), "{action:?}: {:?}", c.ws.daily.error);
+        c.wait(|w| !w.writing(id) && !w.daily.changes_loading && !w.daily.diff_loading);
+        assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+        if action == TakeTheirs {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"local\n");
+        }
+        assert_eq!(
+            c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts,
+            action != RestoreHead
+        );
+        assert_eq!(git(&root, &["rev-parse", "refs/stash"]), stash);
+    }
+    assert!(git(&root, &["ls-files", "-u"]).is_empty());
+    assert_eq!(git(&root, &["status", "--porcelain"]), "?? submodule2/");
+    assert_eq!(
+        fs::read(root.join(name)).unwrap(),
+        b"branch\n2\n3\n4\n5\nlast\n"
+    );
+    assert_eq!(
+        fs::read(root.join("submodule2/local")).unwrap(),
+        b"preserve"
+    );
+    assert!(c.ws.daily.diff.is_none());
+    assert!(!c.ws.daily.changes_summary.has_conflicts);
+}
+
+#[test]
+fn discard_missing_stash_conflict_restores_head_and_clears_repo_badge() {
+    use githalo::conflict_ops::ConflictAction;
+    use githalo::workspace::RepoOpAction;
+
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    let name = "новый файл.txt";
+    let file = path.join(name);
+    fs::write(&file, "conflicting\n").unwrap();
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    let stash = git(&path, &["rev-parse", "refs/stash"]);
+    assert!(!git(&path, &["ls-files", "-u"]).is_empty());
+    fs::remove_file(&file).unwrap();
+    fs::write(path.join("keep.txt"), "untracked\n").unwrap();
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.action(DailyAction::ReloadChanges);
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    c.open_file(DiffSide::Unstaged, name);
+    let diff = c.ws.daily.diff.clone().unwrap();
+    assert!(diff.conflict.as_ref().unwrap().working_file_missing());
+    assert!(c.ws.repo(id).unwrap().local_changes.unwrap().has_conflicts);
+    c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::ConflictAction {
+        diff,
+        action: ConflictAction::RestoreHead,
+    })));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+    assert_eq!(
+        git(&path, &["hash-object", "--", name]),
+        git(&path, &["rev-parse", &format!("HEAD:{name}")])
+    );
+    assert!(git(&path, &["ls-files", "-u"]).is_empty());
+    assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(git(&path, &["rev-parse", "refs/stash"]), stash);
+    assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"untracked\n");
+    let counts = c.ws.repo(id).unwrap().local_changes.unwrap();
+    assert_eq!(counts.files, 1);
+    assert!(!counts.has_conflicts);
+}
+
+#[test]
+fn stash_conflict_preview_take_recreate_and_stage_are_separate() {
+    use githalo::conflict_ops::{ConflictAction::*, apply_conflict_action};
+    use githalo::workspace::RepoOpAction;
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    let name = "новый файл.txt";
+    let file = path.join(name);
+    fs::write(&file, "conflicting\n").unwrap();
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    let stash = git(&path, &["rev-parse", "refs/stash"]);
+    let stages = git(&path, &["ls-files", "-u"]);
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    c.open_file(DiffSide::Unstaged, name);
+    let original = c.ws.daily.diff.clone().unwrap();
+    assert!(
+        original.text.contains("@@ -") && original.text.contains("+<<<<<<<"),
+        "{}",
+        original.text
+    );
+    assert!(apply_conflict_action(&original, Stage).is_err());
+    for action in [TakeTheirs, TakeOurs, Recreate, TakeTheirs, Stage] {
+        let diff = c.ws.daily.diff.clone().unwrap();
+        assert!(diff.conflict.as_ref().unwrap().allows(action));
+        c.ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::ConflictAction {
+            diff,
+            action,
+        })));
+        c.wait(|w| !w.writing(id) && !w.daily.changes_loading && !w.daily.diff_loading);
+        assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+        if action != Stage {
+            assert_eq!(git(&path, &["ls-files", "-u"]), stages);
+            let current = c.ws.daily.diff.as_ref().unwrap().conflict.as_ref().unwrap();
+            if action == Recreate {
+                assert!(fs::read_to_string(&file).unwrap().contains("<<<<<<<"));
+                assert!(!current.allows(Stage));
+            } else {
+                assert!(current.matches_side(action));
+                assert!(!current.allows(action));
+                assert!(current.allows(Stage));
+                assert!(apply_conflict_action(&original, Recreate).is_err());
+            }
+        }
+    }
+    assert!(git(&path, &["ls-files", "-u"]).is_empty());
+    assert_eq!(git(&path, &["show", ":новый файл.txt"]), "conflicting");
+    assert_eq!(git(&path, &["rev-parse", "refs/stash"]), stash);
+}
+
+#[test]
+fn checkout_discard_only_listed_files_even_with_staged_and_untracked_changes() {
+    for untracked in [false, true] {
+        let mut c = Case::new();
+        let (id, path) = c.checkout_case(untracked);
+        if !untracked {
+            git(&path, &["add", "."]);
+            fs::write(path.join("новый файл.txt"), "additional edit").unwrap();
+        }
+        fs::write(path.join("unrelated"), "keep").unwrap();
+        git(&path, &["add", "unrelated"]);
+        fs::write(path.join("unrelated"), "keep too").unwrap();
+        c.checkout_other(id);
+        assert_eq!(
+            c.ws.daily.checkout.as_ref().unwrap().includes_untracked(),
+            untracked
+        );
+        c.resolve_checkout(id, CheckoutChoice::Discard);
+        assert!(c.ws.daily.error.is_none(), "{:?}", c.ws.daily.error);
+        assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+        assert_eq!(git(&path, &["show", ":unrelated"]), "keep");
+        assert_eq!(
+            fs::read_to_string(path.join("unrelated")).unwrap(),
+            "keep too"
+        );
+        assert_eq!(git(&path, &["status", "--porcelain"]), "AM unrelated");
+    }
+}
+
+#[test]
+fn checkout_staged_collision_keeps_both_layers_and_allows_apply_without_index() {
+    use githalo::stash::StashRestoreMode;
+    use githalo::workspace::StashAction;
+
+    let mut c = Case::new();
+    let (id, root) = c.checkout_case(false);
+    let name = "новый файл.txt";
+    fs::write(root.join(name), "staged edit\n").unwrap();
+    git(&root, &["add", "--", name]);
+    fs::write(root.join(name), "working edit\n").unwrap();
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    assert_eq!(git(&root, &["branch", "--show-current"]), "other");
+    let saved = git(&root, &["rev-parse", "refs/stash"]);
+    assert_eq!(
+        git(&root, &["show", &format!("refs/stash^2:{name}")]),
+        "staged edit"
+    );
+    assert_eq!(
+        git(&root, &["show", &format!("refs/stash:{name}")]),
+        "working edit"
+    );
+    assert!(
+        c.ws.daily
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains(&saved))
+    );
+    // Applying the index patch failed before the three-way merge. No conflict exists yet.
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+    assert_eq!(c.ws.repo_ops.conflict_attention_seq, 0);
+    c.ws.dispatch(Action::ShowPanel(Panel::Stash));
+    c.wait(|w| !w.stashes.loading && w.stashes.selected.is_some());
+    c.ws.dispatch(Action::Stash(Box::new(StashAction::Restore {
+        snapshot: c.ws.stashes.snapshot.clone().unwrap(),
+        entry: c.ws.stashes.selected.clone().unwrap(),
+        mode: StashRestoreMode::Apply {
+            restore_index: false,
+        },
+    })));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert_eq!(c.ws.repo_ops.conflict_attention_seq, 1);
+    assert_eq!(git(&root, &["show", &format!(":3:{name}")]), "working edit");
+    assert_eq!(git(&root, &["rev-parse", "refs/stash"]), saved);
+    assert!(c.ws.daily.changes_summary.has_conflicts);
+}
+
+#[test]
+fn checkout_untracked_collision_preserves_both_versions() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(true);
+    c.checkout_other(id);
+    c.resolve_checkout(id, CheckoutChoice::SaveStash);
+    assert_eq!(c.ws.repo_ops.conflict_attention_seq, 0);
+    assert_eq!(git(&path, &["branch", "--show-current"]), "other");
+    let saved = git(&path, &["rev-parse", "refs/stash"]);
+    assert!(c.ws.daily.error.as_deref().unwrap().contains(&saved));
+    assert_eq!(
+        git(&path, &["show", "refs/stash^3:новый файл.txt"]),
+        "first\n2\n3\n4\n5\nlocal"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("новый файл.txt")).unwrap(),
+        "branch\n2\n3\n4\n5\nlast\n"
+    );
+}
+
+#[test]
+fn checkout_ref_change_invalidates_discard_before_touching_files() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    c.checkout_other(id);
+    git(&path, &["branch", "-f", "other", "base"]);
+    c.resolve_checkout(id, CheckoutChoice::Discard);
+    assert!(c.ws.daily.error.is_some());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+    assert!(
+        fs::read_to_string(path.join("новый файл.txt"))
+            .unwrap()
+            .ends_with("local\n")
+    );
+}
+
+#[test]
+fn checkout_discard_rejects_later_edits_to_already_modified_file() {
+    let mut c = Case::new();
+    let (id, path) = c.checkout_case(false);
+    c.checkout_other(id);
+    fs::write(path.join("новый файл.txt"), "later").unwrap();
+    c.resolve_checkout(id, CheckoutChoice::Discard);
+    assert!(c.ws.daily.error.is_some());
+    assert_eq!(git(&path, &["branch", "--show-current"]), "base");
+    assert_eq!(
+        fs::read_to_string(path.join("новый файл.txt")).unwrap(),
+        "later"
+    );
 }
 
 #[test]

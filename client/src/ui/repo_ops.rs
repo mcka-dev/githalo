@@ -101,6 +101,7 @@ pub(super) struct RollbackDialog {
     pub(super) target: WorktreeTarget,
     pub(super) head: ChangesHead,
     pub(super) files: Vec<(DiffSide, FileChange)>,
+    conflicts: Option<Arc<githalo::staging::ConflictSelection>>,
 }
 
 pub(super) struct AmendDialog {
@@ -2521,11 +2522,29 @@ impl DesktopView {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
+        let conflicts = if files
+            .iter()
+            .any(|(_, file)| matches!(file.kind, ChangeKind::Conflicted(_)))
+        {
+            let Some(group) = self.working_group().filter(|g| g.can_discard() && !g.clean) else {
+                return;
+            };
+            let Some(snapshot) = self.workspace.daily.changes.as_ref() else {
+                return;
+            };
+            if group.rollback_targets(snapshot) != files {
+                return;
+            }
+            group.conflicts().cloned()
+        } else {
+            None
+        };
         self.open_confirmation(
             Dialog::RollbackFile(RollbackDialog {
                 target,
                 head,
                 files,
+                conflicts,
             }),
             window,
             cx,
@@ -2605,8 +2624,7 @@ impl DesktopView {
 
         let (op_label, content) = match &conflict {
             Some(c) => {
-                let both_text = c.yours.as_ref().is_some_and(|s| !s.binary)
-                    && c.theirs.as_ref().is_some_and(|s| !s.binary);
+                let both_text = c.can_keep_both();
                 let c_yours = c.clone();
                 let c_theirs = c.clone();
                 let c_both_y = c.clone();
@@ -2960,7 +2978,10 @@ impl DesktopView {
             .iter()
             .any(|(side, f)| *side == DiffSide::Staged && matches!(f.kind, ChangeKind::Added));
 
-        let desc: String = if count == 1 {
+        let conflicts = dialog.conflicts.clone();
+        let desc: String = if conflicts.is_some() {
+            tr_format!(ConflictRestoreGroup, count)
+        } else if count == 1 {
             let (side, file) = &files[0];
             match side {
                 DiffSide::Unstaged => {
@@ -2991,7 +3012,9 @@ impl DesktopView {
             )
         };
 
-        let confirm_label = if count <= 1 {
+        let confirm_label = if conflicts.is_some() {
+            tr!(CONFLICT_RESTORE_HEAD).to_owned()
+        } else if count <= 1 {
             tr!(REPOSITORY_ROLLBACK).to_owned()
         } else {
             tr_format!(RepositoryRollbackCount, count)
@@ -3128,7 +3151,12 @@ impl DesktopView {
                             |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
-                                    if files.len() == 1 {
+                                    if let Some(preview) = &conflicts {
+                                        view.dispatch_repo_op(
+                                            RepoOpAction::DiscardConflicts(preview.clone()),
+                                            cx,
+                                        );
+                                    } else if files.len() == 1 {
                                         let (side, file) = files[0].clone();
                                         view.dispatch_repo_op(
                                             RepoOpAction::RollbackFile {

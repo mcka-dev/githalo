@@ -14,6 +14,9 @@ use crate::git::{
 };
 use crate::worktree::WorktreeTarget;
 
+mod checkout;
+pub use checkout::{BlockedCheckout, CheckoutChoice};
+pub(crate) use checkout::{Checkout, CheckoutResult};
 pub mod flow;
 pub mod lfs;
 mod remote;
@@ -455,6 +458,14 @@ pub fn create_branch(
 }
 
 pub fn switch_branch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<(), String> {
+    let output = run(&mut local_switch(snapshot, reference)?)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(switch_failure(snapshot, reference, &output))
+}
+
+fn local_switch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<Command, String> {
     let branch = snapshot
         .branches
         .iter()
@@ -470,28 +481,28 @@ pub fn switch_branch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<(),
         return Err(STALE.get().into());
     }
     let mut command = state.command();
-    let output = run(switch_command(&mut command).arg("--").arg(&branch.name))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    if let Ok(current) = state.reread()
+    switch_command(&mut command).arg("--").arg(&branch.name);
+    Ok(command)
+}
+
+fn switch_failure(snapshot: &BranchSnapshot, reference: &OsStr, output: &Output) -> String {
+    if let Ok(current) = snapshot.state.reread()
         && current.branch_ref.as_deref() == Some(reference)
         && let Some(oid) = current.head_oid
     {
-        return Err(tr_format!(
+        return tr_format!(
             BranchSwitchDiagnostic,
-            name = branch.name.to_string_lossy(),
+            name = reference
+                .to_string_lossy()
+                .trim_start_matches("refs/heads/"),
             oid,
             value = operation_failure(
                 tr!(BRANCH_GIT_REPORTED_ERROR_AFTER_SWITCHING_BRANCHES),
-                &output
+                output
             )
-        ));
+        );
     }
-    Err(operation_failure(
-        tr!(BRANCH_FAILED_SWITCH_BRANCHES),
-        &output,
-    ))
+    operation_failure(tr!(BRANCH_FAILED_SWITCH_BRANCHES), output)
 }
 
 /// Create a local branch directly from an explicit commit OID on `target`.
@@ -884,6 +895,21 @@ pub fn checkout_remote_branch(
     remote_ref: &OsStr,
     local_name: &str,
 ) -> Result<(), String> {
+    let output = run(&mut remote_switch(snapshot, remote_ref, local_name)?)?;
+    if !output.status.success() {
+        return Err(operation_failure(
+            tr!(BRANCH_FAILED_CHECK_OUT_REMOTE_BRANCH),
+            &output,
+        ));
+    }
+    Ok(())
+}
+
+fn remote_switch(
+    snapshot: &BranchSnapshot,
+    remote_ref: &OsStr,
+    local_name: &str,
+) -> Result<Command, String> {
     let remote = snapshot
         .remote_branches
         .iter()
@@ -912,16 +938,10 @@ pub fn checkout_remote_branch(
         return Err(tr_format!(BranchLocalBranchAlreadyExists, local_name));
     }
     let mut command = state.command();
-    let output = run(switch_command(&mut command)
+    switch_command(&mut command)
         .args(["--track", "--create", local_name, "--"])
-        .arg(remote_ref))?;
-    if !output.status.success() {
-        return Err(operation_failure(
-            tr!(BRANCH_FAILED_CHECK_OUT_REMOTE_BRANCH),
-            &output,
-        ));
-    }
-    Ok(())
+        .arg(remote_ref);
+    Ok(command)
 }
 
 /// Delete a branch on a remote repository (`git push <remote> --delete <branch>`).
@@ -952,7 +972,9 @@ fn run_delete_remote(command: &mut Command) -> Result<(), String> {
 }
 
 fn switch_command(command: &mut Command) -> &mut Command {
-    command.args([
+    command.env("LC_ALL", "C").args([
+        "-c",
+        "core.quotePath=false",
         "switch",
         "--no-guess",
         "--no-overwrite-ignore",

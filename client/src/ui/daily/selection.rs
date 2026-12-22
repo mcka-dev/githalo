@@ -1,4 +1,6 @@
 use super::*;
+use githalo::staging::ConflictSelection;
+use std::cell::OnceCell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Gesture {
@@ -47,8 +49,10 @@ pub(in crate::ui) struct WorkingSelection {
     pub(in crate::ui) clean: bool,
     pub(in crate::ui) untracked: bool,
     pub(in crate::ui) tracked: bool,
-    pub(in crate::ui) stage: bool,
-    pub(in crate::ui) unstage: bool,
+    pub(in crate::ui) deletable: bool,
+    stage: bool,
+    unstage: bool,
+    conflicts: OnceCell<Arc<ConflictSelection>>,
 }
 
 impl WorkingSelection {
@@ -69,13 +73,19 @@ impl WorkingSelection {
             clean: true,
             untracked: true,
             tracked: true,
-            stage: false,
-            unstage: false,
+            deletable: true,
+            stage: true,
+            unstage: true,
+            conflicts: OnceCell::new(),
         }
     }
 
     pub(in crate::ui) fn len(&self) -> usize {
         self.indices.len()
+    }
+
+    fn is_group(&self) -> bool {
+        self.len() > 1 || matches!(self.rows[self.anchor], CommitTreeRow::Directory { .. })
     }
 
     pub(super) fn contains(&self, index: usize) -> bool {
@@ -121,20 +131,28 @@ impl WorkingSelection {
         self.entries().map(|(_, p)| p.to_owned()).collect()
     }
 
+    pub(in crate::ui) fn conflicts(&self) -> Option<&Arc<ConflictSelection>> {
+        self.conflicts.get()
+    }
+
+    pub(in crate::ui) fn can_discard(&self) -> bool {
+        self.clean || self.conflicts().is_some_and(|c| c.can_discard())
+    }
+
+    pub(in crate::ui) fn can_index(&self, stage: bool) -> bool {
+        if stage {
+            self.stage && (self.clean || self.conflicts().is_some_and(|c| c.can_stage()))
+        } else {
+            self.unstage && self.clean
+        }
+    }
+
     pub(in crate::ui) fn index_paths(&self, stage: bool) -> Vec<PathBuf> {
-        self.indices
-            .iter()
-            .filter_map(|&i| file(&self.rows, i))
-            .filter(|entry| {
-                !matches!(entry.display_kind, ChangeKind::Conflicted(_))
-                    && if stage {
-                        entry.preferred_side == DiffSide::Unstaged
-                    } else {
-                        entry.has_staged
-                    }
-            })
-            .map(|entry| entry.path.clone())
-            .collect()
+        if self.can_index(stage) {
+            self.paths()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(in crate::ui) fn rollback_targets(
@@ -209,15 +227,34 @@ impl WorkingSelection {
         } else {
             self.indices.extend(range.filter(eligible));
         }
+        let snapshot = self.snapshot.upgrade()?;
         for &i in &self.indices {
             let entry = file(&self.rows, i)?;
+            self.deletable &= snapshot.can_delete_entry(&entry.path, &entry.display_kind);
             self.untracked &= entry.is_untracked;
             self.tracked &= !entry.is_untracked && entry.display_kind != ChangeKind::Deleted;
-            if matches!(entry.display_kind, ChangeKind::Conflicted(_)) {
-                self.clean = false;
+            self.clean &= !matches!(entry.display_kind, ChangeKind::Conflicted(_));
+            self.stage &= entry.preferred_side == DiffSide::Unstaged;
+            self.unstage &= entry.has_staged;
+        }
+        // A partially staged file also appears in the opposite list in split mode.
+        if self.split && self.clean && self.is_group() {
+            let other = if side == DiffSide::Staged {
+                &snapshot.unstaged
             } else {
-                self.stage |= entry.preferred_side == DiffSide::Unstaged;
-                self.unstage |= entry.has_staged;
+                &snapshot.staged
+            };
+            if other.len() >= self.len() {
+                let selected: HashSet<_> = self.entries().map(|(_, p)| p).collect();
+                if other
+                    .iter()
+                    .filter(|f| selected.contains(f.path.as_path()))
+                    .count()
+                    == self.len()
+                {
+                    self.stage = true;
+                    self.unstage = true;
+                }
             }
         }
         Some(self)
@@ -235,7 +272,7 @@ impl DesktopView {
             &[
                 &[Stage, Unstage, Commit],
                 &[StashSelection, Shelve, Discard, Ignore],
-                &[SetExec, UnsetExec, Assume, Skip, Remove],
+                &[SetExec, UnsetExec, Assume, Skip, Remove, Delete],
                 &[CopyName, CopyPath, CopyRelative, Root],
             ],
             cx,
@@ -309,8 +346,7 @@ impl DesktopView {
     }
 
     pub(in crate::ui) fn working_group(&self) -> Option<&Rc<WorkingSelection>> {
-        self.current_file_selection()
-            .filter(|g| g.len() > 1 || matches!(g.rows[g.anchor], CommitTreeRow::Directory { .. }))
+        self.current_file_selection().filter(|g| g.is_group())
     }
 
     pub(in crate::ui) fn select_all_working(&mut self, cx: &mut Context<Self>) {
@@ -409,7 +445,29 @@ impl DesktopView {
             );
         }
         self.daily_ui.cleared_selection = None;
-        self.daily_ui.file_selection = Some(Rc::new(group));
+        let group = Rc::new(group);
+        if !group.clean && group.is_group() {
+            let paths = group.paths();
+            let snapshot = snapshot.clone();
+            let expected = Rc::downgrade(&group);
+            let task =
+                cx.background_spawn(async move { ConflictSelection::prepare(snapshot, paths) });
+            cx.spawn(async move |view, cx| {
+                if let Ok(preview) = task.await {
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(group) = view
+                            .working_group()
+                            .filter(|g| Rc::as_ptr(g) == expected.as_ptr())
+                        {
+                            let _ = group.conflicts.set(Arc::new(preview));
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        self.daily_ui.file_selection = Some(group);
         self.show_working_patch(true, cx);
     }
 }
@@ -418,6 +476,46 @@ impl DesktopView {
 mod tests {
     use super::super::tests::{init_test_repo, run_test_git};
     use super::*;
+
+    #[test]
+    fn delete_working_pair_with_nested_folder_is_available_in_both_views() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        std::fs::write(root.join("new2.txt"), "base\n").unwrap();
+        run_test_git(root, &["add", "new2.txt"]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        std::fs::write(root.join("new2.txt"), "stash\n").unwrap();
+        run_test_git(root, &["stash", "push"]);
+        std::fs::write(root.join("new2.txt"), "ours\n").unwrap();
+        run_test_git(root, &["commit", "-qam", "ours"]);
+        let apply = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["stash", "apply"])
+            .output()
+            .unwrap();
+        assert!(!apply.status.success());
+        run_test_git(root, &["init", "-q", "submodule2"]);
+        let snap = Arc::new(staging::changes(&target).unwrap());
+        for split in [true, false] {
+            let (rows, _) =
+                build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
+            let index = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
+            let pair = WorkingSelection::new(&snap, Rc::new(rows), split, false)
+                .update(None, None, index, Gesture::All)
+                .unwrap();
+            assert_eq!(pair.len(), 2);
+            assert!(!pair.clean && pair.deletable);
+            let preview = ConflictSelection::prepare(snap.clone(), pair.paths()).unwrap();
+            pair.conflicts.set(Arc::new(preview)).unwrap();
+            assert!(!pair.can_discard() && !pair.can_index(true) && !pair.can_index(false));
+            assert_eq!(
+                pair.entries()
+                    .filter(|(_, p)| snap.is_untracked_directory(p))
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn gestures_include_collapsed_files_and_keep_the_range_anchor() {
@@ -450,6 +548,7 @@ mod tests {
         assert!(select(Some(&one), first, Gesture::Toggle).is_none());
         let pair = select(Some(&one), fourth, Gesture::Toggle).unwrap();
         assert_eq!(pair.indices, [first, fourth]);
+        assert!(pair.deletable);
         let extended = select(Some(&pair), third, Gesture::AddRange).unwrap();
         assert_eq!(extended.indices, [first, third, fourth]);
         let range = select(Some(&extended), second, Gesture::Range).unwrap();
@@ -670,7 +769,80 @@ mod tests {
     }
 
     #[test]
-    fn merged_selection_targets_only_matching_index_and_worktree_paths() {
+    fn group_commands_follow_conflict_markers_and_missing_files_in_both_views() {
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        for text in ["base", "stash", "ours"] {
+            for name in ["a", "b"] {
+                std::fs::write(root.join(name), text).unwrap();
+            }
+            run_test_git(root, &["add", "-A"]);
+            if text == "stash" {
+                run_test_git(root, &["stash", "push"]);
+            } else {
+                run_test_git(root, &["commit", "-qm", text]);
+            }
+        }
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(root)
+                .args(["stash", "apply"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::remove_file(root.join("b")).unwrap();
+        for resolved in [false, true] {
+            if resolved {
+                std::fs::write(root.join("a"), "merged").unwrap();
+            }
+            let snap = Arc::new(staging::changes(&target).unwrap());
+            for split in [true, false] {
+                let (rows, _) =
+                    build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
+                let lead = (0..rows.len()).find(|&i| file(&rows, i).is_some()).unwrap();
+                let group = WorkingSelection::new(&snap, Rc::new(rows), split, false)
+                    .update(None, None, lead, Gesture::All)
+                    .unwrap();
+                assert_eq!(group.len(), 2);
+                assert!(!group.can_discard() && !group.can_index(true));
+                let preview = ConflictSelection::prepare(snap.clone(), group.paths()).unwrap();
+                group.conflicts.set(Arc::new(preview)).unwrap();
+                assert!(group.can_discard());
+                assert_eq!(group.can_index(true), resolved);
+                assert!(!group.can_index(false));
+            }
+        }
+    }
+
+    #[test]
+    fn partially_staged_pair_supports_both_index_commands_in_both_views() {
+        let (_dir, target) = init_test_repo();
+        for name in ["a", "b"] {
+            std::fs::write(target.root.join(name), "first").unwrap();
+        }
+        run_test_git(&target.root, &["add", "a", "b"]);
+        for name in ["a", "b"] {
+            std::fs::write(target.root.join(name), "second").unwrap();
+        }
+        let snap = Arc::new(staging::changes(&target).unwrap());
+        for split in [true, false] {
+            let (rows, _) =
+                build_commit_tree_rows(&snap, split, false, None, &WorkingFilter::default());
+            let rows = Rc::new(rows);
+            for lead in (0..rows.len()).filter(|&i| file(&rows, i).is_some()) {
+                let group = WorkingSelection::new(&snap, rows.clone(), split, false)
+                    .update(None, None, lead, Gesture::All)
+                    .unwrap();
+                assert_eq!(group.index_paths(true).len(), 2);
+                assert_eq!(group.index_paths(false), group.index_paths(true));
+            }
+        }
+    }
+
+    #[test]
+    fn merged_selection_requires_every_path_to_support_the_index_command() {
         let (_dir, target) = init_test_repo();
         let root = &target.root;
         for path in ["partial", "staged", "outside", "new"] {
@@ -682,26 +854,35 @@ mod tests {
         let (rows, _) =
             build_commit_tree_rows(&snap, false, false, None, &WorkingFilter::default());
         let rows = Rc::new(rows);
-        let mut group: Option<WorkingSelection> = None;
-        for path in ["partial", "staged", "new"] {
-            let i = (0..rows.len())
-                .find(|&i| file(&rows, i).is_some_and(|e| e.path == Path::new(path)))
-                .unwrap();
-            group = WorkingSelection::new(&snap, rows.clone(), false, false).update(
-                group.as_ref(),
-                group.as_ref().map(|g| g.lead),
-                i,
-                Gesture::Toggle,
-            );
-        }
-        let group = group.unwrap();
-        assert!(group.stage && group.unstage && !group.untracked);
+        let select = |paths: &[&str]| {
+            let mut group: Option<WorkingSelection> = None;
+            for &path in paths {
+                let i = (0..rows.len())
+                    .find(|&i| file(&rows, i).is_some_and(|e| e.path == Path::new(path)))
+                    .unwrap();
+                group = WorkingSelection::new(&snap, rows.clone(), false, false).update(
+                    group.as_ref(),
+                    group.as_ref().map(|g| g.lead),
+                    i,
+                    Gesture::Toggle,
+                );
+            }
+            group.unwrap()
+        };
+        let group = select(&["partial", "staged", "new"]);
+        assert!(!group.can_index(true) && !group.can_index(false));
+        assert!(group.index_paths(true).is_empty() && group.index_paths(false).is_empty());
+        assert!(group.deletable);
+        let stage = select(&["partial", "new"]);
+        let unstage = select(&["partial", "staged"]);
+        assert!(stage.can_index(true) && !stage.can_index(false));
+        assert!(unstage.can_index(false) && !unstage.can_index(true));
         assert_eq!(
-            group.index_paths(true),
+            stage.index_paths(true),
             [PathBuf::from("partial"), PathBuf::from("new")]
         );
         assert_eq!(
-            group.index_paths(false),
+            unstage.index_paths(false),
             [PathBuf::from("partial"), PathBuf::from("staged")]
         );
         let CommitScope::CheckedPaths {
@@ -711,10 +892,10 @@ mod tests {
         else {
             panic!("wrong scope")
         };
-        assert_eq!(include_full, group.index_paths(true));
+        assert_eq!(include_full, stage.index_paths(true));
         assert_eq!(include_staged_only, [PathBuf::from("staged")]);
         assert_eq!(
-            staging::batch_unstage_paths(&target, &snap, &group.index_paths(false)).unwrap(),
+            staging::batch_unstage_paths(&target, &snap, &unstage.index_paths(false)).unwrap(),
             2
         );
         let next = staging::changes(&target).unwrap();

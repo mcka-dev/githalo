@@ -454,7 +454,9 @@ impl Inspector {
         use crate::ui::list_keys::{self, Move};
         let Some(log) = self.log.as_ref() else { return };
         let name = |i: usize| match &log.refs[i] {
-            BranchTreeRow::Folder { .. } | BranchTreeRow::Section { .. } => None,
+            BranchTreeRow::Folder { .. }
+            | BranchTreeRow::Section { .. }
+            | BranchTreeRow::Stash { .. } => None,
             BranchTreeRow::Head { .. } => Some(Some("HEAD")),
             BranchTreeRow::AllBranches { .. } => Some(None),
             BranchTreeRow::LocalBranch { ref_str, .. }
@@ -517,6 +519,11 @@ impl Inspector {
                                     .gap(px(4.))
                                     .px(px(8.));
                                 let (label, name) = match &log.refs[i] {
+                                    BranchTreeRow::Stash { entry, .. } => {
+                                        return row
+                                            .child(elide(entry.message.clone()))
+                                            .into_any_element();
+                                    }
                                     BranchTreeRow::Head { branch_label, .. } => {
                                         (format!("HEAD · {branch_label}"), Some("HEAD"))
                                     }

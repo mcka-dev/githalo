@@ -12,6 +12,13 @@ thread_local! {
 
 pub(in crate::ui) fn track(control: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
     let id = gpui::Element::id(&control).unwrap();
+    track_as(control, id)
+}
+
+pub(in crate::ui) fn track_as(
+    control: gpui::Stateful<Div>,
+    id: gpui::ElementId,
+) -> gpui::Stateful<Div> {
     control.child(
         canvas(
             move |bounds, _, _| {
@@ -24,12 +31,23 @@ pub(in crate::ui) fn track(control: gpui::Stateful<Div>) -> gpui::Stateful<Div> 
     )
 }
 
-fn click(
+pub(in crate::ui) fn measured(id: impl Into<gpui::ElementId>) -> bool {
+    TAB_CONTROLS.with_borrow(|controls| controls.contains_key(&id.into()))
+}
+
+pub(in crate::ui) fn double_click(id: &'static str, w: &Window, cx: &mut App) {
+    let position = control_center(id);
+    for count in 1..=2 {
+        pointer_gesture(position, MouseButton::Left, px(0.), count, w, cx);
+    }
+}
+
+pub(in crate::ui) fn click(
     id: impl Into<gpui::ElementId>,
     button: MouseButton,
     on_tab: bool,
     w: &Window,
-    cx: &mut Context<DesktopView>,
+    cx: &mut App,
 ) {
     let id = id.into();
     let mut position = TAB_CONTROLS.with_borrow(|controls| controls[&id].center());
@@ -40,7 +58,31 @@ fn click(
     click_at(position, button, w, cx);
 }
 
+pub(in crate::ui) fn control_center(id: &'static str) -> gpui::Point<Pixels> {
+    TAB_CONTROLS.with_borrow(|controls| controls[&id.into()].center())
+}
+
+pub(in crate::ui) fn drag_right(
+    position: gpui::Point<Pixels>,
+    delta: Pixels,
+    w: &Window,
+    cx: &mut App,
+) {
+    pointer_gesture(position, MouseButton::Left, delta, 1, w, cx);
+}
+
 fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: &mut App) {
+    pointer_gesture(position, button, px(0.), 1, w, cx);
+}
+
+fn pointer_gesture(
+    mut position: gpui::Point<Pixels>,
+    button: MouseButton,
+    delta: Pixels,
+    click_count: usize,
+    w: &Window,
+    cx: &mut App,
+) {
     use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     w.defer(cx, move |w, cx| {
         w.dispatch_event(
@@ -54,17 +96,28 @@ fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: 
             PlatformInput::MouseDown(MouseDownEvent {
                 position,
                 button,
-                click_count: 1,
+                click_count,
                 first_mouse: false,
                 modifiers: Default::default(),
             }),
             cx,
         );
+        if delta != px(0.) {
+            position.x += delta;
+            w.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(button),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
         w.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
                 position,
                 button,
-                click_count: 1,
+                click_count,
                 modifiers: Default::default(),
             }),
             cx,

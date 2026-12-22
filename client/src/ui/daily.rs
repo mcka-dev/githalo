@@ -30,6 +30,10 @@ use super::history::{
     split_horizontal_scrollbar_with_center,
 };
 
+mod columns;
+pub(super) use columns::ColumnDrag;
+mod conflicts;
+pub(super) use conflicts::ConflictConfirmation;
 mod selection;
 use selection::Gesture;
 pub(super) use selection::WorkingSelection;
@@ -617,6 +621,7 @@ pub(super) enum WorkingChangeMenuTarget {
     Selection(Rc<WorkingSelection>),
     File {
         snapshot: Arc<ChangesSnapshot>,
+        submenu: Option<super::overlay::MenuSubmenu>,
         side: DiffSide,
         path: PathBuf,
         check_state: Option<CheckState>,
@@ -989,6 +994,7 @@ impl DesktopView {
             if stale_or_failed {
                 self.pending_pull_after_switch = None;
             } else if !self.workspace.writing(pending_target.id)
+                && self.workspace.daily.checkout.is_none()
                 && let Some(snap) = self.active_branch_snapshot()
             {
                 self.pending_pull_after_switch = None;
@@ -1357,6 +1363,29 @@ impl DesktopView {
         }
     }
 
+    // Section commands operate on all eligible entries on one side of the index.
+    // Explicit multi-selections instead require every selected file to be eligible.
+    fn dispatch_stage_all(
+        &mut self,
+        snapshot: Arc<ChangesSnapshot>,
+        mut paths: Vec<PathBuf>,
+        stage: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let files = if stage {
+            &snapshot.unstaged
+        } else {
+            &snapshot.staged
+        };
+        let eligible: HashSet<_> = files
+            .iter()
+            .filter(|file| !matches!(file.kind, ChangeKind::Conflicted(_)))
+            .map(|file| &file.path)
+            .collect();
+        paths.retain(|p| eligible.contains(p));
+        self.dispatch_stage_action(snapshot, paths, stage, cx);
+    }
+
     pub(super) fn dispatch_stage_action(
         &mut self,
         snapshot: Arc<ChangesSnapshot>,
@@ -1656,6 +1685,8 @@ impl DesktopView {
             });
         let group = self.working_group();
         let has_selected_file = group.is_none() && selected_file_ref.is_some();
+        let conflict_selected = has_selected_file
+            && selected_file_ref.is_some_and(|(_, f)| matches!(f.kind, ChangeKind::Conflicted(_)));
         let stats = state
             .changes
             .as_ref()
@@ -1669,8 +1700,17 @@ impl DesktopView {
                 if let Some(group) = group {
                     let count = group.len();
                     return (
-                        group.clean && self.files_ready(),
+                        group.can_discard() && self.files_ready(),
                         tr_format!(CommitRollbackFiles, count),
+                    );
+                }
+                // Never fall back to discarding unrelated files for a selected conflict.
+                if conflict_selected {
+                    return (
+                        self.conflict_action_enabled(
+                            githalo::conflict_ops::ConflictAction::RestoreHead,
+                        ),
+                        tr!(CONFLICT_RESTORE_HEAD).to_owned(),
                     );
                 }
                 if self.daily_ui.filter.active() {
@@ -1764,8 +1804,16 @@ impl DesktopView {
                 )
                 .size(px(24.))
                 .when(can_rollback, |b| {
-                    b.on_click(cx.listener(|view, _, window, cx| {
-                        if let Some((head, targets)) = view.collect_toolbar_rollback_targets() {
+                    b.on_click(cx.listener(move |view, _, window, cx| {
+                        if conflict_selected {
+                            view.run_conflict_action(
+                                githalo::conflict_ops::ConflictAction::RestoreHead,
+                                window,
+                                cx,
+                            );
+                        } else if let Some((head, targets)) =
+                            view.collect_toolbar_rollback_targets()
+                        {
                             view.open_rollback_files_dialog(head, targets, window, cx);
                         }
                     }))
@@ -1995,7 +2043,7 @@ impl DesktopView {
             )
             .child(toolbar)
             .when(self.working_patch_open(), |panel| {
-                panel.child(working_files_header())
+                panel.child(self.working_files_header(cx))
             })
             .children(self.commit_panel_ongoing_banner(cx))
             .child(
@@ -2477,7 +2525,7 @@ impl DesktopView {
         let state = &self.workspace.daily;
         let snap = state.changes.as_ref()?;
         if let Some(group) = self.working_group() {
-            return (group.clean && self.files_ready())
+            return (group.can_discard() && self.files_ready())
                 .then(|| (snap.head.clone(), group.rollback_targets(snap)));
         }
         if self.daily_ui.filter.active() {
@@ -2983,6 +3031,7 @@ impl DesktopView {
             };
             let (side, path) = self.workspace.daily.selection.as_ref()?;
             WorkingChangeMenuTarget::File {
+                submenu: None,
                 snapshot: snapshot.clone(),
                 side: *side,
                 path: path.clone(),
@@ -3015,6 +3064,12 @@ impl DesktopView {
             .id("commit-changes")
             .track_focus(&self.working_focus)
             .key_context("WorkingFiles RowEdges")
+            .on_action(cx.listener(|v, _: &super::workflow::TakeOurs, w, cx| {
+                v.run_conflict_action(githalo::conflict_ops::ConflictAction::TakeOurs, w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &super::workflow::TakeTheirs, w, cx| {
+                v.run_conflict_action(githalo::conflict_ops::ConflictAction::TakeTheirs, w, cx);
+            }))
             .on_action(
                 cx.listener(|view, _: &super::workflow::FilePopup, window, cx| {
                     if let Some((kind, anchor)) = view.selected_working_menu(cx) {
@@ -3269,7 +3324,7 @@ impl DesktopView {
                     cx.listener(move |view, _, _, cx| {
                         cx.stop_propagation();
                         let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
-                        view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                        view.dispatch_stage_all(snap_chk.clone(), paths, is_stage, cx);
                     }),
                 ))
             })
@@ -3421,7 +3476,9 @@ impl DesktopView {
                     ("commit-dir-stage-btn", row_idx),
                     is_stage,
                     tip,
-                    self.active_git_ready(),
+                    self.active_git_ready()
+                        && (!in_group
+                            || self.working_group().is_some_and(|g| g.can_index(is_stage))),
                     cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         if in_group {
@@ -3441,7 +3498,7 @@ impl DesktopView {
                             }
                         } else {
                             let paths = view.subtree_paths(&snap_chk, row_idx + 1..end);
-                            view.dispatch_stage_action(snap_chk.clone(), paths, is_stage, cx);
+                            view.dispatch_stage_all(snap_chk.clone(), paths, is_stage, cx);
                         }
                     }),
                 ))
@@ -3501,7 +3558,15 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let staging_view = self.commit_staging_view;
-        let (mark, description, color) = change_status(&entry.display_kind);
+        let (mark, mut description, color) = change_status(&entry.display_kind);
+        if matches!(&entry.display_kind, ChangeKind::Conflicted(code) if code == "UU")
+            && let Some(diff) = self
+                .selected_conflict()
+                .filter(|d| d.file.path == entry.path)
+            && let Some(label) = conflicts::chosen_side(diff)
+        {
+            description = label.into();
+        }
         let table = self.working_patch_open();
         let file_name_str = entry
             .path
@@ -3559,35 +3624,16 @@ impl DesktopView {
         let context_path = file_path.clone();
         let indent = if staging_view { 10. } else { 16. } + (depth as f32 * 14.);
 
-        div()
-            .id(("commit-file", row_idx))
-            .role(Role::TreeItem)
-            .aria_label(format!("{} {}", entry.path.display(), description))
-            .aria_selected(selected)
-            .tab_index(0)
-            .h(rems(1.625))
-            .w_full()
-            .min_w_0()
-            .pl(px(indent))
-            .pr(px(4.))
-            .gap(px(5.))
-            .rounded(px(5.))
+        // Keep indentation and the checkbox inside Name so every row shares the header boundaries.
+        let name = div()
             .flex()
             .items_center()
-            .when(selected, |r| r.bg(rgb(theme().active)))
-            .when(preview, |r| {
-                r.border_l_2()
-                    .border_color(rgb(theme().accent_border))
-                    .pl(px(indent - 2.))
-            })
-            .hover(move |r| {
-                r.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|r| r.bg(rgb(theme().active)))
+            .min_w_0()
+            .overflow_hidden()
+            .pl(px(indent))
+            .gap(px(5.))
+            .when(table, |r| self.working_name_cell(r))
+            .when(!table, |r| r.flex_1())
             .when(!staging_view, |row| {
                 let snap_chk = snapshot.clone();
                 let path_chk = file_path.clone();
@@ -3645,12 +3691,13 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .when(table, |r| r.w(gpui::relative(0.36)).flex_shrink_0())
-                    .when(!table, |r| r.flex_1())
+                    .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .child(
                         elide(display_title)
+                            .id(("working-name", row_idx))
+                            .tooltip(tooltip(file_path.display().to_string()))
                             .text_size(rems(0.8125))
                             .text_color(rgb(color))
                             .when(is_deleted, |t| t.line_through()),
@@ -3662,15 +3709,62 @@ impl DesktopView {
                                 .text_color(rgb(theme().subtle)),
                         )
                     }),
-            )
+            );
+        let row = div().id(("commit-file", row_idx));
+        #[cfg(all(test, windows))]
+        let row = super::repo_tabs::native_test::track_as(
+            row,
+            format!("file-{}", entry.path.display()).into(),
+        );
+        row.role(Role::TreeItem)
+            .aria_label(format!("{} {}", entry.path.display(), description))
+            .aria_selected(selected)
+            .tab_index(0)
+            .h(rems(1.625))
+            .w_full()
+            .min_w_0()
+            .when(!table, |r| r.pr(px(4.)))
+            .gap(if table { SPLITTER_THICKNESS } else { px(5.) })
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .when(selected, |r| r.bg(rgb(theme().active)))
+            .when(preview, |r| {
+                r.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(rgb(theme().accent_border)),
+                )
+            })
+            .hover(move |r| {
+                r.bg(rgb(if selected {
+                    theme().active
+                } else {
+                    theme().hover
+                }))
+            })
+            .focus_visible(|r| r.bg(rgb(theme().active)))
+            .child(name)
             .when(table, |row| {
-                row.child(working_state_cell(description).text_color(rgb(color)))
-                    .child(
-                        elide(parent_hint.unwrap_or_else(|| ".".into()))
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(theme().subtle)),
-                    )
+                let directory = parent_hint.unwrap_or_else(|| ".".into());
+                row.child(
+                    self.working_state_cell(description.clone())
+                        .text_color(rgb(color))
+                        .id(("working-state", row_idx))
+                        .tooltip(tooltip(description)),
+                )
+                .child(
+                    elide(directory.clone())
+                        .id(("working-directory", row_idx))
+                        .tooltip(tooltip(directory))
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(theme().subtle)),
+                )
             })
             .when(!table, |row| {
                 row.child(
@@ -3704,7 +3798,9 @@ impl DesktopView {
                         ("commit-file-stage-btn", row_idx),
                         is_stage,
                         tip,
-                        self.active_git_ready(),
+                        self.active_git_ready()
+                            && (!in_group
+                                || self.working_group().is_some_and(|g| g.can_index(is_stage))),
                         cx.listener(move |view, _, window, cx| {
                             cx.stop_propagation();
                             if in_group {
@@ -3764,6 +3860,7 @@ impl DesktopView {
                     } else {
                         view.select_working_row(&context_snapshot, row_idx, Gesture::Single, cx);
                         WorkingChangeMenuTarget::File {
+                            submenu: None,
                             snapshot: context_snapshot.clone(),
                             side,
                             path: context_path.clone(),
@@ -3801,6 +3898,7 @@ impl DesktopView {
                 side,
                 path,
                 check_state,
+                ..
             } => {
                 if !Arc::ptr_eq(source, &snapshot)
                     || !self
@@ -3912,7 +4010,7 @@ impl DesktopView {
                             cx,
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), ps.clone(), true, cx);
+                                view.dispatch_stage_all(s.clone(), ps.clone(), true, cx);
                             },
                         ));
                     }
@@ -3926,7 +4024,7 @@ impl DesktopView {
                             cx,
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), ps.clone(), false, cx);
+                                view.dispatch_stage_all(s.clone(), ps.clone(), false, cx);
                             },
                         ));
                     }
@@ -3941,7 +4039,7 @@ impl DesktopView {
                             cx,
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), ps.clone(), true, cx);
+                                view.dispatch_stage_all(s.clone(), ps.clone(), true, cx);
                             },
                         ));
                     }
@@ -3955,7 +4053,7 @@ impl DesktopView {
                             cx,
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.dispatch_stage_action(s.clone(), ps.clone(), false, cx);
+                                view.dispatch_stage_all(s.clone(), ps.clone(), false, cx);
                             },
                         ));
                     }
@@ -4474,7 +4572,11 @@ impl DesktopView {
                 )
             })
             .child(div().flex_1())
-            .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
+            .children(
+                patch
+                    .filter(|p| !conflicts::both_modified(&p.diff))
+                    .map(|patch| self.working_patch_commands(patch, cx)),
+            );
         let show_ws_banner = !picture
             && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
@@ -4534,6 +4636,11 @@ impl DesktopView {
                 ),
             )
             .child(toolbar)
+            .children(
+                patch
+                    .filter(|p| conflicts::both_modified(&p.diff))
+                    .map(|p| self.conflict_toolbar(&p.diff, cx)),
+            )
             .when(show_ws_banner, |panel| {
                 panel.child(self.working_ignore_whitespace_banner("working-ignore-ws-banner", cx))
             })
@@ -4774,7 +4881,11 @@ impl DesktopView {
                     self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx),
                 )
             })
-            .children(patch.map(|p| self.working_patch_commands(p, cx)));
+            .children(
+                patch
+                    .filter(|p| !conflicts::both_modified(&p.diff))
+                    .map(|p| self.working_patch_commands(p, cx)),
+            );
 
         let show_ws_banner = !picture
             && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
@@ -4802,6 +4913,11 @@ impl DesktopView {
             .size_full()
             .bg(rgb(theme().panel))
             .child(header)
+            .children(
+                patch
+                    .filter(|p| conflicts::both_modified(&p.diff))
+                    .map(|p| self.conflict_toolbar(&p.diff, cx)),
+            )
             .when(show_ws_banner, |panel| {
                 panel
                     .child(self.working_ignore_whitespace_banner("fs-working-ignore-ws-banner", cx))
@@ -5356,6 +5472,9 @@ impl DesktopView {
             let full_context = patch.diff.full_context;
             let (left_label, right_label) = match patch.diff.side {
                 DiffSide::Staged => (tr!(COMMIT_HEAD), tr!(COMMIT_STAGED_INDEX)),
+                DiffSide::Unstaged if conflicts::both_modified(&patch.diff) => {
+                    (tr!(CONFLICT_OURS), tr!(COMMIT_WORKING_TREE))
+                }
                 DiffSide::Unstaged => (tr!(COMMIT_INDEX), tr!(COMMIT_WORKING_TREE)),
             };
             let ruler_scroll = self.daily_ui.patch_scroll.clone();
@@ -5794,47 +5913,6 @@ fn side_label(side: DiffSide) -> &'static str {
         DiffSide::Staged => tr!(COMMON_STAGED),
         DiffSide::Unstaged => tr!(COMMON_UNSTAGED),
     }
-}
-
-fn working_state_cell(text: impl Into<gpui::SharedString>) -> Div {
-    elide(text)
-        .w(px(100.))
-        .max_w(gpui::relative(0.32))
-        .flex_shrink_0()
-}
-
-fn working_files_header() -> Div {
-    let directory = tr!(WORKFLOW_RELATIVE_DIRECTORY);
-    let height = px(26.);
-    let header = div()
-        .h(height)
-        .px(px(12.))
-        .flex_shrink_0()
-        .flex()
-        .gap(px(5.))
-        .items_center()
-        .overflow_hidden()
-        .text_color(rgb(theme().muted))
-        .bg(rgb(theme().panel))
-        .child(elide(tr!(COMMIT_FORM_NAME)).w(gpui::relative(0.39)))
-        .child(working_state_cell(tr!(WORKFLOW_FILE_STATE)))
-        .child(
-            elide(directory)
-                .id("working-relative-directory")
-                .flex_1()
-                .tooltip(tooltip(directory.to_owned())),
-        );
-    #[cfg(all(test, windows))]
-    let header = header.on_children_prepainted(move |columns, _, _| {
-        // Allow one pixel for fractional DPI rounding.
-        assert!(
-            columns
-                .iter()
-                .all(|cell| cell.size.height <= height + px(1.)),
-            "Working Tree header wrapped: {columns:?}"
-        );
-    });
-    header
 }
 
 fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {

@@ -24,6 +24,7 @@ pub enum Key {
     SignTags,
     Groups,
     Singles,
+    CheckoutAutoStash,
 }
 use Key::*;
 
@@ -46,6 +47,7 @@ impl Key {
             SignTags => "tag.gpgsign",
             Groups => "githalo.taggroups",
             Singles => "githalo.tagsingles",
+            CheckoutAutoStash => "githalo.checkoutautostash",
         }
     }
 
@@ -62,7 +64,9 @@ impl Key {
                 Encoding => crate::text_encoding::choices()
                     .iter()
                     .any(|(id, _)| *id == value),
-                Rebase | Prune | SignCommits | SignTags => matches!(value, "true" | "false"),
+                Rebase | Prune | SignCommits | SignTags | CheckoutAutoStash => {
+                    matches!(value, "true" | "false")
+                }
                 FastForward => matches!(value, "only" | "true"),
                 FetchModules => matches!(value, "true" | "false" | "on-demand"),
                 UpdateModules => matches!(value, "no" | "update" | "init"),
@@ -99,6 +103,7 @@ const KEYS: &[Key] = &[
     SignTags,
     Groups,
     Singles,
+    CheckoutAutoStash,
 ];
 pub type Changes = BTreeMap<Key, String>;
 
@@ -121,6 +126,19 @@ impl Values {
 
     pub(crate) fn for_branches(root: &Path) -> Result<Self, String> {
         Self::read_keys(root, &[Rebase, FastForward, Groups, Singles])
+    }
+
+    pub(crate) fn checkout_auto_stash(root: &Path) -> bool {
+        // A missing or unreadable preference must leave the user in control.
+        Self::read_keys(root, &[CheckoutAutoStash]).is_ok_and(|values| {
+            matches!(
+                values
+                    .get(CheckoutAutoStash)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("true" | "yes" | "on" | "1")
+            )
+        })
     }
 
     fn read_keys(root: &Path, keys: &[Key]) -> Result<Self, String> {
@@ -158,6 +176,10 @@ impl Values {
             let Some(&key) = KEYS.iter().find(|k| k.name() == name) else {
                 continue;
             };
+            // Only a repository-local opt-in may bypass the checkout prompt.
+            if key == CheckoutAutoStash && scope != "local" {
+                continue;
+            }
             values.effective.insert(key, value.into());
             match scope {
                 "local" => &mut values.local,
@@ -260,6 +282,7 @@ impl Settings {
     pub fn save(&self, changes: Changes, remember: bool) -> Result<(), String> {
         let mut edits = Vec::new();
         for (key, value) in &changes {
+            let remember = remember && *key != CheckoutAutoStash;
             let value = value.trim();
             if self.values.worktree.contains_key(key) {
                 return Err(format!("{} · {}", key.name(), tr!(REPO_CONFIG_WORKTREE)));

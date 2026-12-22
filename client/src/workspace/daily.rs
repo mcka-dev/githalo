@@ -98,6 +98,10 @@ pub enum DailyAction {
         options: CommitOptions,
     },
     LoadBranches,
+    ResolveCheckout {
+        request: Arc<branch_ops::BlockedCheckout>,
+        choice: branch_ops::CheckoutChoice,
+    },
     SwitchBranch {
         snapshot: Arc<BranchSnapshot>,
         reference: OsString,
@@ -176,6 +180,7 @@ pub struct DailyState {
     pub diff_full_context: bool,
     pub diff_ignore_whitespace: bool,
     pub branches: Option<Arc<BranchSnapshot>>,
+    pub checkout: Option<Arc<branch_ops::BlockedCheckout>>,
     pub changes_loading: bool,
     pub diff_loading: bool,
     pub branches_loading: bool,
@@ -260,7 +265,9 @@ impl WriteRecord {
 }
 
 pub(super) enum Effect {
+    CheckoutBlocked(Arc<branch_ops::BlockedCheckout>),
     IndexChanged(String),
+    StashListChanged(String),
     Changed(String),
     WorktreeRelocated {
         old_path: PathBuf,
@@ -268,6 +275,7 @@ pub(super) enum Effect {
         notice: String,
     },
     Conflicted(String),
+    FailedWithConflicts(String),
     Pulled {
         branch_name: String,
         is_current_branch: bool,
@@ -408,9 +416,34 @@ impl Workspace {
     }
 
     pub(super) fn cancel_review(&mut self) {
+        self.daily.checkout = None;
         self.daily.review_request = self.next_id();
         self.daily.preparing = false;
         self.daily.review = None;
+    }
+
+    pub(super) fn checkout_branch(
+        &mut self,
+        snapshot: Arc<BranchSnapshot>,
+        reference: OsString,
+        local_name: Option<String>,
+    ) {
+        if !self.matches_branch_selection(&snapshot, Some(&reference)) {
+            self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
+            return;
+        }
+        let target = snapshot.worktree().clone();
+        let checkout = branch_ops::Checkout {
+            snapshot,
+            reference,
+            local_name,
+        };
+        self.write_checkout_or_restore(target, move || {
+            Ok(match checkout.attempt()? {
+                branch_ops::CheckoutResult::Switched(text) => Effect::Changed(text),
+                branch_ops::CheckoutResult::Blocked(request) => Effect::CheckoutBlocked(request),
+            })
+        });
     }
 
     pub(super) fn load_working_changes(&mut self) {
@@ -621,6 +654,21 @@ impl Workspace {
         receiver
     }
 
+    // A failed stash restore can leave real index conflicts even after a successful
+    // branch switch. Keep Git's error and stash ID, and focus the affected worktree.
+    pub(super) fn write_checkout_or_restore(
+        &mut self,
+        target: WorktreeTarget,
+        f: impl FnOnce() -> Result<Effect, String> + Send + 'static,
+    ) {
+        self.write(target.clone(), move || match f() {
+            Err(error) if crate::conflict_ops::has_unmerged_paths(&target).unwrap_or(false) => {
+                Ok(Effect::FailedWithConflicts(error))
+            }
+            result => result,
+        });
+    }
+
     pub(super) fn write(
         &mut self,
         target: WorktreeTarget,
@@ -777,16 +825,25 @@ impl Workspace {
                 if self.active_target() != Some(&target) {
                     return;
                 }
-                let stash = matches!(operation, staging::FileOperation::Stash { .. });
+                use staging::FileOperation;
                 let execute = move || {
                     staging::apply_files(&snapshot, &paths, operation, &message)?;
-                    Ok(if stash {
-                        Effect::Changed(tr!(LOCAL_STASH_DONE).into())
-                    } else {
-                        Effect::IndexChanged(tr!(LOCAL_INDEX_DONE).into())
+                    Ok(match operation {
+                        FileOperation::Stash { .. } => {
+                            Effect::Changed(tr!(LOCAL_STASH_DONE).into())
+                        }
+                        FileOperation::Delete | FileOperation::DeleteIncludingFolders => {
+                            Effect::Changed(tr_format!(LocalDeleteDone, count = paths.len()))
+                        }
+                        _ => Effect::IndexChanged(tr!(LOCAL_INDEX_DONE).into()),
                     })
                 };
-                if stash {
+                if matches!(
+                    operation,
+                    FileOperation::Stash { .. }
+                        | FileOperation::Delete
+                        | FileOperation::DeleteIncludingFolders
+                ) {
                     self.write(target, execute);
                 } else {
                     self.write_index(target, execute);
@@ -1168,20 +1225,19 @@ impl Workspace {
             DailyAction::SwitchBranch {
                 snapshot,
                 reference,
-            } => {
-                if !self.matches_branch_selection(&snapshot, Some(&reference)) {
-                    self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
-                    return;
+            } => self.checkout_branch(snapshot, reference, None),
+            DailyAction::ResolveCheckout { request, choice } => {
+                if self
+                    .daily
+                    .checkout
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &request))
+                    && self.active_target() == Some(request.worktree())
+                {
+                    self.write_checkout_or_restore(request.worktree().clone(), move || {
+                        request.resolve(choice).map(Effect::Changed)
+                    });
                 }
-                self.write(snapshot.worktree().clone(), move || {
-                    branch_ops::switch_branch(&snapshot, &reference)?;
-                    Ok(Effect::Changed(tr_format!(
-                        WorkingSwitched,
-                        value = reference
-                            .to_string_lossy()
-                            .trim_start_matches("refs/heads/")
-                    )))
-                });
             }
             DailyAction::CreateBranch {
                 snapshot,
@@ -1572,19 +1628,29 @@ impl Workspace {
             return;
         };
         let index_only = matches!(result, Ok(Effect::IndexChanged(_)));
+        let stash_only = matches!(result, Ok(Effect::StashListChanged(_)));
         let committed = matches!(result, Ok(Effect::Committed { .. }));
         let mut conflicted = false;
         let mut pulled = None;
         let mut relocated = None;
-        let feedback = result.and_then(|effect| match effect {
-            Effect::Pulled {
+        let feedback = match result {
+            Err(error) => Err(error),
+            Ok(Effect::CheckoutBlocked(request)) => {
+                self.writes.remove(&target.id);
+                self.bump_board_version();
+                if self.active_target() == Some(&target) {
+                    self.daily.checkout = Some(request);
+                }
+                return;
+            }
+            Ok(Effect::Pulled {
                 branch_name,
                 is_current_branch,
                 head,
                 conflict,
                 fetched,
                 at,
-            } => {
+            }) => {
                 pulled = fetched.map(|f| (f, at));
                 conflicted = conflict.is_some();
                 match conflict {
@@ -1610,20 +1676,26 @@ impl Workspace {
                     }),
                 }
             }
-            Effect::Conflicted(text) => {
+            Ok(Effect::Conflicted(text)) => {
                 conflicted = true;
                 Ok(text)
             }
-            Effect::Changed(text) | Effect::IndexChanged(text) => Ok(text),
-            Effect::WorktreeRelocated {
+            Ok(Effect::FailedWithConflicts(error)) => {
+                conflicted = true;
+                Err(error)
+            }
+            Ok(
+                Effect::Changed(text) | Effect::IndexChanged(text) | Effect::StashListChanged(text),
+            ) => Ok(text),
+            Ok(Effect::WorktreeRelocated {
                 old_path,
                 new_path,
                 notice,
-            } => {
+            }) => {
                 relocated = Some((old_path, new_path));
                 Ok(notice)
             }
-            Effect::Committed { message, oid } => {
+            Ok(Effect::Committed { message, oid }) => {
                 let text = tr_format!(WorkingCommitted, commit = short_oid(&oid));
                 self.last_commit = Some(CommitReceipt {
                     id: serial,
@@ -1633,7 +1705,7 @@ impl Workspace {
                 });
                 Ok(text)
             }
-        });
+        };
         let list_timer = record.list_timer.take().filter(|_| feedback.is_ok());
         record.result = Some(feedback.clone());
         self.bump_board_version();
@@ -1660,6 +1732,20 @@ impl Workspace {
         } else {
             self.related_worktrees(&target)
         };
+        // Drop and rename only edit the shared stash log. A checkout activated
+        // during the write may still need the initial reads blocked by the writer.
+        if stash_only
+            && (!current || (self.daily.branches.is_some() && self.daily.changes.is_some()))
+        {
+            if current || self.selected.is_some_and(|id| affected.contains(&id)) {
+                self.load_stashes();
+            }
+            if current {
+                self.daily.notice = feedback.ok();
+                self.message = self.daily.notice.clone();
+            }
+            return;
+        }
         if current {
             if conflicted {
                 self.repo_ops.conflict_attention_seq =

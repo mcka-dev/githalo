@@ -220,6 +220,58 @@ fn append_main(root: &Path, line: &str) -> String {
 }
 
 #[test]
+fn dropping_and_renaming_stashes_keep_branches_and_working_changes_available() {
+    let mut case = Harness::new();
+    let (id, root) = case.clone_worktree("stash-only");
+    for label in ["older", "newer"] {
+        append_main(&root, &format!("\n// {label}\n"));
+        git(&root, &["stash", "push", "-m", label]);
+    }
+    case.select_stashes(id);
+    case.wait("load branches and working changes", |w| {
+        w.daily.branches.is_some()
+            && w.daily.changes.is_some()
+            && !w.daily.branches_loading
+            && !w.daily.changes_loading
+    });
+    let branches = case.workspace.daily.branches.clone().unwrap();
+    let changes = case.workspace.daily.changes.clone().unwrap();
+    let older = case.snapshot().entries()[1].oid.clone();
+    let run = |case: &mut Harness, rename: Option<&str>| {
+        let snapshot = case.snapshot();
+        let entry = case.entry();
+        let action = if let Some(message) = rename {
+            StashAction::Rename {
+                snapshot,
+                entry,
+                message: message.into(),
+            }
+        } else {
+            StashAction::Drop { snapshot, entry }
+        };
+        case.start_write(id, action);
+        case.wait("update only the stash list", |w| {
+            assert!(!w.daily.branches_loading && !w.daily.changes_loading);
+            assert!(Arc::ptr_eq(w.daily.branches.as_ref().unwrap(), &branches));
+            assert!(Arc::ptr_eq(w.daily.changes.as_ref().unwrap(), &changes));
+            !w.writing(id) && !w.stashes.loading && !w.stashes.files_loading
+        });
+        assert_eq!(case.workspace.daily.error, None);
+    };
+    run(&mut case, None);
+    assert_eq!(case.snapshot().entries().len(), 1);
+    assert_eq!(case.entry().oid, older);
+    assert_eq!(case.entry().index, 0);
+    run(&mut case, Some("renamed"));
+    assert_eq!(case.entry().message, "renamed");
+    assert_eq!(case.entry().oid, older);
+    run(&mut case, None);
+    assert!(case.snapshot().entries().is_empty());
+    assert!(case.workspace.stashes.selected.is_none());
+    assert!(git(&root, &["stash", "list"]).is_empty());
+}
+
+#[test]
 fn reopening_stash_and_retrying_a_failed_diff_keep_the_same_file_selected() {
     let mut case = Harness::new();
     let (id, root) = case.clone_worktree("preview");

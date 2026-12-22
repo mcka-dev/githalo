@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tab {
     User,
+    Checkout,
     Pull,
     Push,
     Signing,
@@ -18,6 +19,7 @@ impl Tab {
     fn keys(self) -> &'static [Key] {
         match self {
             Self::User => &[Name, Email, Encoding],
+            Self::Checkout => &[CheckoutAutoStash],
             Self::Pull => &[Rebase, FastForward, Prune, FetchModules, UpdateModules],
             Self::Push => &[PushModules],
             Self::Signing => &[Format, Program, SigningKey, SignCommits, SignTags],
@@ -37,6 +39,33 @@ pub(super) struct Form {
     remember: bool,
     pub(super) saving: bool,
     error: Option<String>,
+}
+
+pub(super) fn setting_checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+) -> gpui::Stateful<Div> {
+    let control = div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .py(px(4.))
+        .child(admin::checkbox_mark(checked))
+        .child(label);
+    #[cfg(all(test, windows))]
+    let control = super::repo_tabs::native_test::track(control);
+    control
 }
 
 impl Form {
@@ -92,32 +121,15 @@ impl Form {
                 "true" | "1" | "on" | "yes"
             )
         });
-        div()
-            .id(id)
-            .role(Role::CheckBox)
-            .aria_label(label)
-            .aria_toggled(if checked {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
+        setting_checkbox(id, label, checked).on_click(cx.listener(move |view, _, _, cx| {
+            view.edit_config(cx, |form| {
+                if let Some(key) = key {
+                    form.choices.insert(key, (!checked).to_string());
+                } else {
+                    form.remember = !checked;
+                }
             })
-            .tab_index(0)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .py(px(4.))
-            .child(admin::checkbox_mark(checked))
-            .child(label)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.edit_config(cx, |form| {
-                    if let Some(key) = key {
-                        form.choices.insert(key, (!checked).to_string());
-                    } else {
-                        form.remember = !checked;
-                    }
-                })
-            }))
+        }))
     }
 
     fn options(
@@ -234,6 +246,15 @@ impl Form {
                         })
                         .child(note(tr!(REPO_CONFIG_AUTO)))
                 }
+                Tab::Checkout => body
+                    .child(self.check(
+                        "repo-checkout-auto-stash",
+                        tr!(CHECKOUT_AUTO_STASH),
+                        Some(CheckoutAutoStash),
+                        false,
+                        cx,
+                    ))
+                    .child(note(tr!(REPO_CONFIG_CHECKOUT_AUTO_STASH))),
                 Tab::Pull => {
                     let strategy = settings.strategy().unwrap_or(default_pull);
                     let current = match strategy {
@@ -354,7 +375,7 @@ impl Form {
                     .child(note(tr!(REPO_CONFIG_PATTERN_HELP))),
             };
         }
-        if tab.keys().iter().any(|&key| settings.local(key)) {
+        if tab != Tab::Checkout && tab.keys().iter().any(|&key| settings.local(key)) {
             body = body.child(
                 text_button(
                     "repo-config-inherit",
@@ -526,6 +547,7 @@ impl DesktopView {
         let mut tabs = div().flex().flex_wrap().gap(px(4.));
         for (tab, label) in [
             (Tab::User, tr!(REPO_CONFIG_USER)),
+            (Tab::Checkout, tr!(BRANCH_MENU_CHECKOUT)),
             (Tab::Pull, tr!(WORKFLOW_PULL)),
             (Tab::Push, tr!(WORKFLOW_PUSH)),
             (Tab::Signing, tr!(UPDATE_SIGNING)),
@@ -566,16 +588,15 @@ impl DesktopView {
             return dialog.child(tr!(REPO_CONFIG_PENDING));
         }
         if let Some(settings) = &f.settings {
-            dialog = dialog
-                .child(tabs)
-                .child(
-                    div()
-                        .id(("repo-config-body", f.tab as usize))
-                        .h((height - px(312.)).clamp(px(96.), px(360.)))
-                        .overflow_y_scroll()
-                        .child(f.body(settings, self.default_pull_strategy, cx)),
-                )
-                .child(
+            dialog = dialog.child(tabs).child(
+                div()
+                    .id(("repo-config-body", f.tab as usize))
+                    .h((height - px(312.)).clamp(px(96.), px(360.)))
+                    .overflow_y_scroll()
+                    .child(f.body(settings, self.default_pull_strategy, cx)),
+            );
+            if f.tab != Tab::Checkout {
+                dialog = dialog.child(
                     div()
                         .border_t_1()
                         .border_color(rgb(theme().border))
@@ -594,6 +615,7 @@ impl DesktopView {
                                 }),
                         ),
                 );
+            }
         } else if f.error.is_none() {
             dialog = dialog.child(tr!(COMMON_LOADING_ACTION));
         }

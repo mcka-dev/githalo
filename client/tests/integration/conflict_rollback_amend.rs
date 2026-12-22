@@ -78,6 +78,61 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) -> String 
 }
 
 #[test]
+fn stash_solver_rejects_later_edits_checkout_changes_and_replaced_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    let name = Path::new("a");
+    commit_file(&root, "a", "base\n", "base");
+    fs::write(root.join(name), "incoming\n").unwrap();
+    git(&root, &["stash", "push"]);
+    commit_file(&root, "a", "ours\n", "ours");
+    assert!(
+        !git_cmd(&root)
+            .args(["stash", "apply"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let conflict = conflict_ops::read_conflict(&target, name).unwrap();
+    let stages = git(&root, &["ls-files", "-u"]);
+    let markers = fs::read(root.join(name)).unwrap();
+    fs::write(root.join(name), "later edit\n").unwrap();
+    for strategy in [
+        ConflictStrategy::AcceptYours,
+        ConflictStrategy::AcceptTheirs,
+        ConflictStrategy::KeepBothYoursFirst,
+        ConflictStrategy::KeepBothTheirsFirst,
+        ConflictStrategy::CustomContent("obsolete\n".into()),
+    ] {
+        assert!(conflict_ops::resolve_conflict(&conflict, &strategy).is_err());
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"later edit\n");
+        assert_eq!(git(&root, &["ls-files", "-u"]), stages);
+    }
+    fs::write(root.join(name), &markers).unwrap();
+    git(&root, &["branch", "same"]);
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/same"]);
+    assert!(conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::AcceptYours).is_err());
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let replacement = stages.replace(
+        &git(&root, &["rev-parse", ":3:a"]),
+        &git(&root, &["rev-parse", ":1:a"]),
+    );
+    let mut child = git_cmd(&root)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    writeln!(child.stdin.take().unwrap(), "{replacement}").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_ne!(replacement, stages);
+    assert!(conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::AcceptTheirs).is_err());
+    assert_eq!(git(&root, &["ls-files", "-u"]), replacement);
+    assert_eq!(fs::read(root.join(name)).unwrap(), markers);
+}
+
+#[test]
 fn three_way_conflict_reads_all_stages_and_resolves_yours_theirs_and_both() {
     let dir = tempfile::tempdir().unwrap();
     let (target, root) = init_repo(&dir, "repo");

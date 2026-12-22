@@ -150,6 +150,12 @@ pub enum RepoOpAction {
         path: PathBuf,
     },
     CloseConflict,
+    ConflictAction {
+        diff: Arc<crate::staging::ChangeDiff>,
+        action: conflict_ops::ConflictAction,
+    },
+    DiscardConflicts(Arc<staging::ConflictSelection>),
+    StageConflicts(Arc<staging::ConflictSelection>),
     ResolveConflict {
         conflict: Arc<ThreeWayConflict>,
         strategy: ConflictStrategy,
@@ -1232,25 +1238,7 @@ impl Workspace {
                 snapshot,
                 remote_ref,
                 local_name,
-            } => {
-                if !self.matches_branch_selection(&snapshot, Some(&remote_ref)) {
-                    self.daily_error(tr!(COMMON_BRANCH_LIST_CHANGED_SELECT_BRANCH_AGAIN));
-                    return;
-                }
-                let local_display = local_name.trim().to_owned();
-                let remote_display = remote_ref
-                    .to_string_lossy()
-                    .trim_start_matches("refs/remotes/")
-                    .to_owned();
-                self.write(snapshot.worktree().clone(), move || {
-                    branch_ops::checkout_remote_branch(&snapshot, &remote_ref, &local_display)?;
-                    Ok(Effect::Changed(tr_format!(
-                        OperationCheckedOutTrackingBranch,
-                        remote_display,
-                        local_display
-                    )))
-                });
-            }
+            } => self.checkout_branch(snapshot, remote_ref, Some(local_name.trim().to_owned())),
             RepoOpAction::DeleteRemoteBranch {
                 target,
                 remote,
@@ -1325,6 +1313,57 @@ impl Workspace {
                 self.repo_ops.conflict_request = self.next_id();
                 self.repo_ops.conflict_loading = false;
                 self.repo_ops.conflict = None;
+            }
+            RepoOpAction::DiscardConflicts(ref selection)
+            | RepoOpAction::StageConflicts(ref selection) => {
+                if self.current_target().as_ref() != Some(selection.worktree()) {
+                    self.daily_error(tr!(OPERATION_WORKTREE_CHANGED_REOPEN_CONFLICTED_FILE));
+                    return;
+                }
+                let discard = matches!(action, RepoOpAction::DiscardConflicts(_));
+                let selection = selection.clone();
+                self.write(selection.worktree().clone(), move || {
+                    let message = if discard {
+                        let count = selection.discard()?;
+                        tr_format!(OperationFilesRolledBack, count)
+                    } else {
+                        let count = selection.stage()?;
+                        tr_format!(WorkingStagedFiles, count)
+                    };
+                    Ok(Effect::IndexChanged(message))
+                });
+            }
+            RepoOpAction::ConflictAction { diff, action } => {
+                // A focus refresh can replace the diff while confirmation is open.
+                // The worker verifies the captured HEAD, index stages and working file.
+                if self.current_target().as_ref() != Some(&diff.worktree)
+                    || !self
+                        .daily
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(side, path)| *side == diff.side && *path == diff.file.path)
+                {
+                    self.daily_error(tr!(OPERATION_WORKTREE_CHANGED_REOPEN_CONFLICTED_FILE));
+                    return;
+                }
+                self.write(diff.worktree.clone(), move || {
+                    conflict_ops::apply_conflict_action(&diff, action)?;
+                    if action == conflict_ops::ConflictAction::Stage {
+                        let label = diff.file.path.display().to_string();
+                        Ok(Effect::IndexChanged(tr_format!(
+                            OperationResolvedStaged,
+                            label
+                        )))
+                    } else if action == conflict_ops::ConflictAction::RestoreHead {
+                        let label = diff.file.path.display().to_string();
+                        Ok(Effect::IndexChanged(tr_format!(
+                            OperationRolledBackChanges,
+                            label
+                        )))
+                    } else {
+                        Ok(Effect::IndexChanged(tr!(CONFLICT_WORKING_UPDATED).into()))
+                    }
+                });
             }
             RepoOpAction::ResolveConflict { conflict, strategy } => {
                 if self.current_target().as_ref() != Some(conflict.worktree()) {

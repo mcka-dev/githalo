@@ -84,7 +84,7 @@ pub(super) enum MenuKind {
     WorkingDiffActions,
     WorkingDiffView,
     CommitDiffOptions(super::history::CommitTools),
-    StashActions,
+    StashActions(Box<githalo::stash::StashEntry>),
     ShelfActions,
     DiffText {
         patch: Rc<ParsedPatch>,
@@ -139,6 +139,7 @@ pub(super) enum MenuKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SubmenuEntry {
+    Resolve,
     #[cfg(windows)]
     Application(usize),
     RepositorySettings(WorktreeId),
@@ -241,6 +242,11 @@ pub(super) enum Dialog {
     RenameBranch(RenameBranchForm),
     DeleteBranch(DeleteBranchForm),
     CheckoutRemote(CheckoutRemoteForm),
+    BlockedCheckout {
+        request: std::sync::Arc<githalo::branch_ops::BlockedCheckout>,
+        confirm_discard: bool,
+        auto_stash: bool,
+    },
     DeleteRemoteBranch(DeleteRemoteBranchDialog),
     CheckoutAndRebase(CheckoutAndRebaseDialog),
     ProjectEntryName(ProjectEntryForm),
@@ -251,6 +257,7 @@ pub(super) enum Dialog {
     },
     GutterHunkPreview(GutterHunkPreviewDialog),
     ResolveConflict(ResolveConflictDialog),
+    ConfirmConflict(super::daily::ConflictConfirmation),
     RollbackFile(RollbackDialog),
     AmendCommit(AmendDialog),
     Commit(super::commit_dialog::CommitDialog),
@@ -298,14 +305,20 @@ pub(super) enum Dialog {
 
 impl MenuKind {
     fn supports_submenus(&self) -> bool {
-        matches!(self, Self::Repository { .. }) || self.is_application_menu()
+        matches!(
+            self,
+            Self::Repository { .. } | Self::WorkingChange(WorkingChangeMenuTarget::File { .. })
+        ) || self.is_application_menu()
     }
 
     fn submenu(&self) -> Option<&MenuSubmenu> {
         match self {
             #[cfg(windows)]
             Self::Application { submenu, .. } => submenu.as_ref(),
-            Self::Repository { submenu, .. } => submenu.as_ref(),
+            Self::Repository { submenu, .. }
+            | Self::WorkingChange(WorkingChangeMenuTarget::File { submenu, .. }) => {
+                submenu.as_ref()
+            }
             _ => None,
         }
     }
@@ -314,7 +327,8 @@ impl MenuKind {
         match self {
             #[cfg(windows)]
             Self::Application { submenu, .. } => Some(submenu),
-            Self::Repository { submenu, .. } => Some(submenu),
+            Self::Repository { submenu, .. }
+            | Self::WorkingChange(WorkingChangeMenuTarget::File { submenu, .. }) => Some(submenu),
             _ => None,
         }
     }
@@ -1270,6 +1284,13 @@ impl DesktopView {
         }
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(
+            previous,
+            Some(Overlay::Dialog(Dialog::BlockedCheckout { .. }))
+        ) {
+            self.pending_pull_after_switch = None;
+            self.dispatch_daily(DailyAction::CancelReview, cx);
+        }
         if matches!(previous, Some(Overlay::Dialog(Dialog::GitPathConfig(_)))) {
             self.git_access_changed(false, cx);
         }
@@ -1323,6 +1344,10 @@ impl DesktopView {
         if self.overlay.is_none() {
             self.previous_focus = window.focused(cx);
         }
+    }
+
+    pub(super) fn active_submenu_entry(&self) -> Option<SubmenuEntry> {
+        self.active_submenu().map(|menu| menu.entry)
     }
 
     fn active_submenu(&self) -> Option<&MenuSubmenu> {
@@ -1895,6 +1920,24 @@ impl DesktopView {
     ) -> Option<gpui::Anchored> {
         let submenu = kind.submenu()?;
         let items = match submenu.entry {
+            SubmenuEntry::Resolve => {
+                let MenuKind::WorkingChange(WorkingChangeMenuTarget::File {
+                    path, snapshot, ..
+                }) = kind
+                else {
+                    return None;
+                };
+                if !self
+                    .workspace
+                    .daily
+                    .changes
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, snapshot))
+                {
+                    return None;
+                }
+                self.conflict_menu_items(path, cx)
+            }
             SubmenuEntry::RepositorySettings(id) => {
                 self.menu_items(&MenuKind::RepositorySettings(id), cx)
             }
@@ -2236,7 +2279,7 @@ impl DesktopView {
             MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
             MenuKind::WorkingDiffView => self.working_view_options(cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
-            MenuKind::StashActions => self.stash_operation_items(cx),
+            MenuKind::StashActions(expected) => self.stash_operation_items(expected, cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),
             MenuKind::DiffText {
                 patch,
@@ -3388,6 +3431,22 @@ impl DesktopView {
                     .w((viewport_width - px(36.)).clamp(px(280.), px(520.)))
                     .child(self.delete_branch_dialog(form, viewport_height, cx));
             }
+            Dialog::BlockedCheckout {
+                request,
+                confirm_discard,
+                auto_stash,
+            } => {
+                container = container
+                    .aria_label(tr!(BRANCH_MENU_CHECKOUT))
+                    .w((viewport_width - px(36.)).clamp(px(280.), px(510.)))
+                    .child(self.blocked_checkout_dialog(
+                        request,
+                        *confirm_discard,
+                        *auto_stash,
+                        viewport_height,
+                        cx,
+                    ));
+            }
             Dialog::CheckoutRemote(form) => {
                 container = container
                     .aria_label(tr!(DIALOG_CHECKOUT_REMOTE_BRANCH))
@@ -3472,6 +3531,12 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_3_WAY_CONFLICT_RESOLUTION))
                     .w((viewport_width - px(48.)).min(px(880.)))
                     .child(self.resolve_conflict_dialog(dialog, viewport_height, cx));
+            }
+            Dialog::ConfirmConflict(dialog) => {
+                container = container
+                    .aria_label(tr!(WORKFLOW_CONFLICT))
+                    .w((viewport_width - px(48.)).min(px(480.)))
+                    .child(self.confirm_conflict_dialog(dialog, cx));
             }
             Dialog::RollbackFile(dialog) => {
                 container = container

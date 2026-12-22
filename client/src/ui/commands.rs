@@ -266,6 +266,7 @@ impl Command {
             Assume => Op::Assume,
             Skip => Op::Skip,
             Remove => Op::Remove,
+            Delete => Op::Delete,
             _ => return None,
         })
     }
@@ -370,8 +371,20 @@ impl<'a> SelectedFile<'a> {
             }
             Investigate => tracked && !conflict && !self.added && self.snapshot.head.oid.is_some(),
             Discard | Shelve => writable && !conflict,
-            Rename | Delete => writable && present && !conflict,
-            Open | Edit | OpenFile | Reveal => present,
+            Rename => writable && present && !conflict,
+            Delete => {
+                writable
+                    && self
+                        .snapshot
+                        .can_delete_entry(&self.file.path, &self.file.kind)
+            }
+            Open | Edit | OpenFile | Reveal => {
+                present
+                    && (!conflict
+                        || self
+                            .snapshot
+                            .can_delete_entry(&self.file.path, &self.file.kind))
+            }
             Show | CopyPath | CopyRelative | CopyName | Directory | Root => true,
             Blame | Log => tracked && self.snapshot.head.oid.is_some(),
             _ => false,
@@ -430,9 +443,9 @@ impl<'a> Availability<'a> {
             let ready = v.files_ready();
             let writable = ready && self.writable;
             match c {
-                Stage => return writable && group.stage,
-                Unstage => return writable && group.unstage,
+                Stage | Unstage => return writable && group.can_index(c == Stage),
                 Ignore => return writable && group.untracked,
+                Delete => return writable && group.deletable,
                 StashSelection => {
                     return writable
                         && group.clean
@@ -445,7 +458,8 @@ impl<'a> Availability<'a> {
                 SetExec | UnsetExec | Assume | Skip | Remove => {
                     return writable && group.clean && group.tracked;
                 }
-                Discard | Shelve | Commit => return writable && group.clean,
+                Discard => return writable && group.can_discard(),
+                Shelve | Commit => return writable && group.clean,
                 CopyName | CopyPath | CopyRelative | Root => return ready,
                 Log => return false,
                 _ => {}
@@ -481,6 +495,12 @@ impl<'a> Availability<'a> {
             Pick => history && v.can_start_cherry_pick(),
             Revert | ResetCommit => history && v.can_start_repo_op(),
             UndoLastCommit => v.active_worktree().is_some() && v.can_start_repo_op(),
+            Stage if v.selected_conflict().is_some() => {
+                v.conflict_action_enabled(githalo::conflict_ops::ConflictAction::Stage)
+            }
+            Discard if v.selected_conflict().is_some() => {
+                v.conflict_action_enabled(githalo::conflict_ops::ConflictAction::RestoreHead)
+            }
             _ if c.branch_action() => v.branch_command_available(c),
             Show if !v.working_patch_available() => {
                 v.workspace.panel == Panel::Repositories
@@ -557,6 +577,7 @@ impl DesktopView {
         self.working_focus.focus(w, cx);
         self.open_menu(
             MenuKind::WorkingChange(daily::WorkingChangeMenuTarget::File {
+                submenu: None,
                 snapshot,
                 side,
                 path,
@@ -613,6 +634,7 @@ impl DesktopView {
             && let Some(snapshot) = self.workspace.daily.changes.clone()
         {
             match c {
+                Stage if !group.clean => return self.stage_conflict_selection(w, cx),
                 Stage | Unstage => {
                     return self.dispatch_stage_action(
                         snapshot,
@@ -737,13 +759,20 @@ impl DesktopView {
                 let path = file.path.clone();
                 let absolute = snapshot.worktree.root.join(&path);
                 match c {
+                    Stage if matches!(file.kind, ChangeKind::Conflicted(_)) => self
+                        .run_conflict_action(githalo::conflict_ops::ConflictAction::Stage, w, cx),
+                    Discard if matches!(file.kind, ChangeKind::Conflicted(_)) => self
+                        .run_conflict_action(
+                            githalo::conflict_ops::ConflictAction::RestoreHead,
+                            w,
+                            cx,
+                        ),
                     Stage | Unstage => {
                         self.dispatch_stage_action(snapshot, vec![path], c == Stage, cx)
                     }
                     Index => self.open_index(snapshot, path, cx),
                     Show | Open => self.compare_working_file(snapshot, side, file, cx),
                     Discard => self.open_rollback_dialog(snapshot.head.clone(), side, file, w, cx),
-                    Delete => self.open_delete_project_entry_dialog(path, false, w, cx),
                     Shelve => self.open_shelve_dialog(vec![path], w, cx),
                     Ignore => self.open_confirmation(
                         Dialog::IgnorePath {
@@ -1018,6 +1047,22 @@ impl DesktopView {
                 items.push(overlay::menu_rule());
             }
             for &command in *group {
+                if command == Resolve
+                    && context.file.as_ref().is_some_and(
+                        |f| matches!(&f.file.kind, ChangeKind::Conflicted(code) if code == "UU"),
+                    )
+                    && self.working_group().is_none()
+                {
+                    items.push(self.submenu_item(
+                        "working-resolve",
+                        tr!(WORKFLOW_RESOLVE).into(),
+                        overlay::SubmenuEntry::Resolve,
+                        self.active_submenu_entry(),
+                        "",
+                        cx,
+                    ));
+                    continue;
+                }
                 let enabled = if command == Log && groups.len() > 1 {
                     context.git_ready && context.file.as_ref().is_some_and(|f| f.allows(Log, false))
                 } else {
@@ -1056,6 +1101,17 @@ impl Availability<'_> {
         let shortcut = command.hint(self.view.workflow_keys);
         let id = ("workflow-command", command as usize);
         if !enabled {
+            if command == Delete
+                && (self.file.as_ref().is_some_and(|f| !f.allows(Delete, true))
+                    || self.view.working_group().is_some_and(|g| !g.deletable))
+            {
+                return disabled_item_with_reason(
+                    id,
+                    label,
+                    shortcut,
+                    tr!(LOCAL_DELETE_FILES_ONLY),
+                );
+            }
             return disabled_item(id, label, shortcut, false);
         }
         let expected = self
@@ -1129,6 +1185,20 @@ pub(super) fn disabled_item(
     hint: &'static str,
     unsupported: bool,
 ) -> AnyElement {
+    let reason = if unsupported {
+        tr!(WORKFLOW_UNSUPPORTED_ACTION)
+    } else {
+        tr!(WORKFLOW_UNAVAILABLE)
+    };
+    disabled_item_with_reason(id, label, hint, reason)
+}
+
+fn disabled_item_with_reason(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    hint: &'static str,
+    reason: &'static str,
+) -> AnyElement {
     super::overlay::menu_row(false)
         .id(id)
         .role(Role::MenuItem)
@@ -1140,14 +1210,7 @@ pub(super) fn disabled_item(
         .justify_between()
         .text_color(rgb(theme().subtle))
         .opacity(0.63)
-        .tooltip(tooltip(
-            if unsupported {
-                tr!(WORKFLOW_UNSUPPORTED_ACTION)
-            } else {
-                tr!(WORKFLOW_UNAVAILABLE)
-            }
-            .to_owned(),
-        ))
+        .tooltip(tooltip(reason.to_owned()))
         .gap(px(12.))
         .child(elide(label).flex_1())
         .child(div().flex_shrink_0().text_size(px(11.)).child(hint))
@@ -1290,9 +1353,101 @@ mod tests {
             }
         }
         assert_eq!(FILE_MENU.iter().copied().flatten().count(), 29);
-        for c in [StashSelection, SetExec, UnsetExec, Assume, Skip, Remove] {
+        for c in [
+            StashSelection,
+            SetExec,
+            UnsetExec,
+            Assume,
+            Skip,
+            Remove,
+            Delete,
+        ] {
             assert!(c.file_operation().is_some(), "{c:?}");
             assert!(FILE_MENU.iter().any(|group| group.contains(&c)));
+        }
+    }
+
+    #[test]
+    fn stash_conflict_menu_follows_the_working_copy_after_deletion() {
+        use crate::ui::daily::tests::{init_test_repo, run_test_git};
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        let path = Path::new("new2.txt");
+        fs::write(root.join(path), "base\n").unwrap();
+        run_test_git(root, &["add", "."]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        fs::write(root.join(path), "stash\n").unwrap();
+        run_test_git(root, &["stash", "push"]);
+        fs::write(root.join(path), "ours\n").unwrap();
+        run_test_git(root, &["commit", "-qam", "ours"]);
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(root)
+                .args(["stash", "apply"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        for present in [true, false] {
+            if !present {
+                fs::remove_file(root.join(path)).unwrap();
+            }
+            let snapshot = Arc::new(githalo::staging::changes(&target).unwrap());
+            let f = SelectedFile::find(
+                &snapshot,
+                DiffSide::Unstaged,
+                path,
+                &mut FilePositions::default(),
+            )
+            .unwrap();
+            assert!(matches!(&f.file.kind, ChangeKind::Conflicted(code) if code == "UU"));
+            for cmd in [Open, Edit, OpenFile, Reveal, Delete] {
+                assert_eq!(f.allows(cmd, true), present, "{cmd:?}");
+            }
+            for cmd in [
+                Conflict,
+                Resolve,
+                Show,
+                Log,
+                Blame,
+                CopyName,
+                CopyPath,
+                CopyRelative,
+                Directory,
+                Root,
+            ] {
+                assert!(f.allows(cmd, true), "{cmd:?}");
+            }
+            for cmd in [
+                Unstage,
+                Index,
+                Rename,
+                SetExec,
+                UnsetExec,
+                Assume,
+                Skip,
+                Remove,
+                StashSelection,
+                Shelve,
+                Ignore,
+                Investigate,
+            ] {
+                assert!(!f.allows(cmd, true), "{cmd:?}");
+            }
+            let diff = githalo::staging::diff(&snapshot, DiffSide::Unstaged, f.file).unwrap();
+            let preview = diff.conflict.unwrap();
+            use githalo::conflict_ops::ConflictAction as Quick;
+            assert_eq!(preview.allows(Quick::Stage), !present);
+            for action in [
+                Quick::TakeOurs,
+                Quick::TakeTheirs,
+                Quick::Recreate,
+                Quick::RestoreHead,
+            ] {
+                assert!(preview.allows(action), "{action:?}");
+            }
         }
     }
 
@@ -1368,7 +1523,7 @@ mod tests {
             &mut positions,
         )
         .unwrap();
-        assert!(new.allows(Ignore, true) && new.allows(Stage, true));
+        assert!(new.allows(Ignore, true) && new.allows(Stage, true) && new.allows(Delete, true));
         for c in [Index, Unstage, Log, Blame, Remove] {
             assert!(!new.allows(c, true));
         }

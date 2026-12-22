@@ -13,6 +13,8 @@ actions!(
         SelectWorkingFiles,
         FilterWorkingFiles,
         FilePopup,
+        TakeOurs,
+        TakeTheirs,
         OpenProjectFileLog
     ]
 );
@@ -129,6 +131,8 @@ pub(super) fn bindings() -> Vec<KeyBinding> {
             Some("WorkflowKeys > HistoryFiles"),
         ),
         KeyBinding::new("shift-f10", FilePopup, popup),
+        KeyBinding::new("ctrl-shift-v", TakeOurs, Some("WorkingFiles")),
+        KeyBinding::new("ctrl-alt-v", TakeTheirs, Some("WorkingFiles")),
         KeyBinding::new("menu", FilePopup, popup),
         KeyBinding::new(
             Command::Edit.shortcut(true).0,
@@ -780,6 +784,42 @@ mod tests {
                 .is::<FocusSearch>()
         );
     }
+    #[test]
+    fn conflict_shortcuts_are_scoped_to_working_files() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let map = Keymap::new(bindings());
+        for root in ["GitClient", "GitClient WorkflowKeys"] {
+            for focus in [
+                "WorkingFiles RowEdges",
+                "CodeEditor",
+                "TextField",
+                "CommitMessageInput",
+            ] {
+                let context = [
+                    KeyContext::parse(root).unwrap(),
+                    KeyContext::parse(focus).unwrap(),
+                ];
+                for key in ["ctrl-shift-v", "ctrl-alt-v"] {
+                    let matches = map
+                        .bindings_for_input(&[Keystroke::parse(key).unwrap()], &context)
+                        .0;
+                    let ours = matches.iter().any(|b| b.action().as_any().is::<TakeOurs>());
+                    let theirs = matches
+                        .iter()
+                        .any(|b| b.action().as_any().is::<TakeTheirs>());
+                    assert_eq!(
+                        ours,
+                        focus.starts_with("WorkingFiles") && key == "ctrl-shift-v"
+                    );
+                    assert_eq!(
+                        theirs,
+                        focus.starts_with("WorkingFiles") && key == "ctrl-alt-v"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn popup_and_history_navigation_follow_the_focused_pane() {
         use gpui::{KeyContext, Keymap, Keystroke};

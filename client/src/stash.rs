@@ -178,6 +178,21 @@ pub fn restore_stash(
     }
 }
 
+/// Change the displayed reflog message without replacing the stash commit or moving the entry.
+pub fn rename_stash(
+    snapshot: &StashSnapshot,
+    entry: &StashEntry,
+    message: &str,
+) -> Result<(), String> {
+    let message = message.trim();
+    if message.is_empty() || message.chars().any(char::is_control) {
+        return Err(tr!(STASH_INVALID_MESSAGE).into());
+    }
+    verify_selection(snapshot, entry)?;
+    find_entry(&snapshot.entries, entry)?;
+    removal::rename(&snapshot.identity, &snapshot.head, entry, message)
+}
+
 /// Call after the user confirms removing this single entry.
 pub fn drop_stash(snapshot: &StashSnapshot, entry: &StashEntry) -> Result<(), String> {
     verify_selection(snapshot, entry)?;

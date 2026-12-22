@@ -517,6 +517,9 @@ pub struct DesktopView {
     spell_languages: Option<[spelling::Availability; 2]>,
     show_workflow_toolbar: bool,
     working_files_height: Pixels,
+    working_name_per_mille: u16,
+    working_state_width: Option<u16>,
+    working_column_drag: Option<daily::ColumnDrag>,
     working_files_drag: Option<(Pixels, Pixels)>,
     working_journal_height: Option<Pixels>,
     working_journal_collapsed: bool,
@@ -589,6 +592,7 @@ pub struct DesktopView {
     pub(super) branches_drawer_drag: Option<(Pixels, Pixels)>,
     pub(super) branches_group_by_dir: bool,
     pub(super) branches_show_tags: bool,
+    pub(super) branches_show_stashes: bool,
     pub(super) branches_only_favorites: bool,
     pub(super) branches_click_mode: BranchClickMode,
     pub(super) favorite_branches: BTreeSet<String>,
@@ -1022,6 +1026,9 @@ impl DesktopView {
             spell_languages: None,
             show_workflow_toolbar: prefs.show_workflow_toolbar,
             working_files_height: px(f32::from(prefs.working_files_height)),
+            working_name_per_mille: prefs.working_name_per_mille,
+            working_state_width: prefs.working_state_width,
+            working_column_drag: None,
             working_files_drag: None,
             working_journal_height: prefs
                 .working_journal_height
@@ -1098,6 +1105,7 @@ impl DesktopView {
             branches_drawer_drag: None,
             branches_group_by_dir: prefs.branches_group_by_dir,
             branches_show_tags: prefs.branches_show_tags,
+            branches_show_stashes: prefs.branches_show_stashes,
             branches_only_favorites: prefs.branches_only_favorites,
             branches_click_mode: prefs.branches_click_mode,
             default_favorites: prefs.favorite_branches.clone(),
@@ -1297,6 +1305,7 @@ impl DesktopView {
             prefer_branches_column: Some(self.repo_tabs.prefer_column),
             branches_group_by_dir: self.branches_group_by_dir,
             branches_show_tags: self.branches_show_tags,
+            branches_show_stashes: self.branches_show_stashes,
             branches_only_favorites: self.branches_only_favorites,
             branches_click_mode: self.branches_click_mode,
             favorite_branches: self.default_favorites.clone(),
@@ -1323,6 +1332,8 @@ impl DesktopView {
             spelling: (*self.spelling).clone(),
             show_workflow_toolbar: self.show_workflow_toolbar,
             working_files_height: f32::from(self.working_files_height).round() as u16,
+            working_name_per_mille: self.working_name_per_mille,
+            working_state_width: self.working_state_width,
             working_journal_height: self
                 .working_journal_height
                 .map(|height| f32::from(height).round() as u16),
@@ -3289,6 +3300,28 @@ impl DesktopView {
     }
 
     fn sync_pending_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.workspace.daily.checkout.clone();
+        if let Some(Overlay::Dialog(Dialog::BlockedCheckout { request, .. })) = &self.overlay
+            && !pending
+                .as_ref()
+                .is_some_and(|p| std::sync::Arc::ptr_eq(p, request))
+        {
+            self.dismiss_overlay_after_submit(window, cx);
+        }
+        if self.overlay.is_none()
+            && let Some(request) = pending
+            && self.active_worktree() == Some(request.worktree())
+        {
+            self.open_confirmation(
+                Dialog::BlockedCheckout {
+                    request,
+                    confirm_discard: false,
+                    auto_stash: false,
+                },
+                window,
+                cx,
+            );
+        }
         self.sync_remote_command(window, cx);
         if self.pending_open_new_branch && !self.workspace.daily.branches_loading {
             self.pending_open_new_branch = false;
@@ -3317,11 +3350,19 @@ impl DesktopView {
             .as_ref()
             .filter(|w| Some(w.owner_id) == self.workspace.selected);
         let title = selected.map_or(tr!(WINDOW_SELECT_REPOSITORY), |repo| repo.name.as_str());
-        let picker_counts = match active_linked {
-            Some(linked) => linked
-                .counts
-                .filter(|_| !linked.upstream_is_local && linked.issue.is_none()),
-            None => selected.and_then(remote_sync_counts),
+        let picker_marker = match active_linked {
+            Some(linked) => repository_marker(
+                linked
+                    .counts
+                    .filter(|_| !linked.upstream_is_local && linked.issue.is_none()),
+                self.workspace
+                    .daily
+                    .changes
+                    .as_ref()
+                    .is_some_and(|s| s.worktree == linked.target)
+                    && self.workspace.daily.changes_summary.has_conflicts,
+            ),
+            None => selected.map_or(RepoMarker::None, repo_marker),
         };
         let has_nested = selected.is_some_and(|repo| {
             self.workspace
@@ -3634,7 +3675,7 @@ impl DesktopView {
                                     Icon::RepoBook
                                 },
                                 theme().muted,
-                                picker_counts,
+                                picker_marker,
                             ))
                             .when(repo_picker_open, |b| b.bg(rgb(theme().hover)))
                             .child(elide(title).font_weight(FontWeight::MEDIUM))
@@ -3850,6 +3891,7 @@ impl DesktopView {
             self.branches_ui.drag.take().is_some(),
             self.branches_drawer_drag.take().is_some(),
             self.working_files_drag.take().is_some(),
+            self.working_column_drag.take().is_some(),
             self.working_journal_drag.take().is_some(),
             self.daily_ui.draft_drag.take().is_some(),
             self.multi_commit_details_drag.take().is_some(),
@@ -4452,6 +4494,9 @@ impl Render for DesktopView {
                         let next =
                             (start_h + origin_y - event.position.y).clamp(px(140.), px(460.));
                         view.branches_drawer_height = next;
+                        cx.notify();
+                    } else if let Some(drag) = view.working_column_drag {
+                        drag.resize(view, event.position.x);
                         cx.notify();
                     } else if let Some((origin_y, start_h)) = view.working_files_drag {
                         view.working_files_height =

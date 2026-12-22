@@ -8,9 +8,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use githalo::branch_ops::{BranchSnapshot, LocalBranch, RemoteBranch, RemoteOperation, TagBranch};
+use githalo::branch_ops::{
+    BlockedCheckout, BranchSnapshot, CheckoutChoice, LocalBranch, RemoteBranch, RemoteOperation,
+    TagBranch,
+};
 use githalo::history::{CommitRef, CommitRefKind};
 use githalo::i18n::BranchClickMode;
+use githalo::stash::{StashEntry, StashSnapshot};
 use githalo::workspace::{Action, DailyAction, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -33,6 +37,8 @@ const BRANCHES_MAX_WIDTH: f32 = 400.;
 
 #[derive(Default)]
 struct BranchesTreeCache {
+    stashes: Option<Arc<StashSnapshot>>,
+    branch_row_count: usize,
     has_head: bool,
     snapshot: Option<Arc<BranchSnapshot>>,
     query: String,
@@ -43,6 +49,18 @@ struct BranchesTreeCache {
     locale: Option<githalo::i18n::Locale>,
     favorites: BTreeSet<String>,
     rows: Rc<Vec<BranchTreeRow>>,
+}
+
+impl BranchesTreeCache {
+    fn replace_stashes(&mut self, list: Option<&Arc<StashSnapshot>>, collapsed: bool) {
+        // Stashes are always the last section. Keep branch rows and their order intact.
+        let rows = Rc::make_mut(&mut self.rows);
+        rows.truncate(self.branch_row_count);
+        if let Some(snapshot) = list {
+            append_stash_rows(rows, snapshot.entries(), &self.query, collapsed);
+        }
+        self.stashes = list.cloned();
+    }
 }
 
 // Render-only rows for switching back to a recent worktree. Never reuse
@@ -391,8 +409,53 @@ pub(super) struct CheckoutAndRebaseDialog {
     pub(super) autostash: bool,
 }
 
+const STASH_SECTION: &str = "section:stashes";
+
+fn append_stash_rows(
+    rows: &mut Vec<BranchTreeRow>,
+    entries: &[StashEntry],
+    query: &str,
+    collapsed: bool,
+) {
+    let query = query.trim().to_lowercase();
+    let expanded = !collapsed || !query.is_empty();
+    let start = rows.len();
+    let mut count = 0;
+    for entry in entries {
+        if !query.is_empty()
+            && !entry.message.to_lowercase().contains(&query)
+            && !format!("stash@{{{}}}", entry.index).contains(&query)
+        {
+            continue;
+        }
+        count += 1;
+        if expanded {
+            rows.push(BranchTreeRow::Stash {
+                key: format!("stash:{}:{}", entry.index, entry.oid),
+                entry: entry.clone(),
+            });
+        }
+    }
+    if count > 0 {
+        rows.insert(
+            start,
+            BranchTreeRow::Section {
+                key: STASH_SECTION.into(),
+                title: tr!(BRANCH_MENU_STASHES).to_owned(),
+                count,
+                expanded,
+                is_remote_section: false,
+            },
+        );
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BranchTreeRow {
+    Stash {
+        key: String,
+        entry: StashEntry,
+    },
     Head {
         key: String,
         branch_label: String,
@@ -458,16 +521,20 @@ pub(super) enum BranchTreeRow {
 }
 
 impl BranchTreeRow {
-    fn is_ref(&self) -> bool {
-        matches!(
-            self,
-            Self::LocalBranch { .. } | Self::RemoteBranch { .. } | Self::Tag { .. }
-        )
+    fn leaf_depth(&self) -> Option<usize> {
+        match self {
+            Self::LocalBranch { depth, .. }
+            | Self::RemoteBranch { depth, .. }
+            | Self::Tag { depth, .. } => Some(*depth),
+            Self::Stash { .. } => Some(1),
+            _ => None,
+        }
     }
 
     fn key(&self) -> &str {
         match self {
             Self::Head { key, .. }
+            | Self::Stash { key, .. }
             | Self::AllBranches { key }
             | Self::Section { key, .. }
             | Self::Folder { key, .. }
@@ -1086,6 +1153,14 @@ impl DesktopView {
     ) -> Rc<Vec<BranchTreeRow>> {
         let locale = Some(githalo::i18n::current_locale());
         let mut cache = self.branches_ui.tree_cache.borrow_mut();
+        let stashes = self
+            .stash_snapshot()
+            .filter(|_| self.branches_show_stashes && !self.branches_only_favorites);
+        let same_stashes = match (cache.stashes.as_ref(), stashes) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
         let same_view = cache.query == query
             && cache.group_by_dir == self.branches_group_by_dir
             && cache.show_tags == self.branches_show_tags
@@ -1093,21 +1168,24 @@ impl DesktopView {
             && cache.collapsed_version == self.branches_ui.collapsed_version
             && cache.locale == locale
             && cache.favorites == self.favorite_branches;
-        let Some(snap) = snapshot else {
-            if same_view && self.workspace.daily.branches_loading {
-                return cache.rows.clone();
-            }
-            return Rc::default();
-        };
-        if same_view
-            && cache
+        let reuse_branches = match snapshot {
+            Some(snap) => cache
                 .snapshot
                 .as_ref()
-                .is_some_and(|cached| Arc::ptr_eq(cached, snap))
-        {
+                .is_some_and(|cached| Arc::ptr_eq(cached, snap)),
+            None => self.workspace.daily.branches_loading,
+        };
+        let collapsed = self.branches_ui.collapsed.contains(STASH_SECTION);
+        if same_view && reuse_branches {
+            if !same_stashes {
+                cache.replace_stashes(stashes, collapsed);
+            }
             return Rc::clone(&cache.rows);
         }
-        let rows = Rc::new(build_branch_tree_rows(
+        let Some(snap) = snapshot else {
+            return Rc::default();
+        };
+        let rows = build_branch_tree_rows(
             snap,
             &TreeBuildOptions {
                 query,
@@ -1117,7 +1195,7 @@ impl DesktopView {
                 favorites: &self.favorite_branches,
                 collapsed: &self.branches_ui.collapsed,
             },
-        ));
+        );
         cache.has_head = snap.head_oid().is_some();
         cache.snapshot = Some(Arc::clone(snap));
         cache.query.clear();
@@ -1128,8 +1206,10 @@ impl DesktopView {
         cache.collapsed_version = self.branches_ui.collapsed_version;
         cache.locale = locale;
         cache.favorites = self.favorite_branches.clone();
-        cache.rows = Rc::clone(&rows);
-        rows
+        cache.branch_row_count = rows.len();
+        cache.rows = Rc::new(rows);
+        cache.replace_stashes(stashes, collapsed);
+        Rc::clone(&cache.rows)
     }
 
     pub(super) fn repository_pull_strategy(&self) -> super::PullStrategy {
@@ -1202,7 +1282,9 @@ impl DesktopView {
         self.branches_ui.focus.focus(window, cx);
         if !matches!(
             row,
-            BranchTreeRow::Section { .. } | BranchTreeRow::Folder { .. }
+            BranchTreeRow::Section { .. }
+                | BranchTreeRow::Folder { .. }
+                | BranchTreeRow::Stash { .. }
         ) && self.workspace.panel != githalo::workspace::Panel::Repositories
         {
             self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
@@ -1227,6 +1309,14 @@ impl DesktopView {
             }
         }
         match row {
+            BranchTreeRow::Stash { key, entry } => {
+                if self.select_tree_stash(entry, cx) {
+                    self.branches_ui.selected_key = Some(key.clone());
+                    if click_count == 2 {
+                        self.review_tree_stash(window, cx);
+                    }
+                }
+            }
             BranchTreeRow::Section { key, .. } | BranchTreeRow::Folder { key, .. } => {
                 self.branches_ui.selected_key = Some(key.clone());
                 if !self.branches_ui.collapsed.remove(key) {
@@ -1709,11 +1799,8 @@ impl DesktopView {
         };
         let row = &rows[index];
         let depth = |row: &BranchTreeRow| match row {
-            BranchTreeRow::Folder { depth, .. }
-            | BranchTreeRow::LocalBranch { depth, .. }
-            | BranchTreeRow::RemoteBranch { depth, .. }
-            | BranchTreeRow::Tag { depth, .. } => *depth,
-            _ => 0,
+            BranchTreeRow::Folder { depth, .. } => *depth,
+            _ => row.leaf_depth().unwrap_or(0),
         };
         let toggle = matches!(row, BranchTreeRow::Section { expanded, .. } | BranchTreeRow::Folder { expanded, .. }
             if (*key == Move::Left && *expanded) || (*key == Move::Right && !expanded));
@@ -1747,7 +1834,7 @@ impl DesktopView {
         if let Some((index, row)) = rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.is_ref())
+            .filter(|(_, row)| row.leaf_depth().is_some())
             .nth(next)
         {
             self.branches_ui.selected_key = Some(row.key().to_owned());
@@ -1761,7 +1848,7 @@ impl DesktopView {
     fn branch_match_position(&self, rows: &[BranchTreeRow]) -> (Option<usize>, usize) {
         let mut current = None;
         let mut count = 0;
-        for row in rows.iter().filter(|row| row.is_ref()) {
+        for row in rows.iter().filter(|row| row.leaf_depth().is_some()) {
             if self.branches_ui.selected_key.as_deref() == Some(row.key()) {
                 current = Some(count);
             }
@@ -2287,6 +2374,18 @@ impl DesktopView {
                 },
             ),
             super::overlay::marked_menu_item(
+                "bt-setting-stashes",
+                tr!(BRANCH_MENU_SHOW_STASHES),
+                self.branches_show_stashes,
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.branches_show_stashes = !view.branches_show_stashes;
+                    view.save_preferences();
+                    view.close_overlay(window, cx);
+                },
+            ),
+            super::overlay::marked_menu_item(
                 "bt-setting-favs",
                 tr!(BRANCH_MENU_SHOW_ONLY_FAVORITES),
                 self.branches_only_favorites,
@@ -2357,6 +2456,7 @@ impl DesktopView {
                             collapsed: &empty,
                         },
                     );
+                    view.branches_ui.collapsed.insert(STASH_SECTION.into());
                     for row in all_rows {
                         if let BranchTreeRow::Section { key, .. }
                         | BranchTreeRow::Folder { key, .. } = row
@@ -3277,6 +3377,159 @@ impl DesktopView {
         input.focus_handle(cx).focus(window, cx);
     }
 
+    pub(super) fn blocked_checkout_dialog(
+        &self,
+        request: &BlockedCheckout,
+        confirm_discard: bool,
+        auto_stash: bool,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = self.daily_can_write() && self.active_worktree() == Some(request.worktree());
+        let explanation = if confirm_discard {
+            tr!(CHECKOUT_CONFIRM_DISCARD)
+        } else if request.includes_untracked() {
+            tr!(CHECKOUT_STASH_UNTRACKED)
+        } else {
+            tr!(CHECKOUT_STASH_TRACKED)
+        };
+        let cancel = text_button("cancel-checkout", tr!(COMMON_CANCEL), false)
+            .w(px(104.))
+            .justify_center()
+            .on_click(cx.listener(|view, _, window, cx| view.close_overlay(window, cx)));
+        let buttons = div().flex().flex_wrap().justify_end().gap(px(8.));
+        let buttons = if confirm_discard {
+            buttons.child(cancel).child(
+                danger_button("confirm-checkout-discard", tr!(CHECKOUT_DISCARD), enabled)
+                    .w(px(104.))
+                    .justify_center()
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(|view, _, window, cx| {
+                            view.resolve_checkout(CheckoutChoice::Discard, window, cx)
+                        }))
+                    }),
+            )
+        } else {
+            buttons
+                .child(
+                    command_button("checkout-save-stash", tr!(COMMON_SAVE_STASH), true, enabled)
+                        .w(px(104.))
+                        .justify_center()
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|view, _, window, cx| {
+                                view.resolve_checkout(CheckoutChoice::SaveStash, window, cx)
+                            }))
+                        }),
+                )
+                .child(
+                    danger_button("checkout-discard", tr!(CHECKOUT_DISCARD), enabled)
+                        .w(px(104.))
+                        .justify_center()
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(Overlay::Dialog(Dialog::BlockedCheckout {
+                                    confirm_discard,
+                                    ..
+                                })) = &mut view.overlay
+                                {
+                                    *confirm_discard = true;
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                )
+                .child(cancel)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(dialog_heading(tr!(BRANCH_MENU_CHECKOUT)))
+            .child(tr_format!(CheckoutBlocked, branch = request.branch()))
+            .child(
+                div()
+                    .id("checkout-paths")
+                    .max_h((height - px(360.)).clamp(px(48.), px(200.)))
+                    .overflow_scroll()
+                    .p(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme().border))
+                    .rounded(px(4.))
+                    .children(
+                        request.paths().map(|path| {
+                            div().whitespace_nowrap().child(path.display().to_string())
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .when(confirm_discard, |d| d.text_color(rgb(theme().error)))
+                    .child(explanation),
+            )
+            .when(!confirm_discard, |dialog| {
+                dialog.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            super::repository_settings::setting_checkbox(
+                                "checkout-auto-stash",
+                                tr!(CHECKOUT_AUTO_STASH),
+                                auto_stash,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(Overlay::Dialog(Dialog::BlockedCheckout {
+                                    auto_stash,
+                                    ..
+                                })) = &mut view.overlay
+                                {
+                                    *auto_stash = !*auto_stash;
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme().muted))
+                                .child(tr!(CHECKOUT_AUTO_STASH_HINT)),
+                        ),
+                )
+            })
+            .child(buttons)
+    }
+
+    fn resolve_checkout(
+        &mut self,
+        choice: CheckoutChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::Dialog(Dialog::BlockedCheckout {
+            request,
+            confirm_discard,
+            auto_stash,
+        })) = &self.overlay
+        else {
+            return;
+        };
+        if !self.daily_can_write()
+            || self.active_worktree() != Some(request.worktree())
+            || *confirm_discard != (choice == CheckoutChoice::Discard)
+        {
+            return;
+        }
+        let request = request.clone();
+        let choice = if *auto_stash && choice == CheckoutChoice::SaveStash {
+            CheckoutChoice::SaveStashAndRemember
+        } else {
+            choice
+        };
+        self.dismiss_overlay_after_submit(window, cx);
+        self.dispatch_daily(DailyAction::ResolveCheckout { request, choice }, cx);
+    }
+
     pub(super) fn checkout_remote_dialog(
         &self,
         form: &CheckoutRemoteForm,
@@ -3592,6 +3845,9 @@ fn render_branch_row(
         .h(rems(1.625))
         .mx(px(4.))
         .px(px(6.))
+        .when_some(row.leaf_depth(), |r, depth| {
+            r.pl(px(depth as f32 * 14. + 18.))
+        })
         .rounded(px(5.))
         .flex()
         .items_center()
@@ -3605,7 +3861,50 @@ fn render_branch_row(
             }))
         });
 
+    #[cfg(all(test, windows))]
+    let base = if let BranchTreeRow::LocalBranch { full_name, .. } = &row {
+        super::repo_tabs::native_test::track_as(base, format!("branch-{full_name}").into())
+    } else {
+        base
+    };
     match row {
+        BranchTreeRow::Stash { key, entry } => {
+            let time = entry
+                .saved_at_secs()
+                .map(saved_at_label)
+                .unwrap_or_default();
+            let hint = format!("stash@{{{}}} · {time}\n{}", entry.index, entry.message);
+            let short_time = time.split_whitespace().last().unwrap_or_default();
+            base.aria_label(hint.clone())
+                .tooltip(tooltip(hint))
+                .child(icon(Icon::Stack, theme().warning))
+                .child(
+                    elide(format!("{short_time}  {}", entry.message))
+                        .flex_1()
+                        .text_size(rems(0.8125)),
+                )
+                .on_click(
+                    window.listener_for(entity, move |v, e: &gpui::ClickEvent, w, cx| {
+                        v.handle_branch_row_click(&click_row, e.click_count(), false, w, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    window.listener_for(entity, move |v, e: &gpui::MouseDownEvent, w, cx| {
+                        if v.select_tree_stash(&entry, cx) {
+                            v.branches_ui.selected_key = Some(key.clone());
+                            v.open_menu(
+                                MenuKind::StashActions(Box::new(entry.clone())),
+                                e.position,
+                                w,
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .into_any_element()
+        }
         BranchTreeRow::Head { branch_label, .. } => {
             let menu_snap = snapshot.cloned();
             let menu_label = branch_label.clone();
@@ -3889,7 +4188,7 @@ fn render_branch_row(
         }
         BranchTreeRow::LocalBranch {
             key,
-            depth,
+            depth: _,
             label,
             full_name,
             reference,
@@ -3903,7 +4202,6 @@ fn render_branch_row(
             is_favorite,
             occupied_path,
         } => {
-            let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
             let icon_color = if is_current {
                 theme().brand
@@ -3981,8 +4279,7 @@ fn render_branch_row(
                 container
             });
 
-            base.pl(indent)
-                .child(icon(Icon::Branch, icon_color))
+            base.child(icon(Icon::Branch, icon_color))
                 .child(
                     elide(label)
                         .flex_shrink(0.5)
@@ -4062,16 +4359,13 @@ fn render_branch_row(
         }
         BranchTreeRow::RemoteBranch {
             key,
-            depth,
             label,
             ref_str,
             is_favorite,
             ..
         } => {
-            let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
-            base.pl(indent)
-                .child(icon(Icon::Branch, theme().remote_text))
+            base.child(icon(Icon::Branch, theme().remote_text))
                 .child(
                     elide(label)
                         .flex_shrink(0.5)
@@ -4115,7 +4409,6 @@ fn render_branch_row(
         }
         BranchTreeRow::Tag {
             key,
-            depth,
             label,
             full_name,
             ref_str,
@@ -4123,7 +4416,6 @@ fn render_branch_row(
             is_favorite,
             ..
         } => {
-            let indent = px((depth as f32) * 14. + 18.);
             let is_filtered = active_filter.is_some_and(|refs| refs.lines().any(|r| r == ref_str));
             let (kind, icon_color) = if is_favorite {
                 (Icon::StarFilled, theme().warning)
@@ -4131,8 +4423,7 @@ fn render_branch_row(
                 (Icon::Tag, theme().warning)
             };
             let menu_snap = snapshot.cloned();
-            base.pl(indent)
-                .child(icon(kind, icon_color))
+            base.child(icon(kind, icon_color))
                 .child(
                     elide(label)
                         .flex_1()
@@ -4253,6 +4544,9 @@ impl GraphBranch {
 #[cfg(test)]
 pub(super) use tests::git as test_git;
 
+#[cfg(all(test, windows))]
+mod native_conflicts;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4271,6 +4565,306 @@ mod tests {
         assert!(drawer_height(px(610.), 1.3, px(236.)) < px(180.));
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a Windows desktop and a separate GPUI process"]
+    fn native_stash_tree_review_and_conflict_buttons() {
+        use crate::ui::repo_tabs::native_test::{click, control_center, drag_right};
+        use githalo::conflict_ops::ConflictAction::*;
+        use githalo::workspace::Panel;
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        let (_repo, target) = crate::ui::daily::tests::init_test_repo();
+        let root = target.root;
+        let file = root.join("new2.txt");
+        fs::write(&file, "base\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base"]);
+        for value in ["older", "newer"] {
+            fs::write(&file, value).unwrap();
+            git(&root, &["stash", "push", "-m", value]);
+        }
+        fs::write(&file, "ours\n").unwrap();
+        git(&root, &["commit", "-am", "ours"]);
+        let apply = Command::new("git")
+            .current_dir(&root)
+            .args(["stash", "apply"])
+            .output()
+            .unwrap();
+        assert!(!apply.status.success());
+        git(&root, &["init", "-q", "submodule2"]);
+        let dir = tempfile::tempdir().unwrap();
+        // This test runs in a dedicated process with an isolated workspace.
+        unsafe {
+            std::env::set_var("GITHALO_DB", dir.path().join("stash.sqlite3"));
+            std::env::set_var("GIT_CONFIG_GLOBAL", dir.path().join("global"));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened = cx.open_window(crate::ui::detached::options("GitHalo · Stash".into(), None, cx),
+                |w, cx| cx.new(|cx| DesktopView::new(w, Default::default(), None, cx)));
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut step = 0;
+                let mut grip_x = px(0.);
+                for _ in 0..200 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    handle.update(cx, |v, w, cx| {
+                        match step {
+                            0 if v.workspace.ready => v.dispatch(Action::AddRepo {path: root.clone(), group: None}, cx),
+                            1 | 2 if v.stash_can_write() && v.active_branch_snapshot().is_some() => {
+                                let snapshot = v.active_branch_snapshot();
+                                let rows = v.cached_branch_tree_rows(snapshot.as_ref(), "");
+                                let Some(row) = rows.iter().find(|row| matches!(row, BranchTreeRow::Stash {entry,..} if entry.index == 1)) else { return };
+                                v.handle_branch_row_click(row, step, false, w, cx);
+                                assert!(v.stash_patch_available());
+                                assert_eq!(v.workspace.stashes.selected.as_ref().unwrap().index, 1);
+                                assert_eq!(v.overlay.is_some(), step == 2);
+                            }
+                            3 if matches!(&v.overlay, Some(Overlay::Dialog(Dialog::ReviewStash(_)))) => {
+                                v.close_overlay(w, cx);
+                                v.show_repo_view(Panel::Commit, cx);
+                            }
+                            4 if v.conflict_action_enabled(TakeTheirs) => {
+                                assert!(v.conflict_action_enabled(TakeOurs));
+                                assert!(!v.conflict_action_enabled(Stage));
+                                assert_eq!(v.conflict_menu_items(Path::new("new2.txt"), cx).len(), 3);
+                                let grip = control_center("working-state-size");
+                                grip_x = grip.x;
+                                drag_right(grip, px(16.), w, cx);
+                            }
+                            5 => {
+                                assert!(control_center("working-state-size").x > grip_x + px(10.));
+                                assert!(v.working_column_drag.is_none());
+                                v.run_workflow(crate::ui::commands::Command::Delete, w, cx);
+                                assert!(matches!(&v.overlay, Some(Overlay::Dialog(Dialog::Local(_)))));
+                                v.close_overlay(w, cx);
+                                v.select_all_working(cx);
+                                assert_eq!(v.working_group().unwrap().len(), 2);
+                                v.run_workflow(crate::ui::commands::Command::Delete, w, cx);
+                                assert!(matches!(&v.overlay, Some(Overlay::Dialog(Dialog::Local(_)))));
+                                v.close_overlay(w, cx);
+                                v.clear_working_group(cx);
+                                assert!(root.join("new2.txt").exists());
+                                assert!(root.join("submodule2/.git").exists());
+                                v.run_workflow(crate::ui::commands::Command::Discard, w, cx);
+                                assert!(matches!(&v.overlay, Some(Overlay::Dialog(Dialog::ConfirmConflict(_)))));
+                                v.close_overlay(w, cx);
+                                assert!(!v.workspace.writing(v.workspace.selected.unwrap()));
+                                assert!(fs::read_to_string(root.join("new2.txt")).unwrap().contains("<<<<<<<"));
+                                click("take-theirs", MouseButton::Left, false, w, cx);
+                            }
+                            6 if matches!(&v.overlay, Some(Overlay::Dialog(Dialog::ConfirmConflict(_)))) => {
+                                v.dispatch(Action::RefreshActive, cx);
+                                click("confirm-conflict", MouseButton::Left, false, w, cx);
+                            }
+                            7 if v.conflict_action_enabled(TakeOurs) && !v.conflict_action_enabled(TakeTheirs) => {
+                                assert!(v.conflict_action_enabled(Stage));
+                            }
+                            8 => click("stage-resolution", MouseButton::Left, false, w, cx),
+                            9 if v.daily_can_write() && !v.workspace.daily.changes_loading && !v.workspace.daily.changes_summary.has_conflicts => {
+                                assert_eq!(v.stash_snapshot().unwrap().entries().len(), 2);
+                                finished.store(true, Ordering::Relaxed);
+                            }
+                            _ => return,
+                        }
+                        step += 1;
+                    }).unwrap();
+                    if step == 10 { break; }
+                }
+                eprintln!("Stash and conflict phases: {step}/10");
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        assert!(done.load(Ordering::Relaxed));
+        assert_eq!(fs::read_to_string(file).unwrap(), "newer");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a Windows desktop and a separate GPUI process"]
+    fn native_checkout_auto_stash_requires_save_and_escape_preserves_edits() {
+        use crate::ui::repo_tabs::native_test::click;
+        use githalo::repository_settings::{Key, Settings};
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "user.email", "test@example.invalid"]);
+        let file = root.join("new2.txt");
+        fs::write(&file, "one\n2\n3\n4\n5\nlast\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "one"]);
+        git(&root, &["switch", "-c", "other"]);
+        fs::write(&file, "two\n2\n3\n4\n5\nlast\n").unwrap();
+        git(&root, &["commit", "-qam", "two"]);
+        git(&root, &["switch", "main"]);
+        fs::write(&file, "one\n2\n3\n4\n5\nlocal edit\n").unwrap();
+        let global = dir.path().join("global.gitconfig");
+        let root = root.canonicalize().unwrap();
+        fs::write(&global, "[githalo]\ncheckoutautostash = true\n").unwrap();
+        // This test runs in a dedicated process with an isolated workspace.
+        unsafe {
+            std::env::set_var("GITHALO_DB", dir.path().join("checkout.sqlite3"));
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        gpui_platform::application()
+            .with_quit_mode(gpui::QuitMode::Explicit)
+            .run(move |cx| {
+                crate::ui::bind_keys(cx);
+                let opened = cx.open_window(
+                    crate::ui::detached::options("GitHalo · Checkout".into(), None, cx),
+                    |w, cx| cx.new(|cx| DesktopView::new(w, Default::default(), None, cx)),
+                );
+                let bg = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    let handle = opened.await.unwrap();
+                    let mut step = 0;
+                    for _ in 0..150 {
+                        bg.timer(Duration::from_millis(100)).await;
+                        handle
+                            .update(cx, |v, w, cx| {
+                                match step {
+                                    0 if v.workspace.ready => v.dispatch(
+                                        Action::AddRepo {
+                                            path: root.clone(),
+                                            group: None,
+                                        },
+                                        cx,
+                                    ),
+                                    1 | 5
+                                        if v.daily_can_write()
+                                            && v.workspace.daily.branches.is_some() =>
+                                    {
+                                        v.dispatch_daily(
+                                            DailyAction::SwitchBranch {
+                                                snapshot: v
+                                                    .workspace
+                                                    .daily
+                                                    .branches
+                                                    .clone()
+                                                    .unwrap(),
+                                                reference: "refs/heads/other".into(),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    2 | 6
+                                        if matches!(
+                                            &v.overlay,
+                                            Some(Overlay::Dialog(Dialog::BlockedCheckout {
+                                                confirm_discard: false,
+                                                auto_stash: false,
+                                                ..
+                                            }))
+                                        ) =>
+                                    {
+                                        assert!(v.workspace.daily.error.is_none());
+                                        click(
+                                            "checkout-auto-stash",
+                                            MouseButton::Left,
+                                            false,
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                    3 if matches!(
+                                        &v.overlay,
+                                        Some(Overlay::Dialog(Dialog::BlockedCheckout {
+                                            auto_stash: true,
+                                            ..
+                                        }))
+                                    ) =>
+                                    {
+                                        w.defer(cx, |w, cx| {
+                                            assert!(w.dispatch_keystroke(
+                                                gpui::Keystroke::parse("escape").unwrap(),
+                                                cx
+                                            ));
+                                        });
+                                    }
+                                    4 if v.overlay.is_none()
+                                        && v.workspace.daily.checkout.is_none() =>
+                                    {
+                                        assert!(v.workspace.daily.error.is_none());
+                                        assert!(
+                                            !Settings::load(&root)
+                                                .unwrap()
+                                                .local(Key::CheckoutAutoStash)
+                                        );
+                                        assert!(
+                                            fs::read_to_string(root.join("new2.txt"))
+                                                .unwrap()
+                                                .ends_with("local edit\n")
+                                        );
+                                    }
+                                    7 if matches!(
+                                        &v.overlay,
+                                        Some(Overlay::Dialog(Dialog::BlockedCheckout {
+                                            auto_stash: true,
+                                            ..
+                                        }))
+                                    ) =>
+                                    {
+                                        v.resolve_checkout(CheckoutChoice::SaveStash, w, cx);
+                                    }
+                                    8 if v.overlay.is_none()
+                                        && !v.workspace.has_active_writes() =>
+                                    {
+                                        assert!(
+                                            v.workspace.daily.error.is_none(),
+                                            "{:?}",
+                                            v.workspace.daily.error
+                                        );
+                                        let settings = Settings::load(&root).unwrap();
+                                        assert!(settings.local(Key::CheckoutAutoStash));
+                                        assert_eq!(settings.value(Key::CheckoutAutoStash), "true");
+                                        settings
+                                            .save(
+                                                [(Key::CheckoutAutoStash, "false".into())].into(),
+                                                true,
+                                            )
+                                            .unwrap();
+                                        finished.store(true, Ordering::Relaxed);
+                                    }
+                                    _ => return,
+                                }
+                                step += 1;
+                            })
+                            .unwrap();
+                        if step == 9 {
+                            break;
+                        }
+                    }
+                    eprintln!("Checkout dialog phases: {step}/9");
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert!(done.load(Ordering::Relaxed));
+        assert_eq!(
+            fs::read_to_string(global).unwrap(),
+            "[githalo]\ncheckoutautostash = true\n"
+        );
+        assert_eq!(
+            fs::read_to_string(file).unwrap().replace("\r\n", "\n"),
+            "two\n2\n3\n4\n5\nlocal edit\n"
+        );
+    }
+
     pub(in crate::ui) fn git(dir: &Path, args: &[&str]) {
         let output = Command::new("git")
             .current_dir(dir)
@@ -4279,7 +4873,11 @@ mod tests {
             .args(args)
             .output()
             .expect("git");
-        assert!(output.status.success(), "git {:?} failed", args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn make_tree_repo() -> (tempfile::TempDir, BranchSnapshot) {
@@ -4296,7 +4894,6 @@ mod tests {
         git(&local, &["add", "a.txt"]);
         git(&local, &["commit", "-m", "init"]);
         git(&local, &["remote", "add", "origin", bare.to_str().unwrap()]);
-        git(&local, &["push", "-u", "origin", "main"]);
 
         for name in [
             "x-branch-1",
@@ -4307,8 +4904,14 @@ mod tests {
         ] {
             git(&local, &["branch", name]);
         }
-        git(&local, &["push", "origin", "gitbutler/target"]);
-        git(&local, &["push", "origin", "xsh/dev"]);
+        // The tree reads local tracking refs. No remote transport is needed.
+        for name in ["main", "gitbutler/target", "xsh/dev"] {
+            git(
+                &local,
+                &["update-ref", &format!("refs/remotes/origin/{name}"), name],
+            );
+        }
+        git(&local, &["branch", "--set-upstream-to=origin/main", "main"]);
         git(&local, &["tag", "v1.0.0"]);
         git(&local, &["checkout", "x-branch-1"]);
 
@@ -4319,6 +4922,80 @@ mod tests {
         };
         let snap = read_branches(&target).expect("read_branches");
         (dir, snap)
+    }
+
+    #[test]
+    fn stash_section_follows_stack_order_collapse_and_search() {
+        let (_dir, snapshot) = make_tree_repo();
+        let target = snapshot.worktree();
+        let root = &target.root;
+        let mut rows = Vec::new();
+        append_stash_rows(&mut rows, &[], "", false);
+        assert!(rows.is_empty());
+        for message in ["older work", "latest"] {
+            fs::write(root.join("a.txt"), message).unwrap();
+            git(root, &["stash", "push", "-m", message]);
+        }
+        let list = githalo::stash::read_stashes(target).unwrap();
+        append_stash_rows(&mut rows, list.entries(), "", true);
+        assert!(matches!(
+            rows.as_slice(),
+            [BranchTreeRow::Section {
+                count: 2,
+                expanded: false,
+                ..
+            }]
+        ));
+        rows.clear();
+        append_stash_rows(&mut rows, list.entries(), "", false);
+        assert!(
+            matches!(&rows[1], BranchTreeRow::Stash {entry, ..} if entry.message.contains("latest"))
+        );
+        let key = rows[2].key().to_owned();
+        assert_eq!(rows[2].leaf_depth(), Some(1));
+        rows.clear();
+        append_stash_rows(&mut rows, list.entries(), "OLDER", true);
+        assert!(
+            matches!(rows.as_slice(), [BranchTreeRow::Section {count: 1, expanded: true, ..}, BranchTreeRow::Stash {entry, ..}] if entry.index == 1)
+        );
+        assert_eq!(rows[1].key(), key);
+        rows.clear();
+        append_stash_rows(&mut rows, list.entries(), "missing stash", false);
+        assert!(rows.is_empty());
+
+        let branches = build_branch_tree_rows(
+            &snapshot,
+            &TreeBuildOptions {
+                query: "",
+                group_by_dir: true,
+                show_tags: true,
+                only_favorites: false,
+                favorites: &BTreeSet::new(),
+                collapsed: &HashSet::from(["section:local".into()]),
+            },
+        );
+        let count = branches.len();
+        let mut cache = BranchesTreeCache {
+            rows: Rc::new(branches.clone()),
+            branch_row_count: count,
+            ..Default::default()
+        };
+        cache.replace_stashes(Some(&Arc::new(list)), false);
+        let previous_frame = cache.rows.clone();
+        git(root, &["stash", "drop"]);
+        let remaining = Arc::new(githalo::stash::read_stashes(target).unwrap());
+        cache.replace_stashes(Some(&remaining), false);
+        assert_eq!(previous_frame.len(), count + 3);
+        assert_eq!(&cache.rows[..count], branches.as_slice());
+        assert!(matches!(
+            &cache.rows[count..],
+            [BranchTreeRow::Section { count: 1, .. }, BranchTreeRow::Stash { entry, .. }]
+                if entry.index == 0 && entry.message.contains("older work")
+        ));
+        git(root, &["stash", "drop"]);
+        let empty = Arc::new(githalo::stash::read_stashes(target).unwrap());
+        cache.replace_stashes(Some(&empty), false);
+        assert_eq!(cache.rows.as_slice(), branches.as_slice());
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub enum FileOperation {
     Assume,
     Skip,
     Remove,
+    Delete,
+    DeleteIncludingFolders,
 }
 
 pub(crate) fn apply_files(
@@ -40,7 +42,10 @@ pub(crate) fn apply_files(
     if current.head != snapshot.head || current.staged_records != snapshot.staged_records {
         return Err(STALE_INDEX.get().into());
     }
-    if let FileOperation::Stash { include_staged } = operation {
+    if matches!(
+        operation,
+        FileOperation::Stash { .. } | FileOperation::Delete | FileOperation::DeleteIncludingFolders
+    ) {
         let changes = |s: &ChangesSnapshot| {
             s.staged
                 .iter()
@@ -51,10 +56,30 @@ pub(crate) fn apply_files(
         };
         let files = changes(snapshot);
         if files != changes(&current)
-            || files
-                .iter()
-                .any(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
             || files.iter().map(|f| &f.path).collect::<BTreeSet<_>>().len() != selected.len()
+        {
+            return Err(STALE_DIFF.get().into());
+        }
+        let FileOperation::Stash { include_staged } = operation else {
+            if files.iter().any(|f| {
+                !current.can_delete_entry(&f.path, &f.kind)
+                    || snapshot.is_untracked_directory(&f.path)
+                        != current.is_untracked_directory(&f.path)
+                    || (current.is_untracked_directory(&f.path)
+                        && operation != FileOperation::DeleteIncludingFolders)
+            }) {
+                return Err(tr!(LOCAL_DELETE_FILES_ONLY).into());
+            }
+            repo.verify_current(&snapshot.head)?;
+            return crate::project_files::delete_working_entries(
+                &snapshot.worktree.root,
+                &selected,
+                &current.untracked_directories,
+            );
+        };
+        if files
+            .iter()
+            .any(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
         {
             return Err(STALE_DIFF.get().into());
         }

@@ -23,8 +23,34 @@ use crate::{
     worktree::WorktreeTarget,
 };
 
+mod quick;
+pub use quick::{ConflictAction, ConflictPreview, apply_conflict_action};
+pub(crate) use quick::{contains_markers, preview_both_modified};
+
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const STALE_WORKTREE: LocalizedText = msg::CONFLICT_WORKTREE_CURRENT_BRANCH_OR_HEAD_CHANGED_REFRESH;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum FileState {
+    Missing,
+    Present([u8; 32]),
+}
+
+// Status alone cannot detect another edit to an already modified file.
+pub(crate) fn fingerprint(target: &WorktreeTarget, path: &Path) -> Option<FileState> {
+    use sha2::{Digest, Sha256};
+    verify_relative_path(&target.root, path).ok()?;
+    let full = target.root.join(path);
+    match fs::symlink_metadata(&full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(FileState::Missing),
+        Ok(meta) if meta.is_file() => {
+            let mut digest = Sha256::new();
+            std::io::copy(&mut fs::File::open(full).ok()?, &mut digest).ok()?;
+            Some(FileState::Present(digest.finalize().into()))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConflictSide {
@@ -38,6 +64,9 @@ pub struct ConflictSide {
 pub struct ThreeWayConflict {
     worktree: WorktreeTarget,
     identity: WorktreeIdentity,
+    head: ChangesHead,
+    stages: Vec<(u8, String, String)>,
+    working_state: Option<FileState>,
     pub path: PathBuf,
     pub operation_label: String,
     pub yours_label: String,
@@ -64,6 +93,15 @@ impl ThreeWayConflict {
     pub fn worktree(&self) -> &WorktreeTarget {
         &self.worktree
     }
+
+    pub fn can_keep_both(&self) -> bool {
+        self.yours.as_ref().is_some_and(|s| !s.binary)
+            && self.theirs.as_ref().is_some_and(|s| !s.binary)
+            && self
+                .stages
+                .iter()
+                .all(|(_, mode, _)| matches!(mode.as_str(), "100644" | "100755"))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,10 +113,15 @@ pub enum ConflictStrategy {
     CustomContent(String),
 }
 
+pub(crate) fn has_unmerged_paths(target: &WorktreeTarget) -> Result<bool, String> {
+    Ok(!Checkout::read(target)?.unmerged_paths()?.is_empty())
+}
+
 /// Read Base (stage 1), Yours (stage 2), Theirs (stage 3), and current working-copy text for a conflicted path.
 pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayConflict, String> {
     verify_relative_path(&target.root, path)?;
     let checkout = Checkout::read(target)?;
+    let head = checkout.head()?;
     let stages = checkout.conflict_stages(path)?;
     if stages.is_empty() {
         return Err(tr_format!(
@@ -102,27 +145,33 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
         .find(|(s, _, _)| *s == 3)
         .map(|(_, mode, oid)| checkout.read_blob_preview(mode, oid))
         .transpose()?;
-    let (working_copy, complete_working_text) =
-        match read_file_bounded(&target.root.join(path), MAX_PREVIEW_BYTES) {
-            Ok((bytes, truncated)) => {
-                let text = std::str::from_utf8(&bytes).ok();
-                let safe = !truncated && text.is_some() && !bytes.contains(&0);
-                let preview = if bytes[..bytes.len().min(8192)].contains(&0) {
-                    tr!(CONFLICT_BINARY_FILE).to_owned()
-                } else {
-                    let mut preview = String::from_utf8_lossy(&bytes).into_owned();
-                    if truncated {
-                        preview.push_str(tr!(CONFLICT_TRUNCATED_PREVIEW));
-                    }
-                    preview
-                };
-                (Some(preview), safe)
-            }
-            Err(_) => (None, false),
-        };
+    let working_state = fingerprint(target, path);
+    let (working_copy, complete_working_text) = match working_state
+        .filter(|s| matches!(s, FileState::Present(_)))
+        .map(|_| read_file_bounded(&target.root.join(path), MAX_PREVIEW_BYTES))
+    {
+        Some(Ok((bytes, truncated))) => {
+            let text = std::str::from_utf8(&bytes).ok();
+            let safe = !truncated && text.is_some() && !bytes.contains(&0);
+            let preview = if bytes[..bytes.len().min(8192)].contains(&0) {
+                tr!(CONFLICT_BINARY_FILE).to_owned()
+            } else {
+                let mut preview = String::from_utf8_lossy(&bytes).into_owned();
+                if truncated {
+                    preview.push_str(tr!(CONFLICT_TRUNCATED_PREVIEW));
+                }
+                preview
+            };
+            (Some(preview), safe)
+        }
+        _ => (None, false),
+    };
     Ok(ThreeWayConflict {
         worktree: target.clone(),
         identity: checkout.identity,
+        head,
+        stages,
+        working_state,
         path: path.to_path_buf(),
         operation_label,
         yours_label,
@@ -145,8 +194,15 @@ pub fn resolve_conflict(
     if checkout.identity != conflict.identity {
         return Err(STALE_WORKTREE.get().into());
     }
+    checkout.verify_head(&conflict.head)?;
     let stages = checkout.conflict_stages(&conflict.path)?;
-    if stages.is_empty() {
+    if stages != conflict.stages
+        || fingerprint(&conflict.worktree, &conflict.path) != conflict.working_state
+        || (conflict.working_state.is_none()
+            && stages
+                .iter()
+                .all(|(_, mode, _)| matches!(mode.as_str(), "100644" | "100755")))
+    {
         return Err(tr!(CONFLICT_WAS_RESOLVED_OR_FILE_CHANGED_REFRESH_CONTINUE).into());
     }
     let base_entry = stages
@@ -1157,7 +1213,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
     })
 }
 
-fn verify_relative_path(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn verify_relative_path(root: &Path, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(tr!(COMMON_FILE_PATH_EMPTY).into());
     }

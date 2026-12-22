@@ -156,6 +156,33 @@ fn git(command: &mut Command) -> String {
 }
 
 #[test]
+fn rename_stash_changes_only_the_selected_message_and_rejects_stale_entries() {
+    use githalo::stash::rename_stash;
+    let f = Fixture::new();
+    f.write("a.txt", "one");
+    f.git(&["add", "a.txt"]);
+    let first = f.save("first");
+    let single = f.snapshot();
+    rename_stash(&single, &single.entries()[0], "один").unwrap();
+    assert_eq!(f.snapshot().entries()[0].message, "один");
+    f.write("a.txt", "two");
+    f.git(&["add", "a.txt"]);
+    let second = f.save("second");
+    let snapshot = f.snapshot();
+    let old = &snapshot.entries()[1];
+    for bad in [" ", "bad\nline", "a\0b", "a\tb"] {
+        assert!(rename_stash(&snapshot, old, bad).is_err());
+    }
+    rename_stash(&snapshot, old, "первый").unwrap();
+    assert!(rename_stash(&snapshot, old, "stale").is_err());
+    let current = f.snapshot();
+    assert_eq!(current.entries()[0], snapshot.entries()[0]);
+    assert_eq!(current.entries()[1].message, "первый");
+    assert_eq!(f.stack(), [second, first]);
+    assert!(f.git(&["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn save_and_apply_preserve_the_selected_index_and_untracked_contents() {
     let f = Fixture::new();
     let head = f.read("README.md");

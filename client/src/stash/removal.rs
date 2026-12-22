@@ -38,7 +38,24 @@ pub(super) fn remove(
     if entries.len() == 1 {
         return remove_last(identity, head, entry, files);
     }
-    remove_from_file(identity, head, entry)
+    edit_log(identity, head, entry, LogEdit::Remove)
+}
+
+enum LogEdit<'a> {
+    Remove,
+    Rename(&'a str),
+}
+
+pub(super) fn rename(
+    identity: &Arc<CheckoutIdentity>,
+    head: &ChangesHead,
+    entry: &StashEntry,
+    message: &str,
+) -> Result<(), String> {
+    if !preflight(identity, &read_entries(identity)?)? {
+        return Err(tr!(STASH_RENAME_UNSUPPORTED).into());
+    }
+    edit_log(identity, head, entry, LogEdit::Rename(message))
 }
 
 pub(super) fn preflight(
@@ -156,10 +173,11 @@ fn remove_last(
     result
 }
 
-fn remove_from_file(
+fn edit_log(
     identity: &Arc<CheckoutIdentity>,
     head: &ChangesHead,
     selected: &StashEntry,
+    edit: LogEdit<'_>,
 ) -> Result<(), String> {
     let ref_path = identity.common_dir.join(STASH_REF);
     let log_path = log_path(identity)?;
@@ -170,7 +188,7 @@ fn remove_from_file(
     ensure_direct_stash(identity)?;
     let entries = read_entries(identity)?;
     let selected = find_entry(&entries, selected)?;
-    if entries.len() < 2 {
+    if matches!(edit, LogEdit::Remove) && entries.len() < 2 {
         return Err(tr!(STASH_REMOVAL_STASH_LIST_CHANGED_REFRESH_BEFORE_REMOVING_ENTRY).into());
     }
     verify_tip(identity, &entries[0])?;
@@ -178,6 +196,20 @@ fn remove_from_file(
     let data = fs::read(&log_path).map_err(io_error)?;
     let rows = checked_rows(&data, &entries)?;
     let remove_at = rows.len() - selected.index - 1;
+    if let LogEdit::Rename(message) = edit {
+        let row = rows[remove_at];
+        let (header, old) = split_at_byte(row, b'\t').ok_or(STALE_LOG.get())?;
+        if old.strip_suffix(b"\n") != Some(selected.log.message.as_slice()) {
+            return Err(STALE_LOG.get().into());
+        }
+        let start = rows[..remove_at].iter().map(|r| r.len()).sum::<usize>();
+        let mut edited = Vec::with_capacity(data.len() + message.len());
+        edited.extend_from_slice(&data[..start + header.len() + 1]);
+        edited.extend_from_slice(message.as_bytes());
+        edited.extend_from_slice(&data[start + row.len() - 1..]);
+        let log = replacement(&log_path, &edited, log_permissions)?;
+        return install(log, &log_path);
+    }
     let mut edited = Vec::with_capacity(data.len() - rows[remove_at].len());
     for (index, row) in rows.iter().enumerate() {
         if index == remove_at {

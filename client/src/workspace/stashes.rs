@@ -30,6 +30,11 @@ pub enum StashAction {
         entry: StashEntry,
         mode: StashRestoreMode,
     },
+    Rename {
+        snapshot: Arc<StashSnapshot>,
+        entry: StashEntry,
+        message: String,
+    },
     Drop {
         snapshot: Arc<StashSnapshot>,
         entry: StashEntry,
@@ -289,7 +294,7 @@ impl Workspace {
                 if !self.stash_action_available(&snapshot, Some(&entry)) {
                     return;
                 }
-                self.write(snapshot.worktree().clone(), move || {
+                self.write_checkout_or_restore(snapshot.worktree().clone(), move || {
                     let text = match stash::restore_stash(&snapshot, &entry, &mode)? {
                         StashRestoreOutcome::Applied => {
                             tr!(WORKSPACE_STASHES_APPLIED_CHANGES_KEPT_ORIGINAL_STASH).into()
@@ -304,13 +309,26 @@ impl Workspace {
                     Ok(Effect::Changed(text))
                 });
             }
+            StashAction::Rename {
+                snapshot,
+                entry,
+                message,
+            } => {
+                if !self.stash_action_available(&snapshot, Some(&entry)) {
+                    return;
+                }
+                self.write(snapshot.worktree().clone(), move || {
+                    stash::rename_stash(&snapshot, &entry, &message)?;
+                    Ok(Effect::StashListChanged(tr!(STASH_RENAMED).into()))
+                });
+            }
             StashAction::Drop { snapshot, entry } => {
                 if !self.stash_action_available(&snapshot, Some(&entry)) {
                     return;
                 }
                 self.write(snapshot.worktree().clone(), move || {
                     stash::drop_stash(&snapshot, &entry)?;
-                    Ok(Effect::Changed(tr_format!(
+                    Ok(Effect::StashListChanged(tr_format!(
                         WorkspaceStashesDroppedStash,
                         commit = short_oid(&entry.oid)
                     )))

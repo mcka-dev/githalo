@@ -635,7 +635,7 @@ impl DesktopView {
                     } else {
                         theme().muted
                     },
-                    remote_sync_counts(repo),
+                    repo_marker(repo),
                 ))
                 .child(
                     div()

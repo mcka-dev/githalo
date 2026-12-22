@@ -21,7 +21,7 @@ pub(super) struct LocalForm {
     target: WorktreeTarget,
     input: Entity<TextField>,
     _subscription: gpui::Subscription,
-    include_staged: bool,
+    include_extra: bool,
     kind: Kind,
     pending: bool,
     error: Option<String>,
@@ -174,7 +174,7 @@ impl DesktopView {
                 target,
                 input: input.clone(),
                 _subscription: subscription,
-                include_staged: true,
+                include_extra: command == Command::StashSelection,
                 kind,
                 pending: false,
                 error: None,
@@ -208,6 +208,11 @@ impl DesktopView {
                     .staged
                     .iter()
                     .filter(|f| !selected.contains(&f.path))
+                    .count()
+            } else if command == Command::Delete {
+                paths
+                    .iter()
+                    .filter(|p| snapshot.is_untracked_directory(p))
                     .count()
             } else {
                 0
@@ -364,16 +369,27 @@ impl DesktopView {
                     name: message,
                 }
             }
-            Kind::Files(snapshot, paths, _) => {
+            Kind::Files(snapshot, paths, other) => {
+                use githalo::staging::FileOperation;
                 let Some(mut operation) = form.command.file_operation() else {
                     return;
                 };
-                if let githalo::staging::FileOperation::Stash { include_staged } = &mut operation {
-                    *include_staged = form.include_staged;
+                let mut paths = paths.clone();
+                if let FileOperation::Stash { include_staged } = &mut operation {
+                    *include_staged = form.include_extra;
+                } else if operation == FileOperation::Delete && *other > 0 {
+                    if form.include_extra {
+                        operation = FileOperation::DeleteIncludingFolders;
+                    } else {
+                        paths.retain(|p| !snapshot.is_untracked_directory(p));
+                        if paths.is_empty() {
+                            return;
+                        }
+                    }
                 }
                 DailyAction::LocalFiles {
                     snapshot: snapshot.clone(),
-                    paths: paths.clone(),
+                    paths,
                     operation,
                     message,
                 }
@@ -411,6 +427,7 @@ impl DesktopView {
                 let info = match form.command {
                     Command::StashSelection => tr!(LOCAL_STASH_INFO),
                     Command::Remove => tr!(LOCAL_REMOVE_INFO),
+                    Command::Delete => tr!(LOCAL_DELETE_INFO),
                     Command::Assume => tr!(LOCAL_ASSUME_INFO),
                     Command::Skip => tr!(LOCAL_SKIP_INFO),
                     _ => tr!(LOCAL_MODE_INFO),
@@ -420,7 +437,9 @@ impl DesktopView {
                     paths.len(),
                     cx.processor(|v, range: std::ops::Range<usize>, _, _| {
                         let Some(Overlay::Dialog(Dialog::Local(LocalForm {
-                            kind: Kind::Files(_, paths, _),
+                            kind: Kind::Files(snapshot, paths, _),
+                            command,
+                            include_extra,
                             ..
                         }))) = &v.overlay
                         else {
@@ -430,10 +449,18 @@ impl DesktopView {
                             .filter_map(|i| paths.get(i).map(|p| (i, p)))
                             .map(|(i, path)| {
                                 let label = path.display().to_string();
+                                let folder = *command == Command::Delete
+                                    && snapshot.is_untracked_directory(path);
                                 div()
                                     .id(("local-file", i))
                                     .h(px(24.))
                                     .truncate()
+                                    .when(folder && !*include_extra, |row| {
+                                        row.line_through().text_color(rgb(theme().subtle))
+                                    })
+                                    .when(folder && *include_extra, |row| {
+                                        row.text_color(rgb(theme().warning))
+                                    })
                                     .tooltip(tooltip(label.clone()))
                                     .child(label)
                             })
@@ -443,36 +470,59 @@ impl DesktopView {
                 .track_scroll(&form.files_scroll)
                 .scroll_keys(&form.files_scroll)
                 .h(px(24. * paths.len().min(10) as f32));
-                body = body.child(info).child(rows);
+                if form.command == Command::Delete {
+                    label = tr!(EDITOR_DELETE);
+                    let count = if form.include_extra {
+                        paths.len()
+                    } else {
+                        paths.len() - *other
+                    };
+                    enabled &= count > 0;
+                    body = body
+                        .child(div().text_color(rgb(theme().warning)).child(info))
+                        .child(tr_format!(LocalDeleteCount, count));
+                } else {
+                    body = body.child(info);
+                }
+                body = body.child(rows);
                 if form.command == Command::StashSelection {
                     body = body.child(form.input.clone());
-                    if *other > 0 {
+                }
+                if *other > 0 {
+                    let (id, option) = if form.command == Command::Delete {
                         body = body.child(
                             div()
-                                .id("stash-other")
-                                .role(Role::CheckBox)
-                                .aria_toggled(if form.include_staged {
-                                    gpui::Toggled::True
-                                } else {
-                                    gpui::Toggled::False
-                                })
-                                .selectable_button_feedback(form.include_staged)
-                                .tab_index(0)
-                                .flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(daily::check_indicator(form.include_staged))
-                                .child(format!("{} ({other})", tr!(LOCAL_STASH_OTHER)))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    if let Some(Overlay::Dialog(Dialog::Local(form))) =
-                                        &mut v.overlay
-                                    {
-                                        form.include_staged = !form.include_staged;
-                                        cx.notify();
-                                    }
-                                })),
+                                .text_color(rgb(theme().error))
+                                .child(tr!(LOCAL_DELETE_FOLDER_WARNING)),
                         );
-                    }
+                        ("delete-folders", tr!(LOCAL_DELETE_FOLDERS))
+                    } else {
+                        ("stash-other", tr!(LOCAL_STASH_OTHER))
+                    };
+                    body = body.child(
+                        div()
+                            .id(id)
+                            .role(Role::CheckBox)
+                            .aria_label(option)
+                            .aria_toggled(if form.include_extra {
+                                gpui::Toggled::True
+                            } else {
+                                gpui::Toggled::False
+                            })
+                            .selectable_button_feedback(form.include_extra)
+                            .tab_index(0)
+                            .flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(daily::check_indicator(form.include_extra))
+                            .child(format!("{option} ({other})"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(Overlay::Dialog(Dialog::Local(form))) = &mut v.overlay {
+                                    form.include_extra = !form.include_extra;
+                                    cx.notify();
+                                }
+                            })),
+                    );
                 }
             }
             Kind::Trace { oid, path, results } => {
@@ -681,6 +731,25 @@ impl DesktopView {
                     .overflow_y_scroll()
                     .child(body),
             )
-            .child(self.review_buttons("confirm-local", label, enabled, Self::confirm_local, cx))
+            .child(if form.command == Command::Delete {
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false)
+                            .min_w(px(96.))
+                            .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
+                    )
+                    .child(
+                        danger_button("confirm-local", label, enabled)
+                            .min_w(px(96.))
+                            .when(enabled, |b| {
+                                b.on_click(cx.listener(|v, _, w, cx| v.confirm_local(w, cx)))
+                            }),
+                    )
+            } else {
+                self.review_buttons("confirm-local", label, enabled, Self::confirm_local, cx)
+            })
     }
 }
