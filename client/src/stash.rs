@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub(crate) mod auto;
+pub use auto::{PendingSave, pending_saves, restore_pending};
 mod content;
 mod graph;
 mod obstructions;

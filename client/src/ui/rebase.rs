@@ -27,6 +27,8 @@ pub(super) struct RebaseDialog {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum InteractiveRowKind {
+    Modify,
+    Split,
     Pick,
     Reword,
     Squash,
@@ -37,6 +39,8 @@ pub(super) enum InteractiveRowKind {
 impl InteractiveRowKind {
     fn label(self) -> &'static str {
         match self {
+            Self::Modify => tr!(TOOLS_MODIFY),
+            Self::Split => tr!(TOOLS_SPLIT),
             Self::Pick => "Pick",
             Self::Reword => "Reword",
             Self::Squash => "Squash",
@@ -47,7 +51,9 @@ impl InteractiveRowKind {
 
     fn colors(self) -> (u32, u32, u32) {
         match self {
-            Self::Pick => (theme().accent_bg, theme().accent_border, theme().link),
+            Self::Modify | Self::Split | Self::Pick => {
+                (theme().accent_bg, theme().accent_border, theme().link)
+            }
             Self::Reword => (theme().success_bg, theme().success_border, theme().success),
             Self::Squash | Self::Fixup => (
                 theme().remote_bg,
@@ -199,7 +205,11 @@ impl DesktopView {
                 theme().success_border,
                 theme().success,
                 tr_format!(RebaseDialogReady, kind_label, step),
-                tr!(REBASE_DIALOG_ALL_CONFLICTS_ARE_RESOLVED_STAGED_READY_CONTINUE),
+                if status.editing() {
+                    tr!(TOOLS_REBASE_PAUSE)
+                } else {
+                    tr!(REBASE_DIALOG_ALL_CONFLICTS_ARE_RESOLVED_STAGED_READY_CONTINUE)
+                },
             )
         };
 
@@ -302,7 +312,11 @@ impl DesktopView {
                                         .child(
                                             command_button(
                                                 "continue-rebase",
-                                                tr!(REBASE_DIALOG_CONTINUE_REBASE),
+                                                if status.incomplete() {
+                                                    tr!(TOOLS_ANYWAY)
+                                                } else {
+                                                    tr!(REBASE_DIALOG_CONTINUE_REBASE)
+                                                },
                                                 !has_conflicts,
                                                 can_continue,
                                             )
@@ -313,6 +327,7 @@ impl DesktopView {
                                                         move |view, _, _, cx| {
                                                             view.dispatch_repo_op(
                                                                 RepoOpAction::ContinueRebase {
+                                                                    allow_incomplete: continue_status.incomplete(),
                                                                     status: continue_status.clone(),
                                                                 },
                                                                 cx,
@@ -441,6 +456,64 @@ impl DesktopView {
                         .text_color(rgb(fg))
                         .child(summary),
                 )
+                .when(status.incomplete(), |col| {
+                    let status = status.clone();
+                    col.child(tr!(TOOLS_INCOMPLETE)).child(
+                        command_button("restore-split", tr!(TOOLS_PUT_INDEX), false, writable)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.dispatch_repo_op(
+                                    RepoOpAction::RestoreSplitIndex(status.clone()),
+                                    cx,
+                                )
+                            })),
+                    )
+                })
+                .when(status.editing(), |col| {
+                    let ready = writable
+                        && conflicts == 0
+                        && self
+                            .draft()
+                            .is_some_and(|f| !f.read(cx).text().trim().is_empty())
+                        && self
+                            .workspace
+                            .daily
+                            .changes
+                            .as_ref()
+                            .is_some_and(|s| !s.staged.is_empty());
+                    col.child(tr!(TOOLS_EDIT_HINT)).child(
+                        div().flex().gap(px(4.)).children(
+                            [tr!(TOOLS_COMMIT), tr!(TOOLS_AMEND)]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, label)| {
+                                    let status = status.clone();
+                                    let ready = ready && (!status.splitting() || i == 0);
+                                    command_button(("edit-commit", i), label, false, ready).when(
+                                        ready,
+                                        |btn| {
+                                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                                if let (Some(draft), Some(snapshot)) = (
+                                                    view.draft(),
+                                                    view.workspace.daily.changes.clone(),
+                                                ) {
+                                                    let message = draft.read(cx).text().to_owned();
+                                                    view.dispatch_repo_op(
+                                                        RepoOpAction::CommitEdit {
+                                                            status: status.clone(),
+                                                            snapshot,
+                                                            message,
+                                                            amend: i == 1,
+                                                        },
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                        },
+                                    )
+                                }),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -449,7 +522,11 @@ impl DesktopView {
                         .child(
                             command_button(
                                 "sidebar-continue-rebase",
-                                tr!(COMMON_CONTINUE),
+                                if status.incomplete() {
+                                    tr!(TOOLS_ANYWAY)
+                                } else {
+                                    tr!(COMMON_CONTINUE)
+                                },
                                 conflicts == 0,
                                 can_continue,
                             )
@@ -459,6 +536,7 @@ impl DesktopView {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
                                     view.dispatch_repo_op(
                                         RepoOpAction::ContinueRebase {
+                                            allow_incomplete: continue_status.incomplete(),
                                             status: continue_status.clone(),
                                         },
                                         cx,
@@ -736,6 +814,35 @@ impl DesktopView {
                         .child(tr!(REBASE_DIALOG_COMMITS_RUN_OLDEST_NEWEST_REORDER_THEM_OR)),
                 )
                 .child(
+                    div().flex().gap(px(4.)).children(
+                        [
+                            (tr!(TOOLS_TOP), SquashMode::Top),
+                            (tr!(TOOLS_NEIGHBORS), SquashMode::Neighbors),
+                            (tr!(TOOLS_BOTTOM), SquashMode::Bottom),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (label, mode))| {
+                            command_button(
+                                ("autosquash", i),
+                                label,
+                                false,
+                                form.rows.iter().all(|r| r.kind == InteractiveRowKind::Pick),
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) =
+                                        &mut view.overlay
+                                    {
+                                        auto_squash(&mut form.rows, mode);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        }),
+                    ),
+                )
+                .child(
                     div()
                         .id("interactive-rebase-rows")
                         .max_h((viewport_height * 0.48).clamp(px(160.), px(400.)))
@@ -746,6 +853,8 @@ impl DesktopView {
                         .children(form.rows.iter().enumerate().map(|(idx, row)| {
                             let (bg, border, fg) = row.kind.colors();
                             let kinds = [
+                                InteractiveRowKind::Modify,
+                                InteractiveRowKind::Split,
                                 InteractiveRowKind::Pick,
                                 InteractiveRowKind::Reword,
                                 InteractiveRowKind::Squash,
@@ -1019,6 +1128,8 @@ impl DesktopView {
             .iter()
             .map(|row| {
                 let action = match row.kind {
+                    InteractiveRowKind::Modify => RebaseTodoAction::Modify,
+                    InteractiveRowKind::Split => RebaseTodoAction::Split,
                     InteractiveRowKind::Pick => RebaseTodoAction::Pick,
                     InteractiveRowKind::Reword => {
                         let msg = row
@@ -1112,4 +1223,91 @@ impl DesktopView {
 
 fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SquashMode {
+    Top,
+    Neighbors,
+    Bottom,
+}
+
+fn auto_squash(rows: &mut Vec<InteractiveRow>, mode: SquashMode) {
+    if rows.iter().any(|r| r.kind != InteractiveRowKind::Pick) {
+        return;
+    }
+    let mut groups = Vec::<Vec<InteractiveRow>>::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    if mode == SquashMode::Bottom {
+        rows.reverse();
+    }
+    for row in rows.drain(..) {
+        let key = row
+            .original_subject
+            .strip_prefix("fixup! ")
+            .unwrap_or(&row.original_subject);
+        let index = positions
+            .get(key)
+            .copied()
+            .filter(|i| mode != SquashMode::Neighbors || *i + 1 == groups.len());
+        if let Some(i) = index {
+            groups[i].push(row);
+        } else {
+            positions.insert(key.to_owned(), groups.len());
+            groups.push(vec![row]);
+        }
+    }
+    if mode == SquashMode::Bottom {
+        groups.reverse();
+    }
+    for mut group in groups {
+        if mode == SquashMode::Bottom {
+            group.reverse();
+        }
+        for (i, mut row) in group.into_iter().enumerate() {
+            if i > 0 {
+                row.kind = InteractiveRowKind::Fixup;
+            }
+            rows.push(row);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn auto_squash_preserves_order_and_explicit_edits() {
+        for (mode, order, fixups) in [
+            (SquashMode::Top, "02134", vec![1, 4]),
+            (SquashMode::Bottom, "10234", vec![2, 4]),
+            (SquashMode::Neighbors, "01234", vec![4]),
+        ] {
+            let mut rows = ["first", "other", "fixup! first", "last", "last"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| InteractiveRow {
+                    oid: i.to_string(),
+                    original_subject: s.into(),
+                    kind: InteractiveRowKind::Pick,
+                    message_input: None,
+                })
+                .collect();
+            auto_squash(&mut rows, mode);
+            assert_eq!(
+                rows.iter().map(|r| r.oid.as_str()).collect::<String>(),
+                order
+            );
+            assert_eq!(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| (r.kind == InteractiveRowKind::Fixup).then_some(i))
+                    .collect::<Vec<_>>(),
+                fixups
+            );
+            rows[0].kind = InteractiveRowKind::Modify;
+            auto_squash(&mut rows, SquashMode::Bottom);
+            assert!(rows[0].kind == InteractiveRowKind::Modify);
+        }
+    }
 }

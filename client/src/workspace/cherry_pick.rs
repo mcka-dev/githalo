@@ -26,6 +26,11 @@ pub enum CherryPickAction {
         preview_id: u64,
         options: CherryPickOptions,
     },
+    StageSelection {
+        preview_id: u64,
+        mainline: Option<usize>,
+        excluded: std::collections::BTreeSet<usize>,
+    },
     ExecuteBatch {
         target: WorktreeTarget,
         oids_oldest_first: Vec<String>,
@@ -125,6 +130,32 @@ impl Workspace {
                         request,
                         cherry_pick::preview(&target, &oid),
                     ))
+                });
+            }
+            CherryPickAction::StageSelection {
+                preview_id,
+                mainline,
+                excluded,
+            } => {
+                let Some(preview) = self
+                    .cherry_pick
+                    .preview
+                    .as_ref()
+                    .filter(|p| {
+                        self.cherry_pick.preview_id == preview_id
+                            && self.current_target().as_ref() == Some(p.worktree())
+                    })
+                    .cloned()
+                else {
+                    self.daily_error(tr!(
+                        WORKSPACE_CHERRY_PICK_PREVIEW_EXPIRED_SELECT_COMMIT_AGAIN
+                    ));
+                    return;
+                };
+                self.cancel_cherry_pick_preview();
+                self.write(preview.worktree().clone(), move || {
+                    cherry_pick::stage_selection(&preview, mainline, &excluded)?;
+                    Ok(Effect::Changed(tr!(TOOLS_STAGED).into()))
                 });
             }
             CherryPickAction::Execute {

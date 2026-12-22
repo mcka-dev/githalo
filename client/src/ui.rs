@@ -85,6 +85,7 @@ mod submodule;
 mod svg_fonts;
 mod text_field;
 mod toolbar;
+mod tools;
 mod updater_ui;
 mod window_menu;
 pub(crate) mod window_placement;

@@ -716,3 +716,89 @@ fn operation_failure(task: &str, output: &Output) -> String {
         tr_format!(CommonTaskDetails, task, details)
     }
 }
+
+/// Stage the complete pick or a literal subset. Never replace a file with its source snapshot.
+pub fn stage_selection(
+    preview: &CherryPickPreview,
+    mainline: Option<usize>,
+    excluded: &BTreeSet<usize>,
+) -> Result<(), String> {
+    let checkout = Checkout::read(&preview.worktree)?;
+    if checkout.identity != preview.identity {
+        return Err(WORKTREE_CHANGED.get().into());
+    }
+    checkout.ensure_idle()?;
+    checkout.verify_head(&preview.head)?;
+    if !checked(
+        checkout.command().args(["status", "--porcelain", "-uno"]),
+        tr!(TOOLS_FAILED),
+    )?
+    .is_empty()
+    {
+        return Err(tr!(TOOLS_CLEAN).into());
+    }
+    if preview.is_merge_commit() != mainline.is_some()
+        || mainline.is_some_and(|n| n == 0 || n > preview.commit.parents.len())
+    {
+        return Err(tr!(TOOLS_INVALID).into());
+    }
+    if excluded.is_empty() {
+        let mut cmd = checkout.write_command();
+        cmd.args(["cherry-pick", "--no-commit"]);
+        if let Some(n) = mainline {
+            cmd.arg("-m").arg(n.to_string());
+        }
+        checked(cmd.arg(&preview.commit.oid), tr!(TOOLS_FAILED))?;
+        return Ok(());
+    }
+    if mainline.is_some()
+        || excluded.len() >= preview.files.len()
+        || excluded.last().is_some_and(|i| *i >= preview.files.len())
+    {
+        return Err(tr!(TOOLS_SELECTION).into());
+    }
+    let mut diff = checkout.command();
+    diff.args([
+        "--literal-pathspecs",
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "-r",
+        "-p",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--binary",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &preview.commit.oid,
+        "--",
+    ]);
+    for (i, file) in preview.files.iter().enumerate() {
+        if !excluded.contains(&i) {
+            if file.status.starts_with('R')
+                && let Some(old) = &file.previous_path
+            {
+                diff.arg(old);
+            }
+            diff.arg(&file.path);
+        }
+    }
+    let patch =
+        tempfile::NamedTempFile::new_in(&checkout.identity.git_dir).map_err(|e| e.to_string())?;
+    diff.stdout(patch.reopen().map_err(|e| e.to_string())?);
+    checked(&mut diff, tr!(TOOLS_FAILED))?;
+    checkout.verify_head(&preview.head)?;
+    checked(
+        checkout
+            .write_command()
+            .args(["apply", "--index", "--3way", "--whitespace=nowarn", "--"])
+            .arg(crate::platform::git_path_for(
+                &preview.worktree.root,
+                patch.path(),
+            )),
+        tr!(TOOLS_FAILED),
+    )?;
+    Ok(())
+}

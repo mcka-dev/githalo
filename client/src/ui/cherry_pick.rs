@@ -19,6 +19,8 @@ use super::operations::{branch_label, review_detail, review_label};
 use super::overlay::{Dialog, Overlay, dialog_heading, menu_item, menu_rule};
 
 pub(super) struct CherryPickDialog {
+    no_commit: bool,
+    excluded: std::collections::BTreeSet<usize>,
     pub(super) target: WorktreeTarget,
     pub(super) oid: String,
     pub(super) append_source: bool,
@@ -86,6 +88,8 @@ impl DesktopView {
         };
         self.open_confirmation(
             Dialog::CherryPick(CherryPickDialog {
+                no_commit: false,
+                excluded: Default::default(),
                 target: target.clone(),
                 oid: oid.clone(),
                 append_source: false,
@@ -137,9 +141,17 @@ impl DesktopView {
         };
         let preview_id = self.workspace.cherry_pick.preview_id;
         self.dispatch_cherry_pick(
-            CherryPickAction::Execute {
-                preview_id,
-                options,
+            if form.no_commit || !form.excluded.is_empty() {
+                CherryPickAction::StageSelection {
+                    preview_id,
+                    mainline: options.mainline,
+                    excluded: form.excluded.clone(),
+                }
+            } else {
+                CherryPickAction::Execute {
+                    preview_id,
+                    options,
+                }
             },
             cx,
         );
@@ -1421,7 +1433,9 @@ impl DesktopView {
         let preview = state.preview.as_ref().filter(|preview| {
             current && preview.worktree() == &form.target && preview.commit().oid == form.oid
         });
-        let ready = preview.is_some() && self.daily_can_write();
+        let ready = preview
+            .is_some_and(|p| form.excluded.is_empty() || form.excluded.len() < p.files().len())
+            && self.daily_can_write();
         let path = githalo::platform::display_path(&form.target.root)
             .display()
             .to_string();
@@ -1636,7 +1650,7 @@ impl DesktopView {
                             .flex()
                             .flex_col()
                             .gap(px(3.))
-                            .children(preview.files().iter().map(|file| {
+                            .children(preview.files().iter().enumerate().map(|(i, file)| {
                                 let color = match file.status.as_bytes().first() {
                                     Some(b'A') => theme().success,
                                     Some(b'D') => theme().error,
@@ -1648,6 +1662,22 @@ impl DesktopView {
                                     |old| format!("{} → {}", old.display(), file.path.display()),
                                 );
                                 div()
+                                    .id(("pick-file", i))
+                                    .when(!preview.is_merge_commit(), |row| {
+                                        row.cursor_pointer()
+                                            .child(check_indicator(!form.excluded.contains(&i)))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if let Some(Overlay::Dialog(Dialog::CherryPick(
+                                                    form,
+                                                ))) = &mut view.overlay
+                                                {
+                                                    if !form.excluded.remove(&i) {
+                                                        form.excluded.insert(i);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
@@ -1675,34 +1705,58 @@ impl DesktopView {
             )
             .child(
                 div()
-                    .id("cherry-pick-append-source")
-                    .role(Role::CheckBox)
-                    .aria_label(tr!(CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_COMMIT_MESSAGE))
-                    .aria_toggled(if form.append_source {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .tab_index(0)
+                    .id("pick-no-commit")
                     .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .rounded(px(4.))
-                    .px(px(4.))
-                    .py(px(3.))
-                    .button_feedback()
-                    .focus_visible(|row| row.bg(rgb(theme().hover)))
-                    .child(check_indicator(form.append_source))
-                    .child(tr!(
-                        CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_COMMIT_MESSAGE_X
-                    ))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(check_indicator(form.no_commit || !form.excluded.is_empty()))
+                    .child(tr!(TOOLS_NO_COMMIT))
                     .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(Overlay::Dialog(Dialog::CherryPick(form))) = &mut view.overlay {
-                            form.append_source = !form.append_source;
+                        if let Some(Overlay::Dialog(Dialog::CherryPick(form))) = &mut view.overlay
+                            && form.excluded.is_empty()
+                        {
+                            form.no_commit = !form.no_commit;
                             cx.notify();
                         }
                     })),
             )
+            .when(!form.excluded.is_empty(), |col| {
+                col.child(tr!(TOOLS_SELECTION))
+            })
+            .when(!form.no_commit && form.excluded.is_empty(), |col| {
+                col.child(
+                    div()
+                        .id("cherry-pick-append-source")
+                        .role(Role::CheckBox)
+                        .aria_label(tr!(CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_COMMIT_MESSAGE))
+                        .aria_toggled(if form.append_source {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .tab_index(0)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .rounded(px(4.))
+                        .px(px(4.))
+                        .py(px(3.))
+                        .button_feedback()
+                        .focus_visible(|row| row.bg(rgb(theme().hover)))
+                        .child(check_indicator(form.append_source))
+                        .child(tr!(
+                            CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_COMMIT_MESSAGE_X
+                        ))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(Overlay::Dialog(Dialog::CherryPick(form))) =
+                                &mut view.overlay
+                            {
+                                form.append_source = !form.append_source;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
     }
 
     pub(super) fn abort_cherry_pick_dialog(

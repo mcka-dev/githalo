@@ -313,6 +313,7 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
 
     use crate::stash::auto::{self, Finish};
     auto::run(
+        "Merge",
         &preview.worktree,
         None,
         || {

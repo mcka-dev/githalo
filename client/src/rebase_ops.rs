@@ -28,6 +28,9 @@ const MSG_DIR_NAME: &str = "githalo-rebase-msgs";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RebaseStatus {
+    editing: bool,
+    split_tree: Option<String>,
+    incomplete: bool,
     worktree: WorktreeTarget,
     identity: WorktreeIdentity,
     head: ChangesHead,
@@ -42,6 +45,15 @@ pub struct RebaseStatus {
 }
 
 impl RebaseStatus {
+    pub fn editing(&self) -> bool {
+        self.editing
+    }
+    pub fn splitting(&self) -> bool {
+        self.split_tree.is_some()
+    }
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
+    }
     pub fn worktree(&self) -> &WorktreeTarget {
         &self.worktree
     }
@@ -150,6 +162,8 @@ impl InteractiveRebasePreview {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RebaseTodoAction {
+    Modify,
+    Split,
     Pick,
     Reword(String),
     Fixup,
@@ -160,6 +174,8 @@ pub enum RebaseTodoAction {
 impl RebaseTodoAction {
     pub fn short_label(&self) -> &'static str {
         match self {
+            Self::Modify => "Modify",
+            Self::Split => "Split",
             Self::Pick => "Pick",
             Self::Reword(_) => "Reword",
             Self::Fixup => "Fixup",
@@ -223,7 +239,36 @@ pub fn read_state(target: &WorktreeTarget) -> Result<Option<RebaseStatus>, Strin
     };
     let interactive = dir.join("interactive").exists();
     let conflicts = checkout.unmerged_paths()?;
+    let editing = interactive
+        && read_trimmed(&dir.join("done"))
+            .and_then(|done| done.lines().last().map(|line| line.starts_with("edit ")))
+            .unwrap_or(false);
+    let split_tree = stopped_oid
+        .as_deref()
+        .filter(|_| editing)
+        .and_then(|oid| {
+            read_trimmed(
+                &checkout
+                    .identity
+                    .git_dir
+                    .join(MSG_DIR_NAME)
+                    .join(format!("split-{oid}")),
+            )
+        })
+        .filter(|tree| is_oid(tree.as_bytes()));
+    let incomplete = if let Some(tree) = &split_tree {
+        let current = checked(
+            checkout.command().args(["rev-parse", "HEAD^{tree}"]),
+            tr!(TOOLS_FAILED),
+        )?;
+        line_content(&current)? != tree.as_bytes()
+    } else {
+        false
+    };
     Ok(Some(RebaseStatus {
+        editing,
+        split_tree,
+        incomplete,
         worktree: target.clone(),
         identity: checkout.identity,
         head,
@@ -412,7 +457,12 @@ pub fn execute_interactive(
             return Err(tr!(REBASE_PLAN_CONTAINS_DUPLICATE_COMMITS).into());
         }
         match &item.action {
-            RebaseTodoAction::Pick => has_prior_commit = true,
+            RebaseTodoAction::Split if preview.base_oid.is_none() && !has_prior_commit => {
+                return Err(tr!(TOOLS_ROOT).into());
+            }
+            RebaseTodoAction::Modify | RebaseTodoAction::Split | RebaseTodoAction::Pick => {
+                has_prior_commit = true
+            }
             RebaseTodoAction::Reword(msg) => {
                 if msg.trim().is_empty() || msg.contains('\0') {
                     return Err(tr!(REBASE_ENTER_VALID_COMMIT_MESSAGE_REWORD).into());
@@ -450,6 +500,13 @@ pub fn execute_interactive(
     let mut needs_custom_editor = false;
     for item in items {
         match &item.action {
+            RebaseTodoAction::Modify | RebaseTodoAction::Split => {
+                if matches!(item.action, RebaseTodoAction::Split) {
+                    fs::write(msg_dir.join(format!("split-{}", item.oid)), b"")
+                        .map_err(|e| e.to_string())?;
+                }
+                todo.push_str(&format!("edit {}\n", item.oid));
+            }
             RebaseTodoAction::Pick => {
                 todo.push_str(&format!("pick {}\n", item.oid));
             }
@@ -553,6 +610,41 @@ pub fn mark_resolved(status: &RebaseStatus, path: &Path) -> Result<(), String> {
 
 /// Continue an in-progress rebase after conflicts are resolved and staged.
 pub fn continue_rebase(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
+    continue_edit(status, false)
+}
+
+pub fn restore_split_index(status: &RebaseStatus) -> Result<(), String> {
+    let checkout = Checkout::read(status.worktree())?;
+    verify_status(&checkout, status)?;
+    let tree = status.split_tree.as_ref().ok_or(STALE_REBASE.get())?;
+    if !status.incomplete
+        || read_state(status.worktree())?.as_ref() != Some(status)
+        || !checked(
+            checkout
+                .command()
+                .args(["diff", "--cached", "--name-only", "--"]),
+            tr!(TOOLS_FAILED),
+        )?
+        .is_empty()
+    {
+        return Err(STALE_REBASE.get().into());
+    }
+    checked(
+        checkout
+            .write_command()
+            .args(["restore", "--staged", "--source", tree, "--", "."]),
+        tr!(TOOLS_FAILED),
+    )?;
+    Ok(())
+}
+
+pub fn continue_edit(
+    status: &RebaseStatus,
+    allow_incomplete: bool,
+) -> Result<RebaseOutcome, String> {
+    if status.incomplete && !allow_incomplete {
+        return Err(tr!(TOOLS_INCOMPLETE).into());
+    }
     let checkout = Checkout::read(&status.worktree)?;
     verify_status(&checkout, status)?;
     let conflicts = checkout.unmerged_paths()?;
@@ -616,6 +708,7 @@ fn start_rebase(
 ) -> Result<RebaseOutcome, String> {
     use crate::stash::auto::{self, Finish};
     auto::run(
+        "Rebase",
         &checkout.worktree,
         branch,
         || {
@@ -638,7 +731,40 @@ fn finish_rebase_command(
     output: Output,
     task: &str,
 ) -> Result<RebaseOutcome, String> {
-    if let Some(status) = read_state(target)? {
+    if let Some(mut status) = read_state(target)? {
+        if output.status.success()
+            && status.conflicts.is_empty()
+            && let Some(oid) = status.stopped_oid()
+            && checkout
+                .identity
+                .git_dir
+                .join(MSG_DIR_NAME)
+                .join(format!("split-{oid}"))
+                .is_file()
+            && status.editing
+        {
+            checkout.verify_head(&status.head)?;
+            let tree = checked(
+                checkout.command().args(["rev-parse", "HEAD^{tree}"]),
+                tr!(TOOLS_FAILED),
+            )?;
+            fs::write(
+                checkout
+                    .identity
+                    .git_dir
+                    .join(MSG_DIR_NAME)
+                    .join(format!("split-{oid}")),
+                tree,
+            )
+            .map_err(|e| e.to_string())?;
+            checked(
+                checkout
+                    .write_command()
+                    .args(["reset", "--mixed", "HEAD^", "--"]),
+                tr!(TOOLS_FAILED),
+            )?;
+            status = read_state(target)?.ok_or(STALE_REBASE.get())?;
+        }
         return Ok(RebaseOutcome::Stopped {
             status: Box::new(status),
             details: command_details(&output),
@@ -1026,4 +1152,42 @@ fn operation_failure(task: &str, output: &Output) -> String {
     } else {
         tr_format!(CommonTaskDetails, task, details)
     }
+}
+
+/// The ordinary commit path intentionally rejects rebase state. Accept only a reviewed edit stop.
+pub fn commit_edit(
+    status: &RebaseStatus,
+    snapshot: &crate::staging::ChangesSnapshot,
+    message: &str,
+    amend: bool,
+) -> Result<(), String> {
+    let checkout = Checkout::read(&status.worktree)?;
+    verify_status(&checkout, status)?;
+    if !status.editing
+        || !status.conflicts.is_empty()
+        || read_state(status.worktree())?.as_ref() != Some(status)
+        || snapshot.staged.is_empty()
+        || &crate::staging::changes(status.worktree())? != snapshot
+        || message.trim().is_empty()
+        || message.contains('\0')
+    {
+        return Err(STALE_REBASE.get().into());
+    }
+    let mut cmd = checkout.write_command();
+    cmd.arg("commit");
+    if amend {
+        if status.stopped_oid().is_none_or(|oid| {
+            checkout
+                .identity
+                .git_dir
+                .join(MSG_DIR_NAME)
+                .join(format!("split-{oid}"))
+                .exists()
+        }) {
+            return Err(STALE_REBASE.get().into());
+        }
+        cmd.arg("--amend");
+    }
+    git::checked_with_input(cmd.args(["-F", "-"]), message.as_bytes(), tr!(TOOLS_FAILED))?;
+    Ok(())
 }

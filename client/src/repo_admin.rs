@@ -159,15 +159,45 @@ pub fn clone_repository_with_proxy(
     branch: Option<&str>,
     proxy_override: Option<&EffectiveProxyPolicy>,
 ) -> Result<PathBuf, String> {
-    clone_repository_with_options(url, destination, branch, proxy_override, false)
+    clone_repository_with_options(
+        url,
+        destination,
+        branch,
+        proxy_override,
+        false,
+        CloneLimits::default(),
+    )
 }
 
-pub(crate) fn clone_repository_with_options(
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CloneLimits {
+    pub depth: Option<std::num::NonZeroU32>,
+    pub blob_mib: Option<std::num::NonZeroU32>,
+    pub single_branch: bool,
+}
+
+impl CloneLimits {
+    pub fn parse(depth: &str, limit: &str, single_branch: bool) -> Result<Self, String> {
+        let number = |s: &str| {
+            (!s.trim().is_empty())
+                .then(|| s.trim().parse().map_err(|_| tr!(TOOLS_NUMBER).to_owned()))
+                .transpose()
+        };
+        Ok(Self {
+            depth: number(depth)?,
+            blob_mib: number(limit)?,
+            single_branch,
+        })
+    }
+}
+
+pub fn clone_repository_with_options(
     url: &str,
     destination: &Path,
     branch: Option<&str>,
     proxy_override: Option<&EffectiveProxyPolicy>,
     include_submodules: bool,
+    limits: CloneLimits,
 ) -> Result<PathBuf, String> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') {
@@ -210,6 +240,21 @@ pub(crate) fn clone_repository_with_options(
     };
     apply_proxy_policy_to_git_command(&mut cmd, policy, origin.as_deref());
     cmd.args(["clone", "--quiet"]);
+    if limits.single_branch {
+        cmd.args(["--single-branch", "--no-tags"]);
+    }
+    if limits.depth.is_some() || limits.blob_mib.is_some() {
+        cmd.arg("--no-local").env("LC_ALL", "C");
+        if !limits.single_branch {
+            cmd.arg("--no-single-branch");
+        }
+    }
+    if let Some(depth) = limits.depth {
+        cmd.arg(format!("--depth={depth}"));
+    }
+    if let Some(limit) = limits.blob_mib {
+        cmd.arg(format!("--filter=blob:limit={limit}m"));
+    }
     if let Some(name) = &origin {
         // Git may load destination-specific includes after initializing .git.
         // Bind the transport to the same remote whose proxy we set at runtime.
@@ -233,6 +278,11 @@ pub(crate) fn clone_repository_with_options(
                 &output,
             )),
         ));
+    }
+    if limits.blob_mib.is_some()
+        && String::from_utf8_lossy(&output.stderr).contains("filtering not recognized by server")
+    {
+        return Err(tr!(TOOLS_FILTER).into());
     }
     let root = git::discover(destination)?;
     if let Some(origin) = &origin {
@@ -882,6 +932,7 @@ pub fn execute_worktree_sync(
     }
     use crate::stash::auto::{self, Finish};
     auto::run(
+        "Worktree sync",
         &preview.worktree,
         None,
         || {

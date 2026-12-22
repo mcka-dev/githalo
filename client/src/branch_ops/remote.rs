@@ -920,6 +920,7 @@ fn integrate_pull(
     }
     use crate::stash::auto::{self, Finish};
     auto::run(
+        "Pull",
         preview.worktree(),
         None,
         || {

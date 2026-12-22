@@ -1026,3 +1026,94 @@ fn last_entry_removal_obeys_reference_transaction_hooks() {
     assert_eq!(f.stack(), [oid]);
     assert!(!f.target.root.join(".git/refs/stash.lock").exists());
 }
+
+#[test]
+fn pending_auto_stash_survives_abort_and_renumbering_and_is_branch_bound() {
+    use githalo::{
+        merge_ops,
+        stash::{pending_saves, restore_pending},
+    };
+    let f = Fixture::new();
+    for branch in ["next", "base"] {
+        if branch == "next" {
+            f.git(&["switch", "-c", branch]);
+        } else {
+            f.git(&["switch", branch]);
+        }
+        f.write("same", branch);
+        f.git(&["add", "same"]);
+        f.git(&["commit", "-m", branch]);
+    }
+    f.git(&["config", "githalo.autostash", "true"]);
+    f.write("local", "index");
+    f.git(&["add", "local"]);
+    f.write("local", "work");
+    let p = merge_ops::preview(&f.target, OsStr::new("refs/heads/next")).unwrap();
+    assert!(matches!(
+        merge_ops::execute(&p, merge_ops::MergeMode::Default).unwrap(),
+        merge_ops::MergeOutcome::Stopped { .. }
+    ));
+    let oid = f.stack()[0].clone();
+    assert!(restore_pending(&f.target, &oid).is_err());
+    f.git(&["merge", "--abort"]);
+    f.git(&["switch", "next"]);
+    assert!(pending_saves(&f.target).unwrap().is_empty());
+    assert!(restore_pending(&f.target, &oid).is_err());
+    f.git(&["switch", "base"]);
+    f.write("same", "another");
+    let newer = f.save("later");
+    assert_eq!(pending_saves(&f.target).unwrap()[0].oid, oid);
+    restore_pending(&f.target, &oid).unwrap();
+    assert_eq!(f.stack(), [newer]);
+    assert_eq!(f.read("local"), b"work");
+    assert_eq!(f.git(&["show", ":local"]), "index");
+    assert!(restore_pending(&f.target, &oid).is_err());
+}
+
+#[test]
+fn pending_auto_stash_restores_after_rebase_continue_and_preserves_a_failed_pop() {
+    use githalo::{
+        rebase_ops,
+        stash::{pending_saves, restore_pending},
+    };
+    let f = Fixture::new();
+    f.git(&["switch", "-c", "next"]);
+    f.write("same", "upstream");
+    f.git(&["add", "same"]);
+    f.git(&["commit", "-m", "next"]);
+    f.git(&["switch", "base"]);
+    f.write("same", "ours");
+    f.git(&["add", "same"]);
+    f.git(&["commit", "-m", "base"]);
+    f.git(&["config", "githalo.autostash", "true"]);
+    f.git(&["config", "githalo.autostashuntracked", "true"]);
+    f.write("pending.txt", "local");
+    let preview = rebase_ops::preview_rebase(&f.target, OsStr::new("refs/heads/next")).unwrap();
+    let rebase_ops::RebaseOutcome::Stopped { .. } =
+        rebase_ops::execute_rebase(&preview, false).unwrap()
+    else {
+        panic!("expected conflict")
+    };
+    f.write("same", "resolved");
+    f.git(&["add", "same"]);
+    let status = rebase_ops::read_state(&f.target).unwrap().unwrap();
+    assert!(matches!(
+        rebase_ops::continue_rebase(&status).unwrap(),
+        rebase_ops::RebaseOutcome::Completed { .. }
+    ));
+    let saved = pending_saves(&f.target).unwrap().pop().unwrap();
+    assert_eq!(saved.operation, "Rebase");
+    f.write("pending.txt", "collision");
+    assert!(restore_pending(&f.target, &saved.oid).is_err());
+    assert_eq!(f.stack(), [saved.oid.clone()]);
+    assert_eq!(f.read("pending.txt"), b"collision");
+    fs::rename(
+        f.target.root.join("pending.txt"),
+        f.target.root.join("aside.txt"),
+    )
+    .unwrap();
+    restore_pending(&f.target, &saved.oid).unwrap();
+    assert_eq!(f.read("pending.txt"), b"local");
+    assert_eq!(f.read("same"), b"resolved");
+    assert!(pending_saves(&f.target).unwrap().is_empty());
+}

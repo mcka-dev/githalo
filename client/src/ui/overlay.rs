@@ -268,6 +268,7 @@ pub(super) enum Dialog {
     Shelve(ShelveForm),
     Unshelve(UnshelveDialog),
     DeleteShelf(DeleteShelfDialog),
+    Tools(Box<super::tools::Form>),
     CloneRepo(CloneRepoForm),
     RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
@@ -1311,7 +1312,8 @@ impl DesktopView {
         if matches!(
             previous,
             Some(Overlay::Dialog(
-                Dialog::UndoCommit(_)
+                Dialog::Tools(_)
+                    | Dialog::UndoCommit(_)
                     | Dialog::Reset(_)
                     | Dialog::Revert(_)
                     | Dialog::Merge(_)
@@ -3628,6 +3630,13 @@ impl DesktopView {
                     .w(px(440.))
                     .overflow_y_scroll()
                     .child(self.repository_note_dialog(form, cx));
+            }
+            Dialog::Tools(form) => {
+                container = container
+                    .aria_label(tr!(TOOLS_TITLE))
+                    .w(px(760.))
+                    .overflow_y_scroll()
+                    .child(self.tools_dialog(form, viewport_height, cx));
             }
             Dialog::CloneRepo(form) => {
                 container = container

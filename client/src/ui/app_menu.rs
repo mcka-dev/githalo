@@ -99,6 +99,7 @@ actions!(
         // Git menu
         TriggerFetch,
         MenuNewBranch,
+        MenuTools,
         MenuManageRemotes,
         MenuConfigureProxy,
         MenuManageWorktrees,
@@ -353,6 +354,7 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         MenuItem::action(reveal_label, RevealActiveRepo),
         command(Command::Refresh),
         command(Command::RepoSettings),
+        MenuItem::action(tr!(TOOLS_TITLE), MenuTools),
         MenuItem::separator(),
         MenuItem::action(tr!(COMMON_SAVE), SaveFile),
         MenuItem::action(tr!(MENU_RELOAD_ALL_DISK), ReloadFromDisk),
@@ -403,8 +405,11 @@ fn build_menus(state: AppMenuState) -> Vec<Menu> {
         MenuItem::action(tr!(MENU_FIND_ACTION_ACTION), OpenCommandPalette),
         MenuItem::separator(),
         MenuItem::action(tr!(MENU_SIDEBAR), ToggleSidebar).checked(state.sidebar_visible),
-        MenuItem::action(tr!(SETTINGS_SIDEBAR_BRANCHES_TAGS_DRAWER), ToggleBranchesDrawer)
-            .checked(state.branches_drawer_visible),
+        MenuItem::action(
+            tr!(SETTINGS_SIDEBAR_BRANCHES_TAGS_DRAWER),
+            ToggleBranchesDrawer,
+        )
+        .checked(state.branches_drawer_visible),
         MenuItem::action(tr!(MENU_STANDALONE_BRANCHES_COLUMN), ToggleBranches)
             .checked(state.show_branches_panel),
         MenuItem::action(tr!(MENU_COMMIT_DETAILS), ToggleCommitDetails)
@@ -631,6 +636,7 @@ fn git_requirement(action: &dyn gpui::Action) -> GitRequirement {
     if a.is::<MenuNewBranch>()
         || a.is::<MenuCreateTag>()
         || a.is::<MenuManageTags>()
+        || a.is::<MenuTools>()
         || a.is::<MenuManageRemotes>()
         || a.is::<Lfs>()
         || a.is::<Submodule>()
@@ -1103,6 +1109,11 @@ impl DesktopView {
                 view.open_submodule(action.0, None, window, cx);
             }
         }))
+        .on_action(cx.listener(|view, action: &MenuTools, window, cx| {
+            if view.git_menu_action_enabled(action) && view.overlay.is_none() {
+                view.open_tools(window, cx);
+            }
+        }))
         .on_action(cx.listener(|view, action: &MenuManageRemotes, window, cx| {
             if !view.git_menu_action_enabled(action) {
                 return;
@@ -1290,6 +1301,7 @@ mod tests {
             &MenuNewBranch as &dyn gpui::Action,
             &MenuCreateTag,
             &MenuManageTags,
+            &MenuTools,
             &MenuManageRemotes,
             &MenuManageWorktrees,
             &MenuOpenStash,

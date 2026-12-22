@@ -139,6 +139,9 @@ pub(super) enum CloneProxyMode {
 }
 
 pub(super) struct CloneRepoForm {
+    depth: Entity<TextField>,
+    limit: Entity<TextField>,
+    single: bool,
     pub(super) group: Option<GroupId>,
     pub(super) url_input: Entity<TextField>,
     pub(super) dest_input: Entity<TextField>,
@@ -608,6 +611,9 @@ impl DesktopView {
         .detach();
         self.open_confirmation(
             Dialog::CloneRepo(CloneRepoForm {
+                depth: cx.new(|cx| TextField::new(msg::TOOLS_DEPTH, String::new(), false, cx)),
+                limit: cx.new(|cx| TextField::new(msg::TOOLS_LIMIT, String::new(), false, cx)),
+                single: false,
                 group,
                 url_input: url_input.clone(),
                 dest_input,
@@ -955,6 +961,24 @@ impl DesktopView {
                     .child(tr!(COMMON_BRANCH_NAME)),
             )
             .child(form.branch_input.clone())
+            .child(form.depth.clone())
+            .child(form.limit.clone())
+            .child(
+                div()
+                    .id("clone-single")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(checkbox_mark(form.single))
+                    .child(tr!(TOOLS_SINGLE))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut view.overlay {
+                            form.single = !form.single;
+                            cx.notify();
+                        }
+                    })),
+            )
             .child(
                 div()
                     .id("clone-submodules")
@@ -1182,7 +1206,20 @@ impl DesktopView {
                 }
             }
         };
+        let limits = match githalo::repo_admin::CloneLimits::parse(
+            form.depth.read(cx).text(),
+            form.limit.read(cx).text(),
+            form.single,
+        ) {
+            Ok(limits) => limits,
+            Err(err) => {
+                form.error = Some(err.into());
+                cx.notify();
+                return;
+            }
+        };
         let action = RepoOpAction::CloneRepository {
+            limits,
             include_submodules: form.include_submodules,
             url,
             destination: PathBuf::from(dest),

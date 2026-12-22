@@ -35,6 +35,16 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub enum RepoOpAction {
+    LoadTools(WorktreeTarget, crate::workflows::Page),
+    DiscoverBranches(u64, String),
+    RunTool(u64, crate::workflows::Operation),
+    Review(WorktreeTarget, crate::reviews::Review),
+    CommitEdit {
+        status: Arc<RebaseStatus>,
+        snapshot: Arc<crate::staging::ChangesSnapshot>,
+        message: String,
+        amend: bool,
+    },
     ReloadStates,
     CancelPreview,
     PrepareUndo {
@@ -201,7 +211,9 @@ pub enum RepoOpAction {
         status: Arc<RebaseStatus>,
         path: PathBuf,
     },
+    RestoreSplitIndex(Arc<RebaseStatus>),
     ContinueRebase {
+        allow_incomplete: bool,
         status: Arc<RebaseStatus>,
     },
     SkipRebase {
@@ -211,6 +223,7 @@ pub enum RepoOpAction {
         status: Arc<RebaseStatus>,
     },
     CloneRepository {
+        limits: crate::repo_admin::CloneLimits,
         include_submodules: bool,
         url: String,
         destination: PathBuf,
@@ -402,6 +415,8 @@ impl CompareRevisionsData {
 
 #[derive(Clone, Debug)]
 pub enum RepoOpPreview {
+    Tools(Arc<crate::workflows::Preview>),
+    Review(WorktreeTarget, crate::reviews::Review, String),
     Undo(Arc<history_ops::UndoCommitPreview>),
     Reset(Arc<ResetPreview>),
     Revert(Arc<RevertPreview>),
@@ -790,6 +805,61 @@ impl Workspace {
     pub(super) fn dispatch_repo_op(&mut self, action: RepoOpAction) {
         match action {
             RepoOpAction::ReloadStates => self.load_repo_op_states(),
+            RepoOpAction::LoadTools(target, page) => {
+                if self.check_prepare_target(&target) {
+                    self.start_repo_op_preview(move || {
+                        Ok(RepoOpPreview::Tools(Arc::new(
+                            crate::workflows::Preview::load(target, page)?,
+                        )))
+                    });
+                }
+            }
+            RepoOpAction::DiscoverBranches(serial, remote) => {
+                let Some(RepoOpPreview::Tools(data)) = self.repo_ops.preview.clone() else {
+                    return;
+                };
+                if serial == self.repo_ops.preview_id && self.check_prepare_target(&data.target) {
+                    self.start_repo_op_preview(move || {
+                        Ok(RepoOpPreview::Tools(Arc::new(
+                            data.discover_branches(&remote)?,
+                        )))
+                    });
+                }
+            }
+            RepoOpAction::Review(target, review) => {
+                if self.check_prepare_target(&target) && !self.repo_ops.preparing {
+                    self.start_repo_op_preview(move || {
+                        let text = review.run()?;
+                        Ok(RepoOpPreview::Review(target, review, text))
+                    });
+                }
+            }
+            RepoOpAction::RunTool(id, op) => {
+                let Some(RepoOpPreview::Tools(state)) = self.repo_ops.preview.clone() else {
+                    return;
+                };
+                if id != self.repo_ops.preview_id || !self.check_prepare_target(&state.target) {
+                    return;
+                }
+                self.cancel_repo_op_preview();
+                self.write(state.target.clone(), move || {
+                    state.execute(op).map(Effect::Changed)
+                });
+            }
+            RepoOpAction::CommitEdit {
+                status,
+                snapshot,
+                message,
+                amend,
+            } => {
+                if !self.current_rebase_status(&status) {
+                    return;
+                }
+                self.write(status.worktree().clone(), move || {
+                    rebase_ops::commit_edit(&status, &snapshot, &message, amend)?;
+                    Ok(Effect::Changed(tr!(TOOLS_DONE).into()))
+                });
+            }
             RepoOpAction::CancelPreview => self.cancel_repo_op_preview(),
             RepoOpAction::PrepareUndo {
                 target,
@@ -1560,14 +1630,26 @@ impl Workspace {
                     )))
                 });
             }
-            RepoOpAction::ContinueRebase { status } => {
+            RepoOpAction::RestoreSplitIndex(status) => {
+                if !self.current_rebase_status(&status) {
+                    return;
+                }
+                self.write(status.worktree().clone(), move || {
+                    rebase_ops::restore_split_index(&status)?;
+                    Ok(Effect::IndexChanged(tr!(TOOLS_STAGED).into()))
+                });
+            }
+            RepoOpAction::ContinueRebase {
+                status,
+                allow_incomplete,
+            } => {
                 if self.repo_ops.loading || !self.current_rebase_status(&status) {
                     self.daily_error(tr!(OPERATION_REBASE_STATE_CHANGED_REFRESH_TRY_AGAIN));
                     return;
                 }
                 let target = status.worktree().clone();
                 self.write(target, move || {
-                    match rebase_ops::continue_rebase(&status)? {
+                    match rebase_ops::continue_edit(&status, allow_incomplete)? {
                         RebaseOutcome::Completed { new_head_oid } => {
                             Ok(Effect::Changed(tr_format!(
                                 OperationRebaseCompleteHeadNow,
@@ -1618,6 +1700,7 @@ impl Workspace {
                 });
             }
             RepoOpAction::CloneRepository {
+                limits,
                 include_submodules,
                 url,
                 destination,
@@ -1658,6 +1741,7 @@ impl Workspace {
                         branch.as_deref(),
                         effective_policy.as_ref(),
                         include_submodules,
+                        limits,
                     )
                     .map(|root| {
                         let msg = tr_format!(

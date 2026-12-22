@@ -282,3 +282,231 @@ fn interactive_rebase_skip_after_conflict_does_not_overwrite_previous_commit() {
     assert!(!root.join("b.txt").exists());
     assert_eq!(rebase_ops::read_state(&target).unwrap(), None);
 }
+
+#[test]
+fn edit_and_split_stop_allow_staged_parts_and_continue_after_reload() {
+    for split in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, root) = init_repo(&dir, "edit");
+        commit_file(&root, "zero", "0", "base");
+        fs::write(root.join("a"), "A").unwrap();
+        git(&root, &["add", "a"]);
+        let first = commit_file(&root, "b", "B", "pair");
+        let last = commit_file(&root, "end", "E", "end");
+        let original = git(&root, &["rev-parse", "HEAD^{tree}"]);
+        let preview = rebase_ops::preview_interactive(&target, &first).unwrap();
+        let plan = [
+            RebaseTodoItem {
+                oid: first,
+                action: if split {
+                    RebaseTodoAction::Split
+                } else {
+                    RebaseTodoAction::Modify
+                },
+            },
+            RebaseTodoItem {
+                oid: last,
+                action: RebaseTodoAction::Pick,
+            },
+        ];
+        let result = rebase_ops::execute_interactive(&preview, &plan, false).unwrap();
+        assert!(
+            matches!(result, RebaseOutcome::Stopped { .. }),
+            "{result:?}"
+        );
+        if !split {
+            fs::write(root.join("a"), "modified").unwrap();
+        } else {
+            let status = rebase_ops::read_state(&target).unwrap().unwrap();
+            assert!(status.incomplete());
+            assert!(rebase_ops::continue_rebase(&status).is_err());
+            rebase_ops::restore_split_index(&status).unwrap();
+            assert_eq!(
+                git(&root, &["write-tree"]),
+                git(&root, &["rev-parse", "main~1^{tree}"])
+            );
+            assert!(rebase_ops::restore_split_index(&status).is_err());
+            git(&root, &["restore", "--staged", "--", "a", "b"]);
+        }
+        for file in if split { vec!["a", "b"] } else { vec!["a"] } {
+            git(&root, &["add", file]);
+            let state = rebase_ops::read_state(&target).unwrap().unwrap();
+            let snapshot = githalo::staging::changes(&target).unwrap();
+            assert!(state.editing());
+            rebase_ops::commit_edit(&state, &snapshot, file, !split).unwrap();
+            assert!(rebase_ops::commit_edit(&state, &snapshot, file, !split).is_err());
+        }
+        let status = rebase_ops::read_state(&target).unwrap().unwrap();
+        assert!(matches!(
+            rebase_ops::continue_rebase(&status).unwrap(),
+            RebaseOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            git(&root, &["rev-list", "--count", "HEAD"]),
+            if split { "4" } else { "3" }
+        );
+        assert_eq!(git(&root, &["rev-parse", "HEAD^{tree}"]) == original, split);
+    }
+}
+
+#[test]
+fn recovery_branch_and_bisect_keep_original_head() {
+    use githalo::workflows::{Operation, Page, Preview};
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "history");
+    let commits = (0..7)
+        .map(|i| commit_file(&root, "a", &i.to_string(), &format!("c{i}")))
+        .collect::<Vec<_>>();
+    let load = |page| Preview::load(target.clone(), page).unwrap();
+    let recovery = load(Page::Recovery);
+    recovery
+        .execute(Operation::Recover {
+            oid: commits[1].clone(),
+            branch: "rescue".into(),
+        })
+        .unwrap();
+    assert_eq!(git(&root, &["rev-parse", "rescue"]), commits[1]);
+    assert!(
+        recovery
+            .execute(Operation::Recover {
+                oid: commits[2].clone(),
+                branch: "rescue".into()
+            })
+            .is_err()
+    );
+    let start = load(Page::Bisect);
+    start.execute(Operation::Start(commits[0].clone())).unwrap();
+    assert!(start.execute(Operation::Good).is_err());
+    for _ in 0..6 {
+        let p = load(Page::Bisect);
+        assert!(p.active);
+        if let Some(found) = &p.found {
+            assert!(found.starts_with(&commits[4]), "{found}");
+            p.execute(Operation::Reset).unwrap();
+            assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+            assert_eq!(git(&root, &["rev-parse", "HEAD"]), commits[6]);
+            return;
+        }
+        let index = commits.iter().position(|c| *c == p.head).unwrap();
+        p.execute(if index >= 4 {
+            Operation::Bad
+        } else {
+            Operation::Good
+        })
+        .unwrap();
+    }
+    panic!("bisect did not finish")
+}
+
+#[test]
+fn staged_pick_honors_literal_names_and_preserves_unselected_files() {
+    use githalo::cherry_pick;
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "subset");
+    let base = commit_file(&root, "base", "base", "base");
+    git(&root, &["switch", "-c", "source"]);
+    fs::write(root.join("[a]"), [0, 255, 1]).unwrap();
+    git(&root, &["--literal-pathspecs", "add", "[a]"]);
+    let oid = commit_file(&root, "a", "other", "add");
+    git(&root, &["switch", "main"]);
+    let p = cherry_pick::preview(&target, &oid).unwrap();
+    let excluded = p
+        .files()
+        .iter()
+        .position(|f| f.path == Path::new("a"))
+        .unwrap();
+    assert!(cherry_pick::stage_selection(&p, None, &[0, 1].into()).is_err());
+    cherry_pick::stage_selection(&p, None, &[excluded].into()).unwrap();
+    assert_eq!(fs::read(root.join("[a]")).unwrap(), [0, 255, 1]);
+    assert!(!root.join("a").exists());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert!(cherry_pick::stage_selection(&p, None, &Default::default()).is_err());
+    git(
+        &root,
+        &["restore", "--source=HEAD", "--staged", "--worktree", "."],
+    );
+    cherry_pick::stage_selection(&p, None, &Default::default()).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        git(&root, &["write-tree"]),
+        git(&root, &["rev-parse", "source^{tree}"])
+    );
+}
+
+#[test]
+fn limited_clone_fetch_more_then_unshallow() {
+    use githalo::{
+        repo_admin::{CloneLimits, clone_repository_with_options},
+        workflows::{Depth, Operation, Page, Preview},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (_, source) = init_repo(&dir, "origin");
+    git(&source, &["config", "uploadpack.allowFilter", "true"]);
+    for i in 0..5 {
+        commit_file(&source, "a", &i.to_string(), "change");
+    }
+    git(&source, &["branch", "extra"]);
+    let dest = dir.path().join("copy");
+    assert!(CloneLimits::parse("0", "", false).is_err());
+    assert!(CloneLimits::parse("", "-2", false).is_err());
+    let root = clone_repository_with_options(
+        source.to_str().unwrap(),
+        &dest,
+        Some("main"),
+        None,
+        false,
+        CloneLimits::parse("1", "1", true).unwrap(),
+    )
+    .unwrap();
+    let target = WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: root.clone(),
+        path_revision: 1,
+    };
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]), "1");
+    assert!(git(&root, &["config", "remote.origin.partialclonefilter"]).starts_with("blob:limit="));
+    let state = Preview::load(target, Page::Fetch).unwrap();
+    assert!(state.discover_branches("--help").is_err());
+    assert_eq!(
+        state
+            .discover_branches("origin")
+            .unwrap()
+            .available
+            .unwrap()
+            .1,
+        ["extra"]
+    );
+    let fetch = |branches: Vec<String>, depth| {
+        state.execute(Operation::Fetch {
+            remote: "origin".into(),
+            branches,
+            depth,
+        })
+    };
+    assert!(fetch(vec!["--all".into()], Depth::Configured).is_err());
+    fetch(vec![], Depth::Deepen(1.try_into().unwrap())).unwrap();
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]), "2");
+    fetch(vec![], Depth::Set(3.try_into().unwrap())).unwrap();
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]), "3");
+    fetch(vec!["extra".into(), "extra".into()], Depth::Configured).unwrap();
+    assert!(
+        state
+            .discover_branches("origin")
+            .unwrap()
+            .available
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert_eq!(
+        git(&root, &["rev-parse", "origin/extra"]),
+        git(&source, &["rev-parse", "extra"])
+    );
+    assert!(git(&root, &["config", "--get-all", "remote.origin.fetch"]).contains("extra"));
+    fetch(vec![], Depth::Full).unwrap();
+    assert_eq!(
+        git(&root, &["rev-parse", "--is-shallow-repository"]),
+        "false"
+    );
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]), "5");
+}
