@@ -332,6 +332,8 @@ pub enum AutoFetchScope {
     #[default]
     ActiveRepo,
     ActiveAndVisibleTopLevel,
+    MonitoredGroups,
+    All,
 }
 
 impl AutoFetchScope {
@@ -339,12 +341,16 @@ impl AutoFetchScope {
         match self {
             Self::ActiveRepo => "active",
             Self::ActiveAndVisibleTopLevel => "visible_top",
+            Self::MonitoredGroups => "monitored_groups",
+            Self::All => "all",
         }
     }
 
     pub fn from_key(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "visible_top" | "visible" => Self::ActiveAndVisibleTopLevel,
+            "monitored_groups" => Self::MonitoredGroups,
+            "all" => Self::All,
             _ => Self::ActiveRepo,
         }
     }
@@ -352,6 +358,8 @@ impl AutoFetchScope {
     pub fn label(self) -> &'static str {
         match self {
             Self::ActiveRepo => tr!(PREFERENCE_ACTIVE_REPOSITORY_ONLY),
+            Self::MonitoredGroups => tr!(MONITOR_GROUPS),
+            Self::All => tr!(MONITOR_ALL),
             Self::ActiveAndVisibleTopLevel => {
                 tr!(PREFERENCE_ACTIVE_EXPANDED_TOP_LEVEL_REPOSITORIES)
             }
@@ -361,6 +369,8 @@ impl AutoFetchScope {
     pub fn description(self) -> &'static str {
         match self {
             Self::ActiveRepo => tr!(PREFERENCE_FETCH_ALL_REMOTE_BRANCHES_TAGS_SELECTED_REPOSITORY),
+            Self::MonitoredGroups => tr!(MONITOR_GROUPS_HINT),
+            Self::All => tr!(MONITOR_ALL_HINT),
             Self::ActiveAndVisibleTopLevel => {
                 tr!(PREFERENCE_FULL_FETCH_SELECTED_REPOSITORY_PLUS_LOW_CONCURRENCY)
             }
@@ -549,6 +559,8 @@ pub struct AppPreferences {
     pub auto_fetch_interval: AutoFetchInterval,
     /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
     pub auto_fetch_scope: AutoFetchScope,
+    pub auto_fetch_inactive: bool,
+    pub monitored_groups: Vec<i64>,
     /// 上次自动检查更新的 Unix 秒时间戳（用于 1 小时冷却节流）。
     pub last_update_check_epoch: u64,
     /// 用户主动选择「跳过此版本」的版本号（如 `0.8.1`）。
@@ -680,6 +692,8 @@ impl Default for AppPreferences {
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
+            auto_fetch_inactive: false,
+            monitored_groups: Vec::new(),
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
@@ -965,6 +979,14 @@ impl AppPreferences {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "auto_fetch_inactive" => prefs.auto_fetch_inactive = parse_bool(value),
+                "monitored_groups" => {
+                    prefs.monitored_groups = parse_id_list(value);
+                    // The built-in Ungrouped section has no database ID.
+                    if value.split(',').any(|v| v.trim() == "0") {
+                        prefs.monitored_groups.insert(0, 0);
+                    }
+                }
                 "repo_sidebar_visible" => prefs.repo_sidebar_visible = parse_bool(value),
                 "repo_sidebar_width" => {
                     prefs.repo_sidebar_width = value.parse().ok().filter(|&width| width > 0);
@@ -1270,6 +1292,16 @@ impl AppPreferences {
                 .join("|");
             content.push_str(&format!("repo_favorites={id}|{rev}|{values}\n"));
         }
+        let groups = self
+            .monitored_groups
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        content.push_str(&format!(
+            "monitored_groups={groups}\nauto_fetch_inactive={}\n",
+            self.auto_fetch_inactive
+        ));
         let tabs = self
             .open_tabs
             .iter()
@@ -1650,6 +1682,8 @@ mod tests {
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
+            auto_fetch_inactive: true,
+            monitored_groups: vec![0, 4, 17],
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
@@ -1747,6 +1781,9 @@ mod tests {
 
     #[test]
     fn auto_fetch_preferences_round_trip_and_fallback_cleanly() {
+        for scope in [AutoFetchScope::All, AutoFetchScope::MonitoredGroups] {
+            assert_eq!(AutoFetchScope::from_key(scope.as_key()), scope);
+        }
         assert_eq!(AutoFetchInterval::default(), AutoFetchInterval::Minutes10);
         assert_eq!(AutoFetchScope::default(), AutoFetchScope::ActiveRepo);
         assert_eq!(AutoFetchInterval::Off.duration(), None);
@@ -1790,6 +1827,8 @@ mod tests {
         let loaded = AppPreferences::load(&legacy_path);
         assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
         assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
+        assert!(!loaded.auto_fetch_inactive);
+        assert!(loaded.monitored_groups.is_empty());
         assert_eq!(loaded.commit_time_format, CommitTimeFormat::Relative);
         assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
         assert_eq!(loaded.commit_details_right_split, None);

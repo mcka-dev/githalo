@@ -1,4 +1,5 @@
 mod group_status;
+mod monitor;
 #[cfg(all(test, windows))]
 mod native_test;
 mod order;
@@ -717,6 +718,7 @@ impl DesktopView {
                 .filter(|request| request.group == group.id)
                 .and_then(|request| summary.detail(request));
             let expanded = filtering || group.expanded || inspection.is_some();
+            summary.collapsed = !expanded;
             rows.push(SidebarRow::GroupHeader {
                 group_id: group.id,
                 group_index,
@@ -2300,8 +2302,7 @@ impl DesktopView {
         };
         let width = self.sidebar_width_for(window.viewport_size().width);
         let both = changed > 0 && uncertain > 0;
-        let tight = both && width < window.rem_size() * 19.;
-        let compact_issue = both && width < window.rem_size() * if is_zh() { 15.5 } else { 18.5 };
+        let tight = width < window.rem_size() * if both { 21. } else { 16. };
         let summary = if id.is_some() {
             format!("{summary}\n{}", tr!(SIDEBAR_DRAG_GROUP))
         } else {
@@ -2330,7 +2331,7 @@ impl DesktopView {
             .min_w_0()
             .h(rems(1.625))
             .px(px(4.))
-            .pr(rems(if !has_members { 1.7 } else { 4.85 }))
+            .pr(rems(if !has_members { 1.7 } else { 6.4 }))
             .gap(px(5.))
             .rounded(px(5.))
             .button_feedback()
@@ -2354,14 +2355,7 @@ impl DesktopView {
                     .child(count_text),
             )
             .children(self.status_badge(id, badges, BadgeKind::Sync, tight, entity, window))
-            .children(self.status_badge(
-                id,
-                badges,
-                BadgeKind::Issue,
-                compact_issue,
-                entity,
-                window,
-            ))
+            .children(self.status_badge(id, badges, BadgeKind::Issue, tight, entity, window))
             .on_click(
                 window.listener_for(entity, move |view, event: &gpui::ClickEvent, _, cx| {
                     if event.click_count() == 1 {
@@ -2471,6 +2465,7 @@ impl DesktopView {
                                     },
                                 )),
                             )
+                            .child(self.monitor_button(group, entity, window))
                             .child(
                                 command_icon_button(
                                     ("refresh-group", group_key),
@@ -3019,12 +3014,17 @@ impl DesktopView {
         } else {
             None
         };
+        let monitor = self.workspace.monitor_status(repo);
         let status_label = if active_remote_pill.is_some() {
             None
         } else if repo.loading && !repo.has_status() {
             Some(tr!(SIDEBAR_LOADING_STATUS_ACTION).to_owned())
         } else {
-            repo.issue.clone()
+            repo.issue.clone().or_else(|| {
+                monitor
+                    .failed
+                    .then(|| tr!(GROUP_STATUS_FETCH_FAILED).to_owned())
+            })
         };
         let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
         let remote_counts = remote_sync_counts(repo);
@@ -3094,7 +3094,7 @@ impl DesktopView {
             let badge_text = if changes.has_conflicts {
                 tr_format!(SidebarCountText, count_text)
             } else {
-                tr_format!(SidebarM, count_text)
+                count_text
             };
             let tip = if changes.has_conflicts {
                 tr_format!(
@@ -3172,7 +3172,10 @@ impl DesktopView {
                         (key, row_key),
                         format!("{}{count}", direction.arrow()),
                         colors,
-                    );
+                    )
+                    .when(monitor.stale && !repo.upstream_is_local, |b| {
+                        b.opacity(0.65)
+                    });
                     if remote_counts.is_none() {
                         row = row.child(badge);
                         continue;
@@ -3196,6 +3199,7 @@ impl DesktopView {
                             tr_format!(BranchMenuPushAheadFullNameAhead, full_name, ahead = count)
                         }
                     };
+                    let tip = format!("{tip}\n{}", monitor::repo_hint(monitor));
                     row = row.child(sync_badge_action(badge, tip, can_sync).when_some(
                         branch_ref.filter(|_| can_sync),
                         |badge, branch_ref| {
@@ -3967,6 +3971,10 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .id("repo-fetch-status")
+                    .tooltip(tooltip(monitor::repo_hint(
+                        self.workspace.monitor_status(repo),
+                    )))
                     .child(tr!(SIDEBAR_FETCHED))
                     .child(div().text_color(rgb(theme().muted)).child(time)),
             )

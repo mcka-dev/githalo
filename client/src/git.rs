@@ -587,6 +587,20 @@ fn split_exact_lines<const N: usize>(output: &[u8], strip_cr: bool) -> Option<[&
 /// Fetch the upstream selected when the refresh started. The branch may now be
 /// checked out in a different worktree, or no longer checked out at all.
 pub fn fetch_upstream(snapshot: &SyncSnapshot) -> Result<FetchOutcome, String> {
+    fetch_upstream_inner(snapshot, false)
+}
+
+pub(crate) fn fetch_upstream_silent(snapshot: &SyncSnapshot) -> Result<FetchOutcome, String> {
+    fetch_upstream_inner(snapshot, true)
+}
+
+pub(crate) fn silent_fetch(command: &mut Command) {
+    command
+        .env("GCM_INTERACTIVE", "never")
+        .args(["-c", "credential.interactive=false"]);
+}
+
+fn fetch_upstream_inner(snapshot: &SyncSnapshot, silent: bool) -> Result<FetchOutcome, String> {
     let (branch_ref, upstream) = match &snapshot.status {
         SyncStatus::Branch {
             branch_ref,
@@ -641,7 +655,7 @@ pub fn fetch_upstream(snapshot: &SyncSnapshot) -> Result<FetchOutcome, String> {
         );
     }
 
-    let oid = fetch_ref(root, config, tracking_ref)?;
+    let oid = fetch_ref(root, config, tracking_ref, silent)?;
     Ok(FetchOutcome::Fetched {
         config: config.clone(),
         tracking_ref: tracking_ref.clone(),
@@ -742,6 +756,9 @@ fn fetch_all_remotes_inner(
         };
     for remote in &remotes {
         let mut command = read_remote_command(root, remote)?;
+        if !write_fetch_head {
+            silent_fetch(&mut command);
+        }
         command.args([
             "-c",
             "http.lowSpeedLimit=1000",
@@ -826,7 +843,7 @@ fn fetch_all_remotes_inner(
     if let Some(error) = module_error {
         warnings.push(error);
     } else if let Some(plan) = modules {
-        warnings.extend(plan.fetch(root));
+        warnings.extend(plan.fetch(root, !write_fetch_head));
     }
 
     let upstream = match configured_upstream {
@@ -1507,7 +1524,12 @@ fn compare(root: &Path, head: &str, upstream: &str) -> Result<SyncCounts, String
     }
 }
 
-fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Result<String, String> {
+fn fetch_ref(
+    root: &Path,
+    config: &UpstreamConfig,
+    tracking_ref: &OsStr,
+    silent: bool,
+) -> Result<String, String> {
     // A local branch can become checked out while Git waits for the remote.
     if tracking_ref.as_encoded_bytes().starts_with(b"refs/heads/") {
         return Err(tr!(GIT_CANNOT_SAFELY_FETCH_INTO_LOCAL_BRANCH).into());
@@ -1548,6 +1570,9 @@ fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Resu
     )?;
     let refspec = fetch_refspec(root, config, tracking_ref)?;
     let mut command = read_remote_command(root, &config.remote)?;
+    if silent {
+        silent_fetch(&mut command);
+    }
     command
         .args([
             "-c",

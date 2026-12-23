@@ -53,7 +53,7 @@ pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
-pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow};
+pub use status::{BatchFetchProgress, ComparisonIssue, MonitorStatus, RepoRow};
 
 /// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -450,6 +450,10 @@ pub struct Workspace {
     last_background_dirty_sweep: Option<Instant>,
     auto_fetch: AutoFetchConfig,
     auto_fetch_armed: bool,
+    pub monitored_groups: BTreeSet<i64>,
+    auto_fetch_paused: bool,
+    auto_fetch_offline_until: Option<Instant>,
+    auto_fetch_next_batch: Option<Instant>,
     auto_fetch_records: BTreeMap<WorktreeId, status::AutoFetchRecord>,
     auto_fetch_queue: VecDeque<status::AutoFetchJob>,
     auto_fetch_queued: BTreeSet<WorktreeId>,
@@ -578,6 +582,10 @@ impl Workspace {
                 last_background_dirty_sweep: None,
                 auto_fetch: AutoFetchConfig::default(),
                 auto_fetch_armed: false,
+                monitored_groups: BTreeSet::new(),
+                auto_fetch_paused: false,
+                auto_fetch_offline_until: None,
+                auto_fetch_next_batch: None,
                 auto_fetch_records: BTreeMap::new(),
                 auto_fetch_queue: VecDeque::new(),
                 auto_fetch_queued: BTreeSet::new(),
@@ -1892,6 +1900,13 @@ impl Workspace {
             .map(|(parent, paths)| (parent, paths.into_iter().collect()))
             .collect();
 
+        self.monitored_groups.retain(|&key| {
+            key == 0
+                || self
+                    .groups
+                    .iter()
+                    .any(|g| g.id.is_some_and(|id| id.get() == key))
+        });
         // Filter out already-attached or dismissed paths from pending discovery banners.
         let valid_ids: BTreeSet<WorktreeId> = self.repos.iter().map(|r| r.target.id).collect();
         self.auto_fetch_records

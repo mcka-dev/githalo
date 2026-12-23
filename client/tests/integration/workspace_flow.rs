@@ -2050,6 +2050,10 @@ fn auto_fetch_failure_stays_completely_silent_and_backs_off() {
     assert!(!row.historical);
     assert!(row.last_fetch.is_none());
     assert!(!row.fetching);
+    let status = harness.workspace.monitor_status(row);
+    assert!(status.failed && status.stale);
+    assert!(status.due_in.is_some_and(|d| d > Duration::from_secs(240)));
+    assert!(!harness.workspace.auto_fetch_offline());
 
     // 处于指数退避期内，再次 tick 不应立即重试。
     harness.workspace.dispatch(Action::AutoFetchTick {
@@ -2159,6 +2163,45 @@ fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
         git(&collapsed_repo, &["rev-parse", "refs/remotes/origin/base"]).trim(),
         BASE
     );
+
+    // Monitoring keeps its own scope across collapse, pause and resume.
+    let tick = || Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    };
+    let ws = &mut harness.workspace;
+    ws.set_auto_fetch_paused(true);
+    ws.toggle_group_monitor(Some(collapsed_group));
+    assert!(ws.monitored_groups.contains(&collapsed_group.get()));
+    assert!(ws.monitored_groups.contains(&expanded_group.get()));
+    ws.toggle_group_monitor(Some(expanded_group));
+    ws.dispatch(tick());
+    assert!(!ws.repo(collapsed_id).unwrap().is_auto_fetching());
+    ws.set_auto_fetch_paused(false);
+    ws.dispatch(tick());
+    assert!(ws.repo(collapsed_id).unwrap().is_auto_fetching());
+    assert!(!ws.repo(child_id).unwrap().is_auto_fetching());
+    harness.wait("monitored group stays closed", |ws| {
+        ws.repo(collapsed_id).unwrap().counts == behind(1)
+            && ws.repo(collapsed_id).unwrap().last_fetch.is_some()
+            && settled(ws)
+    });
+    assert!(!harness.group(Some(collapsed_group)).expanded);
+    let row = harness.workspace.repo(collapsed_id).unwrap();
+    let status = harness.workspace.monitor_status(row);
+    assert!(!status.failed && !status.stale && status.last_success.is_some());
+    assert_eq!(git(&collapsed_repo, &["rev-parse", "HEAD"]).trim(), BASE);
+    assert_eq!(git(&collapsed_repo, &["status", "--porcelain"]), "");
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::All,
+        }));
+    harness.workspace.dispatch(tick());
+    harness.wait("all includes registered nested children", |ws| {
+        ws.repo(child_id).unwrap().counts == behind(1) && settled(ws)
+    });
+    assert_eq!(git(&nested_child, &["rev-parse", "HEAD"]).trim(), BASE);
 }
 
 #[cfg(unix)]

@@ -182,6 +182,37 @@ fn native_nested_banner_layout() {
                         }
                     }
                 }
+                for marked in [true, false] {
+                    handle
+                        .update(cx, |_, w, cx| {
+                            super::super::repo_tabs::native_test::click(
+                                ("monitor-group", 0usize),
+                                MouseButton::Left,
+                                false,
+                                w,
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    background.timer(Duration::from_millis(250)).await;
+                    handle
+                        .update(cx, |v, _, _| {
+                            assert_eq!(
+                                v.auto_fetch_scope,
+                                githalo::i18n::AutoFetchScope::MonitoredGroups
+                            );
+                            assert_eq!(v.workspace.monitored_groups.contains(&0), marked);
+                            assert!(
+                                v.workspace
+                                    .groups
+                                    .iter()
+                                    .find(|g| g.id.is_none())
+                                    .unwrap()
+                                    .expanded
+                            );
+                        })
+                        .unwrap();
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();

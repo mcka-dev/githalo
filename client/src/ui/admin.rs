@@ -6383,6 +6383,8 @@ impl DesktopView {
         let scopes = [
             (AutoFetchScope::ActiveRepo, Some(tr!(COMMON_RECOMMENDED))),
             (AutoFetchScope::ActiveAndVisibleTopLevel, None),
+            (AutoFetchScope::MonitoredGroups, None),
+            (AutoFetchScope::All, None),
         ];
 
         div()
@@ -6550,7 +6552,6 @@ impl DesktopView {
                                     .role(Role::Button)
                                     .aria_selected(selected && auto_fetch_enabled)
                                     .when(auto_fetch_enabled, |row| row.tab_index(0))
-                                    .when(idx + 1 == scopes.len(), |row| row.rounded_b(px(7.)))
                                     .border_t_1()
                                     .border_color(rgb(theme().border))
                                     .px(px(14.))
@@ -6619,7 +6620,21 @@ impl DesktopView {
                                                     .child(scope.description()),
                                             ),
                                     )
-                            })),
+                            }))
+                            .child(settings_toggle_row(
+                                "settings-auto-fetch-inactive",
+                                tr!(MONITOR_INACTIVE),
+                                tr!(MONITOR_INACTIVE_HINT),
+                                None,
+                                self.auto_fetch_inactive,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.auto_fetch_inactive = !view.auto_fetch_inactive;
+                                    view.workspace.set_auto_fetch_paused(!view.window_active && !view.auto_fetch_inactive);
+                                    view.save_preferences();
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(self.settings_default_clone_dir_section(cx))

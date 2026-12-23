@@ -29,6 +29,9 @@ pub(super) struct Detail {
 
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
 pub(super) struct GroupSummary {
+    pub collapsed: bool,
+    ahead: u64,
+    behind: u64,
     sync: Vec<WorktreeId>,
     issues: Vec<WorktreeId>,
     common_issue: Option<ComparisonIssue>,
@@ -45,6 +48,10 @@ impl GroupSummary {
             }
             self.issues.push(repo.target.id);
         } else if repo_is_live_diverged(repo) {
+            if let Some(counts) = repo.counts.filter(|_| !repo.upstream_is_local) {
+                self.ahead = self.ahead.saturating_add(counts.ahead);
+                self.behind = self.behind.saturating_add(counts.behind);
+            }
             self.sync.push(repo.target.id);
         }
     }
@@ -195,7 +202,17 @@ impl DesktopView {
         } else {
             format!("{label} · {action}")
         };
-        let text = if tight {
+        let text = if kind == BadgeKind::Sync
+            && summary.collapsed
+            && !tight
+            && (summary.ahead > 0 || summary.behind > 0)
+        {
+            match (summary.behind, summary.ahead) {
+                (0, n) => format!("↑{n}"),
+                (n, 0) => format!("↓{n}"),
+                (pull, push) => format!("↓{pull} ↑{push}"),
+            }
+        } else if tight {
             format!("{glyph}{}", format_badge_count(count))
         } else {
             label.clone()
@@ -447,6 +464,11 @@ mod tests {
             repo.counts = Some(SyncCounts::from_left_right(1, 2));
             summary.add(&repo);
         }
+        let expected = SyncCounts::from_left_right(3, 6);
+        assert_eq!(
+            (summary.ahead, summary.behind),
+            (expected.ahead, expected.behind)
+        );
         let first = Inspection {
             group: None,
             kind: BadgeKind::Sync,

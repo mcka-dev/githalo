@@ -1162,7 +1162,7 @@ fn pull_branch(
                 percent: None,
                 detail: tr!(REPO_CONFIG_FETCH_MODULES).to_owned(),
             });
-            let errors = plan.fetch(&state.target.root);
+            let errors = plan.fetch(&state.target.root, false);
             if !errors.is_empty() {
                 return Err(errors.join("\n"));
             }

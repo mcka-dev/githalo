@@ -524,6 +524,7 @@ fn selected_text_stands_out_in_both_themes() {
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
+    Radar,
     Add,
     Branch,
     Calendar,
@@ -1064,6 +1065,17 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     &[(10.4, 5.4)]
                 }
                 Icon::More => &[(3.8, 8.), (8., 8.), (12.2, 8.)],
+                Icon::Radar => {
+                    for r in [3.1, 6.1] {
+                        let ring = std::array::from_fn::<_, 25, _>(|i| {
+                            let angle = i as f32 * std::f32::consts::TAU / 24.;
+                            (8. + r * angle.cos(), 8. + r * angle.sin())
+                        });
+                        draw(&ring);
+                    }
+                    draw(&[(8., 8.), (13.5, 2.5)]);
+                    &[(8., 8.)]
+                }
                 Icon::Refresh => {
                     draw(&[
                         (12., 5.),

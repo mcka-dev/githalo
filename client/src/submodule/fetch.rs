@@ -45,14 +45,14 @@ impl FetchPlan {
         self.tips.insert(oid);
     }
 
-    pub(crate) fn fetch(self, root: &Path) -> Vec<String> {
-        match self.fetch_checked(root) {
+    pub(crate) fn fetch(self, root: &Path, silent: bool) -> Vec<String> {
+        match self.fetch_checked(root, silent) {
             Ok(warnings) => warnings,
             Err(error) => vec![git::redact_urls_in_text(&error)],
         }
     }
 
-    fn fetch_checked(self, root: &Path) -> Result<Vec<String>, String> {
+    fn fetch_checked(self, root: &Path, silent: bool) -> Result<Vec<String>, String> {
         if populated(root)? != self.modules {
             return Err(tr!(SUBMODULE_STALE).into());
         }
@@ -63,7 +63,7 @@ impl FetchPlan {
             if self.mode == FetchMode::OnDemand && commits.is_none() {
                 continue;
             }
-            if let Err(error) = fetch_module(root, &module, self.mode, commits) {
+            if let Err(error) = fetch_module(root, &module, self.mode, commits, silent) {
                 warnings.push(format!(
                     "{}\n{}",
                     module.path,
@@ -230,6 +230,7 @@ fn fetch_module(
     module: &Module,
     mode: FetchMode,
     required: Option<&BTreeSet<String>>,
+    silent: bool,
 ) -> Result<(), String> {
     if !check_path(root, &module.path)? {
         return Err(tr!(SUBMODULE_STALE).into());
@@ -269,6 +270,9 @@ fn fetch_module(
             return Err(tr!(SUBMODULE_STALE).into());
         }
         let mut cmd = git::worktree_command(&path, &identity.git_dir);
+        if silent {
+            git::silent_fetch(&mut cmd);
+        }
         cmd.env("GIT_PROTOCOL_FROM_USER", "0").args([
             "-c",
             "http.lowSpeedLimit=1000",
