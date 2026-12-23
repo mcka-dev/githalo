@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["desktop"]
 windows-package = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:resvg", "windows/UI_ViewManagement", "windows/Foundation"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:resvg", "dep:unicode-segmentation", "windows/UI_ViewManagement", "windows/Foundation"]
 
 [dependencies]
 async-channel = "2.5"
@@ -20,6 +20,7 @@ encoding_rs = "0.8"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "syntax", "unicode"] }
 regex-syntax = "0.8"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"], optional = true }
+unicode-segmentation = { version = "1.14", optional = true }
 resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }

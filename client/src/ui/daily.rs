@@ -767,6 +767,16 @@ struct WorkingPatch {
 }
 
 impl WorkingPatch {
+    fn mode(&self, split: bool) -> DiffRulerMode {
+        if !split {
+            DiffRulerMode::Unified
+        } else if self.diff.full_context {
+            DiffRulerMode::SplitVisible
+        } else {
+            DiffRulerMode::SplitAll
+        }
+    }
+
     fn from_prepared(
         diff: Arc<ChangeDiff>,
         data: super::history::PatchData,
@@ -5254,14 +5264,11 @@ impl DesktopView {
         let Some(patch) = self.daily_ui.patch.as_ref() else {
             return;
         };
-        let total = if self.diff_side_by_side {
-            if self.workspace.daily.diff_full_context {
-                patch.patch.visible_diff_blocks.len()
-            } else {
-                patch.patch.diff_blocks.len()
-            }
-        } else {
-            patch.patch.unified_block_rows.len()
+        let mode = patch.mode(self.diff_side_by_side);
+        let total = match mode {
+            DiffRulerMode::SplitVisible => patch.patch.visible_diff_blocks.len(),
+            DiffRulerMode::SplitAll => patch.patch.diff_blocks.len(),
+            DiffRulerMode::Unified => patch.patch.unified_block_rows.len(),
         };
         if total == 0 {
             return;
@@ -5272,24 +5279,15 @@ impl DesktopView {
             (self.daily_ui.diff_block_idx + total - ((-delta) as usize % total)) % total
         };
         self.daily_ui.diff_block_idx = next;
-        let target_row = if self.diff_side_by_side {
-            if self.workspace.daily.diff_full_context {
-                patch
-                    .patch
-                    .visible_diff_blocks
-                    .get(next)
-                    .map(|b| b.start_row)
-            } else {
-                patch.patch.diff_blocks.get(next).map(|b| b.start_row)
-            }
-        } else {
-            patch.patch.unified_block_rows.get(next).copied()
+        let row = match mode {
+            DiffRulerMode::SplitVisible => patch.patch.visible_diff_blocks[next].start_row,
+            DiffRulerMode::SplitAll => patch.patch.diff_blocks[next].start_row,
+            DiffRulerMode::Unified => patch.patch.unified_block_rows[next],
         };
-        if let Some(row) = target_row {
-            self.daily_ui
-                .patch_scroll
-                .scroll_to_item(row, ScrollStrategy::Center);
-        }
+        patch.patch.move_to_change(mode, row);
+        self.daily_ui
+            .patch_scroll
+            .scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -5515,6 +5513,7 @@ impl DesktopView {
                 .map_or(SplitActionColumns::NONE, DiffBlockActions::columns)
                 .center_width();
             let list_actions = block_actions.clone();
+            let mode = patch.mode(self.diff_side_by_side);
             let row_count = if full_context {
                 patch.patch.visible_split_rows.len()
             } else {
@@ -5594,17 +5593,10 @@ impl DesktopView {
                             sel_patch,
                             sel_scroll,
                             selection_host,
+                            mode,
                             true,
                         ))
-                        .child(diff_overview_ruler(
-                            &patch.patch,
-                            ruler_scroll,
-                            if full_context {
-                                DiffRulerMode::SplitVisible
-                            } else {
-                                DiffRulerMode::SplitAll
-                            },
-                        )),
+                        .child(diff_overview_ruler(&patch.patch, ruler_scroll, mode)),
                 )
                 .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
             return attach_split_hscroll_handlers(container, h_scroll).into_any_element();
@@ -5674,7 +5666,8 @@ impl DesktopView {
                 sel_patch,
                 sel_scroll,
                 selection_host,
-                false,
+                DiffRulerMode::Unified,
+                true,
             ))
             .child(diff_overview_ruler(
                 &patch.patch,

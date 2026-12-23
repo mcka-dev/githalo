@@ -47,6 +47,7 @@ use super::{
     LogSelectPrev,
 };
 
+pub(super) mod caret;
 mod compact;
 mod list;
 mod message;
@@ -6077,6 +6078,8 @@ struct DiffSelectionState {
     side: Option<DiffSelectionSide>,
     anchor: Option<DiffTextPos>,
     head: Option<DiffTextPos>,
+    goal_column: Option<usize>,
+    reveal_caret: bool,
     dragging: bool,
     drag_mode: DiffDragMode,
     anchor_word: Option<(usize, usize)>,
@@ -6164,6 +6167,8 @@ impl DiffSelection {
         let had = s.anchor.is_some() || s.head.is_some() || s.dragging;
         s.anchor = None;
         s.head = None;
+        s.goal_column = None;
+        s.reveal_caret = false;
         s.dragging = false;
         s.anchor_word = None;
         had
@@ -6186,6 +6191,8 @@ impl DiffSelection {
         s.side = Some(side);
         s.anchor = Some(anchor);
         s.head = Some(head);
+        s.goal_column = None;
+        s.reveal_caret = false;
         s.dragging = false;
         s.drag_mode = DiffDragMode::Char;
         s.anchor_word = None;
@@ -6324,11 +6331,18 @@ impl DiffSelection {
         &self,
         patch: &ParsedPatch,
         side: DiffSelectionSide,
-        pos: DiffTextPos,
+        mut pos: DiffTextPos,
         click_count: usize,
         shift: bool,
     ) {
+        if side == DiffSelectionSide::Unified
+            && let Some(text) = patch.text_for_row(side, pos.row)
+        {
+            pos.byte = pos.byte.max(side.code_start(&text));
+        }
         let mut s = self.0.borrow_mut();
+        s.goal_column = None;
+        s.reveal_caret = false;
         if shift && s.side == Some(side) && s.anchor.is_some() {
             s.head = Some(pos);
             s.dragging = true;
@@ -6853,159 +6867,72 @@ impl ParsedPatch {
     }
 
     /// 获取指定侧与行索引对应的显示原文；对对齐占位空行、Hunk 与文件头返回 `None`。
-    pub(super) fn text_for_row(&self, side: DiffSelectionSide, row: usize) -> Option<String> {
-        match side {
-            DiffSelectionSide::SplitLeft => match self.split_rows.get(row)? {
-                SplitDiffRow::Pair { left, .. } if left.kind != SplitCellKind::Empty => {
-                    Some(left.full_code())
-                }
-                _ => None,
-            },
-            DiffSelectionSide::SplitRight => match self.split_rows.get(row)? {
-                SplitDiffRow::Pair { right, .. } if right.kind != SplitCellKind::Empty => {
-                    Some(right.full_code())
-                }
-                _ => None,
-            },
-            DiffSelectionSide::Unified => self
-                .lines
-                .get(row)
-                .and_then(DiffLine::selectable_text)
-                .map(str::to_owned),
+    pub(super) fn text_for_row(
+        &self,
+        side: DiffSelectionSide,
+        row: usize,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        if side == DiffSelectionSide::Unified {
+            return self.lines.get(row)?.selectable_text().map(Cow::Borrowed);
         }
+        let SplitDiffRow::Pair { left, right } = self.split_rows.get(row)? else {
+            return None;
+        };
+        let cell = if side == DiffSelectionSide::SplitLeft {
+            left
+        } else {
+            right
+        };
+        if cell.kind == SplitCellKind::Empty {
+            return None;
+        }
+        Some(if cell.changed.is_empty() && cell.suffix.is_empty() {
+            Cow::Borrowed(&cell.prefix)
+        } else {
+            Cow::Owned(cell.full_code())
+        })
     }
 
-    /// 获取指定侧与行索引对应的纯净代码行内容（Unified 视图会自动剥离 `+`/`-`/` ` 前导符）。
     pub(super) fn code_line_at(&self, side: DiffSelectionSide, row: usize) -> Option<String> {
-        match side {
-            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
-                self.text_for_row(side, row)
-            }
-            DiffSelectionSide::Unified => self
-                .text_for_row(side, row)
-                .map(|raw| strip_diff_prefix(&raw)),
-        }
+        let text = self.text_for_row(side, row)?;
+        Some(if side == DiffSelectionSide::Unified {
+            strip_diff_prefix(&text)
+        } else {
+            text.into_owned()
+        })
     }
 
-    /// 提取当前活跃选区内的纯文本内容（自动过滤对齐占位空行及 Unified 行首差异标记）。
     pub(super) fn selected_text(&self) -> Option<String> {
         let (side, start, end) = self.selection.normalized()?;
         if start == end {
             return None;
         }
-        let mut out_lines: Vec<String> = Vec::new();
-        match side {
-            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
-                if start.row == end.row {
-                    let text = self.text_for_row(side, start.row)?;
-                    let s = clamp_char_boundary(&text, start.byte);
-                    let e = clamp_char_boundary(&text, end.byte);
-                    if s < e {
-                        return Some(text[s..e].to_owned());
-                    }
-                    return None;
-                }
-                for row in start.row..=end.row {
-                    let Some(text) = self.text_for_row(side, row) else {
-                        continue;
-                    };
-                    let s = if row == start.row {
-                        clamp_char_boundary(&text, start.byte)
-                    } else {
-                        0
-                    };
-                    let e = if row == end.row {
-                        clamp_char_boundary(&text, end.byte)
-                    } else {
-                        text.len()
-                    };
-                    if row == start.row {
-                        if text.is_empty() || s < e {
-                            out_lines.push(text[s..e].to_owned());
-                        }
-                    } else if row == end.row {
-                        if e > 0 {
-                            out_lines.push(text[s..e].to_owned());
-                        }
-                    } else {
-                        out_lines.push(text);
-                    }
-                }
+        let mut out = String::new();
+        let mut first = true;
+        for row in start.row..=end.row {
+            let Some(text) = self.text_for_row(side, row) else {
+                continue;
+            };
+            let prefix = side.code_start(&text);
+            let from = if row == start.row {
+                clamp_char_boundary(&text, start.byte).max(prefix)
+            } else {
+                prefix
+            };
+            let to = if row == end.row {
+                clamp_char_boundary(&text, end.byte).max(prefix)
+            } else {
+                text.len()
+            };
+            // Crossing a line boundary selects a newline, even between two empty lines.
+            if !first {
+                out.push('\n');
             }
-            DiffSelectionSide::Unified => {
-                if start.row == end.row {
-                    let line = self.lines.get(start.row)?;
-                    if matches!(
-                        line.tone,
-                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
-                    ) {
-                        return None;
-                    }
-                    let raw = line.text.as_ref();
-                    let prefix_off = if matches!(
-                        line.tone,
-                        DiffLineTone::Added | DiffLineTone::Removed | DiffLineTone::Context
-                    ) && raw.starts_with(['+', '-', ' '])
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    let mut s = clamp_char_boundary(raw, start.byte);
-                    let e = clamp_char_boundary(raw, end.byte);
-                    if s < prefix_off && e > prefix_off {
-                        s = prefix_off;
-                    }
-                    if s < e {
-                        return Some(raw[s..e].to_owned());
-                    }
-                    return None;
-                }
-                for row in start.row..=end.row {
-                    let Some(line) = self.lines.get(row) else {
-                        continue;
-                    };
-                    if matches!(
-                        line.tone,
-                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
-                    ) {
-                        continue;
-                    }
-                    let raw = line.text.as_ref();
-                    let prefix_off = if matches!(
-                        line.tone,
-                        DiffLineTone::Added | DiffLineTone::Removed | DiffLineTone::Context
-                    ) && raw.starts_with(['+', '-', ' '])
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    let s = if row == start.row {
-                        clamp_char_boundary(raw, start.byte).max(prefix_off)
-                    } else {
-                        prefix_off
-                    };
-                    let e = if row == end.row {
-                        clamp_char_boundary(raw, end.byte)
-                    } else {
-                        raw.len()
-                    };
-                    if row == start.row {
-                        if raw[prefix_off..].is_empty() || s < e {
-                            out_lines.push(raw[s..e].to_owned());
-                        }
-                    } else if row == end.row {
-                        if e > prefix_off {
-                            out_lines.push(raw[s..e].to_owned());
-                        }
-                    } else {
-                        out_lines.push(raw[prefix_off..].to_owned());
-                    }
-                }
-            }
+            first = false;
+            out.push_str(&text[from..to]);
         }
-        (!out_lines.is_empty()).then(|| out_lines.join("\n"))
+        (!out.is_empty()).then_some(out)
     }
 
     pub(super) fn select_all_diff(&self, split: bool) -> bool {
@@ -7027,24 +6954,19 @@ impl ParsedPatch {
             DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => self.split_rows.len(),
             DiffSelectionSide::Unified => self.lines.len(),
         };
-        let mut first: Option<usize> = None;
-        let mut last: Option<(usize, usize)> = None;
-        for row in 0..row_count {
-            if let Some(text) = self.text_for_row(side, row) {
-                if first.is_none() {
-                    first = Some(row);
-                }
-                last = Some((row, text.len()));
-            }
-        }
-        let (Some(first_row), Some((last_row, last_len))) = (first, last) else {
+        let mut rows =
+            (0..row_count).filter_map(|row| self.text_for_row(side, row).map(|text| (row, text)));
+        let Some((first_row, text)) = rows.next() else {
             return false;
         };
+        let (last_row, last_len) = rows
+            .next_back()
+            .map_or((first_row, text.len()), |(row, text)| (row, text.len()));
         self.selection.set_range(
             side,
             DiffTextPos {
                 row: first_row,
-                byte: 0,
+                byte: side.code_start(&text),
             },
             DiffTextPos {
                 row: last_row,
@@ -8206,19 +8128,25 @@ pub(super) fn attach_diff_selection_handlers(
     patch: Rc<ParsedPatch>,
     scroll: gpui::UniformListScrollHandle,
     host: Option<DiffSelectionHost>,
-    is_split: bool,
+    mode: DiffRulerMode,
+    working: bool,
 ) -> Div {
+    let is_split = mode != DiffRulerMode::Unified;
     let begin_sel = patch.selection.clone();
     let event_patch = patch;
     let event_scroll = scroll;
     let container = if let Some(host) = &host {
         let patch = event_patch.clone();
         let menu = host.clone();
-        with_diff_paging(div(), &host.focus, &event_scroll)
-            .key_context("DiffList RowLines ContextMenuTarget")
-            .on_action(move |_: &super::workflow::FilePopup, window, cx| {
-                menu.open_keyboard_menu(&patch, is_split, window, cx);
-            })
+        let container = if working {
+            caret::pane(&patch, &host.focus, &event_scroll, mode)
+        } else {
+            with_diff_paging(div(), &host.focus, &event_scroll)
+                .key_context("DiffList RowLines ContextMenuTarget")
+        };
+        container.on_action(move |_: &super::workflow::FilePopup, window, cx| {
+            menu.open_keyboard_menu(&patch, is_split, window, cx);
+        })
     } else {
         div()
     };
@@ -8244,6 +8172,9 @@ pub(super) fn attach_diff_selection_handlers(
             canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
                 move |bounds, hitbox: Hitbox, window, _| {
+                    if working && host.is_some() && event_patch.is_focused(window) {
+                        event_patch.paint_caret(mode, &event_scroll, bounds, window);
+                    }
                     let down_patch = event_patch.clone();
                     let down_host = host.clone();
                     let down_hitbox = hitbox.clone();
@@ -8446,7 +8377,8 @@ pub(super) fn render_patch_view_with_options(
                         sel_patch,
                         sel_scroll,
                         selection_host,
-                        true,
+                        DiffRulerMode::SplitVisible,
+                        false,
                     ))
                     .child(diff_overview_ruler(
                         &ruler_patch,
@@ -8541,6 +8473,7 @@ fn render_unified_patch(
             sel_patch,
             sel_scroll,
             selection_host,
+            DiffRulerMode::Unified,
             false,
         ))
         .child(diff_overview_ruler(

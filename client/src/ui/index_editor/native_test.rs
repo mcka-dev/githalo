@@ -113,6 +113,7 @@ fn native_workflow_round_trip() {
                 let handle = opened.await.unwrap();
                 let mut phase = 0;
                 let mut undo_step = 0;
+                let mut caret_step = 0;
                 let mut branch_step = 0;
                 let mut graph_bounds = None;
                 let mut menu_scales = [90, 100, 110, 130].into_iter();
@@ -191,6 +192,30 @@ fn native_workflow_round_trip() {
                                 {
                                     let menus = cx.get_menus().unwrap();
                                     let local = &menus[4];
+                                    if caret_step < 6 {
+                                        let Some(patch) = v.daily_ui.working_patch_rc() else { return false };
+                                        match caret_step {
+                                            0 | 3 => {
+                                                v.diff_side_by_side = caret_step == 0;
+                                                v.activate_diff_patch(&patch, w, cx);
+                                                cx.notify();
+                                            }
+                                            1 | 4 => {
+                                                assert!(patch.is_focused(w));
+                                                key(w, cx, "ctrl-end");
+                                                key(w, cx, "shift-home");
+                                            }
+                                            _ => {
+                                                assert_eq!(patch.selected_text().as_deref(), Some("working"));
+                                                patch.selection.clear();
+                                                v.working_focus.focus(w, cx);
+                                                v.diff_side_by_side = true;
+                                                cx.notify();
+                                            }
+                                        }
+                                        caret_step += 1;
+                                        return false;
+                                    }
                                     if undo_step < 4 {
                                         if !v.can_start_repo_op() {
                                             return false;
