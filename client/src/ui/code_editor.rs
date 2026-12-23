@@ -22,7 +22,9 @@ use gpui::{
 
 use super::components::theme;
 use super::edit_menu::{EditCommand, EditMenu, EditMenuHost};
-use super::scrollbar::{compute_vscroll_thumb_geometry, thumb_rgba, track_click_offset};
+use super::scrollbar::{
+    compute_vscroll_thumb_geometry, horizontal_thumb, thumb_rgba, track_click_offset,
+};
 
 mod edit_menu;
 pub(super) mod filters;
@@ -284,7 +286,7 @@ struct EditorLayout {
     scroll_x: Pixels,
     scroll_y: Pixels,
     v_thumb: Option<(Bounds<Pixels>, f32)>,
-    h_thumb: Option<Bounds<Pixels>>,
+    h_thumb: Option<(Bounds<Pixels>, f32)>,
 }
 
 struct WrapHeightCache {
@@ -2591,28 +2593,34 @@ impl CodeEditor {
             } else {
                 (f32::from(self.scroll_y), f32::from(max_scroll_y))
             };
-        let v_thumb = compute_vscroll_thumb_geometry(offset, extent, height, height).map(
-            |(top, thumb_h, travel)| {
+        let v_thumb = compute_vscroll_thumb_geometry(offset, extent, height, height)
+            .filter(|_| bounds.size.width >= px(12.))
+            .map(|(top, thumb_h, travel)| {
                 let thumb = Bounds::new(
                     point(bounds.right() - px(9.), bounds.top() + px(top)),
                     size(px(6.), px(thumb_h)),
                 );
                 (thumb, travel)
-            },
-        );
+            });
 
         let max_scroll_x =
             (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
-        let h_thumb = if !self.soft_wrap && max_scroll_x > px(2.) {
-            let content_w = max_line_width + px(CODE_RIGHT_PADDING);
-            let track_w = (code_bounds.size.width - px(16.)).max(px(30.));
-            let thumb_w = ((code_bounds.size.width / content_w) * track_w).clamp(px(30.), track_w);
-            let ratio = (self.scroll_x / max_scroll_x).clamp(0.0, 1.0);
-            let thumb_x = code_bounds.origin.x + px(4.) + (track_w - thumb_w) * ratio;
-            Some(Bounds::new(
-                point(thumb_x, bounds.bottom() - px(7.)),
-                size(thumb_w, px(5.)),
-            ))
+        let h_thumb = if !self.soft_wrap && max_scroll_x > px(2.) && height >= 12. {
+            // Text layout keeps a minimum width, even when the visible pane is narrower.
+            let track = bounds.right() - code_bounds.left() - px(16.);
+            horizontal_thumb(
+                f32::from(self.scroll_x),
+                f32::from(max_scroll_x),
+                f32::from(max_line_width + px(CODE_RIGHT_PADDING)),
+                f32::from(track),
+            )
+            .map(|(x, width, travel)| {
+                let thumb = Bounds::new(
+                    point(code_bounds.left() + px(4. + x), bounds.bottom() - px(7.)),
+                    size(px(width), px(5.)),
+                );
+                (thumb, travel)
+            })
         } else {
             None
         };
@@ -2646,14 +2654,12 @@ impl CodeEditor {
         if layout.over_vertical_track(position) {
             return HitZone::VScrollbar;
         }
-        if let Some(thumb) = layout.h_thumb {
-            let expanded = Bounds::new(
-                point(layout.code_bounds.origin.x, thumb.origin.y - px(5.)),
-                size(layout.code_bounds.size.width, px(12.)),
-            );
-            if expanded.contains(&position) {
-                return HitZone::HScrollbar;
-            }
+        if layout.h_thumb.is_some()
+            && layout.bounds.contains(&position)
+            && position.x >= layout.code_bounds.left()
+            && position.y >= layout.bounds.bottom() - px(12.)
+        {
+            return HitZone::HScrollbar;
         }
         let local_y = position.y - layout.bounds.origin.y + layout.scroll_y;
         let line_idx = layout.line_at_y(local_y, self.line_starts.len());
@@ -2860,7 +2866,11 @@ impl CodeEditor {
                     } => {
                         let max_scroll =
                             (layout.total_height - layout.bounds.size.height).max(px(0.));
-                        let movable = px(layout.v_thumb.map_or(1., |(_, travel)| travel.max(1.)));
+                        let Some((_, travel)) = layout.v_thumb else {
+                            self.scroll_drag = None;
+                            return;
+                        };
+                        let movable = px(travel.max(1.));
                         if self.pager.current.is_some() {
                             self.seek_fraction(
                                 f32::from(start_scroll) + (event.position.y - start_y) / movable,
@@ -2881,10 +2891,11 @@ impl CodeEditor {
                         let max_scroll = (layout.max_line_width + px(CODE_RIGHT_PADDING)
                             - layout.code_bounds.size.width)
                             .max(px(0.));
-                        let track_w = (layout.code_bounds.size.width - px(16.)).max(px(30.));
-                        let thumb_w = layout.h_thumb.map_or(px(30.), |t| t.size.width);
-                        let movable = (track_w - thumb_w).max(px(1.));
-                        let delta = (event.position.x - start_x) / movable * max_scroll;
+                        let Some((_, travel)) = layout.h_thumb else {
+                            self.scroll_drag = None;
+                            return;
+                        };
+                        let delta = (event.position.x - start_x) / px(travel.max(1.)) * max_scroll;
                         self.scroll_x = (start_scroll + delta).clamp(px(0.), max_scroll);
                         self.follow_caret = false;
                         cx.notify();
@@ -3556,7 +3567,7 @@ impl Render for CodeEditor {
                                 .corner_radii(gpui::Corners::all(px(3.))),
                         );
                     }
-                    if let Some(h_thumb) = layout.h_thumb {
+                    if let Some((h_thumb, _)) = layout.h_thumb {
                         window.paint_quad(fill(h_thumb, rgba(t.scrollbar_thumb_rgba)));
                     }
                 });

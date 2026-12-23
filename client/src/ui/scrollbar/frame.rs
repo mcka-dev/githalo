@@ -158,7 +158,9 @@ impl<E: Scrollable> Element for ScrollFrame<E> {
         let height = f32::from(bounds.size.height);
         let scroll = self.scroll.as_ref()?;
         let (y, max, viewport, _) = scroll.metrics(height);
-        if compute_vscroll_thumb_geometry(y, max, viewport, height).is_none() {
+        if bounds.size.width < WIDTH
+            || compute_vscroll_thumb_geometry(y, max, viewport, height).is_none()
+        {
             scroll.set_dragging(false);
             return None;
         }

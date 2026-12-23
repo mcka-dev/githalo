@@ -206,7 +206,11 @@ impl DesktopView {
                 && project >= px(860. * scale)
                 && height >= px(640. * scale);
             center = center.child(if wide_working {
-                self.working_layout(project, height, cx)
+                // h excludes both tab rows. The window height still includes the
+                // title bar allowance and status bar, even with the Windows toolbar.
+                let chrome = (toolbar::TITLEBAR_HEIGHT + 1.625) * 16.;
+                let restore = if self.can_restore_location() { 32. } else { 0. };
+                self.working_layout(project, h - px((chrome + restore) * scale), cx)
             } else {
                 div()
                     .flex()

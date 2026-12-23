@@ -1292,6 +1292,7 @@ fn render_toc_panel(
                 .flex()
                 .flex_1()
                 .min_h_0()
+                .overflow_hidden()
                 .child(
                     div()
                         .id("md-toc-scroll")
@@ -1428,6 +1429,7 @@ impl Render for MarkdownPreview {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .overflow_hidden()
                 .child(
                     self.selectable(
                         div().flex().flex_1().min_w_0().min_h_0().child(

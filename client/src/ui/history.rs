@@ -41,7 +41,7 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
-use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
+use super::scrollbar::{ListScrollbar, horizontal_thumb, read_vscroll_metrics};
 use super::{
     ListPageDown, ListPageUp, LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext,
     LogSelectPrev,
@@ -5896,17 +5896,15 @@ impl SplitHScroll {
     }
 
     pub(super) fn begin_drag(&self, mouse_x: f32, track_left: f32, track_width: f32) -> bool {
-        let mut s = self.0.borrow_mut();
-        let pane = s.pane_width.max(1.0);
-        let content_raw = Self::content_px(s.max_cols);
-        let max = (content_raw - pane).max(0.0);
-        if max <= 0.5 || track_width <= 1.0 {
+        let (offset, max, content) = self.metrics();
+        let Some((x, thumb_w, travel)) = horizontal_thumb(offset, max, content, track_width) else {
+            return false;
+        };
+        if travel <= 0.5 {
             return false;
         }
-        let content = content_raw.max(pane);
-        let thumb_w = ((pane / content) * track_width).clamp(32.0, track_width);
-        let travel = (track_width - thumb_w).max(1.0);
-        let thumb_left = track_left + (s.offset_x / max) * travel;
+        let mut s = self.0.borrow_mut();
+        let thumb_left = track_left + x;
         let thumb_right = thumb_left + thumb_w;
         // If clicked outside the thumb, jump the thumb center to the click position first.
         if mouse_x < thumb_left || mouse_x > thumb_right {
@@ -7904,22 +7902,23 @@ pub(super) fn split_horizontal_scrollbar_with_center(
     h_scroll: &SplitHScroll,
     center_w: f32,
 ) -> Option<Div> {
-    let (offset_x, max_scroll, content_w) = h_scroll.metrics();
-    if max_scroll <= 0.5 {
+    if h_scroll.max_scroll() <= 0.5 {
         return None;
     }
-    let ratio = ((content_w - max_scroll) / content_w).clamp(0.08, 1.0);
-    let progress = (offset_x / max_scroll).clamp(0.0, 1.0);
 
     let make_track = |id: &'static str, hs: SplitHScroll| {
         let track_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>> =
             Rc::new(std::cell::Cell::new(None));
         let paint_bounds = track_bounds.clone();
-        div()
-            .id(id)
+        let paint_scroll = hs.clone();
+        let track = div().id(id);
+        #[cfg(all(test, windows))]
+        let track = crate::ui::repo_tabs::native_test::track(track);
+        track
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .px(px(6.))
             .flex()
             .items_center()
@@ -7929,15 +7928,19 @@ pub(super) fn split_horizontal_scrollbar_with_center(
                         paint_bounds.set(Some(bounds));
                     },
                     move |bounds, _, window, _| {
-                        let track_w = f32::from(bounds.size.width).max(1.0);
-                        let thumb_w = (ratio * track_w).clamp(32.0, track_w);
-                        let travel = (track_w - thumb_w).max(0.0);
-                        let x = f32::from(bounds.left()) + progress * travel;
-                        let y = f32::from(bounds.top())
-                            + (f32::from(bounds.size.height) - 6.0).max(0.0) * 0.5;
+                        let (offset, max, content) = paint_scroll.metrics();
+                        let Some((x, thumb_w, _)) =
+                            horizontal_thumb(offset, max, content, f32::from(bounds.size.width))
+                        else {
+                            return;
+                        };
+                        let y = bounds.center().y - px(3.);
                         window.paint_quad(
                             fill(
-                                Bounds::new(point(px(x), px(y)), size(px(thumb_w), px(6.0))),
+                                Bounds::new(
+                                    point(bounds.left() + px(x), y),
+                                    size(px(thumb_w), px(6.0)),
+                                ),
                                 rgba(theme().scrollbar_thumb_rgba),
                             )
                             .corner_radii(gpui::Corners::all(px(3.0))),
@@ -7982,6 +7985,7 @@ pub(super) fn attach_split_hscroll_handlers(container: Div, h_scroll: SplitHScro
     let up_hs = h_scroll.clone();
     let up_out_hs = h_scroll;
     container
+        .overflow_hidden()
         .relative()
         .child(
             // Register a Capture-phase ScrollWheel listener over the entire split diff container so
@@ -7991,6 +7995,7 @@ pub(super) fn attach_split_hscroll_handlers(container: Div, h_scroll: SplitHScro
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let wheel_hs = wheel_hs.clone();
+                    let bounds = bounds.intersect(&window.content_mask().bounds);
                     window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
                             return;
@@ -8059,12 +8064,16 @@ pub(super) fn diff_overview_ruler(
         scroll,
         move |bounds, window| {
             let t = theme();
-            let track_h = f32::from(bounds.size.height).max(1.);
+            let track_h = f32::from(bounds.size.height);
+            if track_h <= 0. || bounds.size.width <= px(4.) {
+                return;
+            }
             let total = total_rows as f32;
             for block in visible_blocks.iter() {
                 let y_start = (block.start_row as f32 / total) * track_h;
                 let y_end = ((block.end_row + 1) as f32 / total) * track_h;
-                let bar_h = (y_end - y_start).max(3.5);
+                let bar_h = (y_end - y_start).max(3.5).min(track_h);
+                let y_start = y_start.min(track_h - bar_h);
                 let color = match block.kind {
                     DiffBlockKind::Modified => t.diff_ruler_modified,
                     DiffBlockKind::Added => t.diff_ruler_added,
@@ -8073,7 +8082,7 @@ pub(super) fn diff_overview_ruler(
                 window.paint_quad(fill(
                     Bounds::new(
                         point(bounds.left() + px(2.), bounds.top() + px(y_start)),
-                        size((bounds.size.width - px(4.)).max(px(4.)), px(bar_h)),
+                        size(bounds.size.width - px(4.), px(bar_h)),
                     ),
                     rgb(color),
                 ));
@@ -8473,6 +8482,7 @@ fn render_unified_patch(
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .overflow_hidden()
         .bg(rgb(theme().panel))
         .child(attach_diff_selection_handlers(
             list_wrap,
@@ -9907,6 +9917,25 @@ fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_scroll_drag_matches_painted_thumb_on_narrow_and_wide_tracks() {
+        let scroll = SplitHScroll::new(10_000);
+        scroll.set_pane_width(120.);
+        assert!(!scroll.begin_drag(0., 0., 0.));
+        for track in [6., 16., 31., 32., 200., 1600.] {
+            let (offset, max, content) = scroll.metrics();
+            let (x, width, travel) = horizontal_thumb(offset, max, content, track).unwrap();
+            let mouse = x + width * 0.9;
+            assert!(scroll.begin_drag(mouse, 0., track));
+            assert_eq!(scroll.offset(), offset);
+            assert!(scroll.update_drag(mouse + travel));
+            assert!((scroll.offset() - max).abs() < 0.1);
+            assert!(scroll.update_drag(mouse));
+            assert_eq!(scroll.offset(), 0.);
+            scroll.end_drag();
+        }
+    }
 
     #[test]
     fn stash_marker_names_the_reflog_entry_and_snapshot() {

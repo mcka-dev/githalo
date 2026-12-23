@@ -452,7 +452,7 @@ impl DesktopView {
             ))
             .child(self.working_patch(width, cx))
             .map(|body| {
-                let max_journal = (height - top - min_diff_space - splitters).max(default_journal);
+                let max_journal = (height - top - min_diff_space - splitters).max(min_journal);
                 let journal = if collapsed {
                     header
                 } else {
@@ -477,6 +477,7 @@ impl DesktopView {
                         .id("working-journal")
                         .h(journal)
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .min_h_0()

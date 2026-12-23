@@ -4693,6 +4693,7 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .overflow_hidden()
             .child(
                 workspace_header(
                     tr!(COMMIT_WORKING_TREE_DIFF),
@@ -5712,6 +5713,7 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .overflow_hidden()
             .bg(rgb(theme().panel))
             .child(attach_diff_selection_handlers(
                 list_wrap,

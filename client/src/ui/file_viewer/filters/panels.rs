@@ -488,13 +488,19 @@ impl DesktopView {
             .w(px(12.))
             .flex_shrink_0()
             .h_full();
-        panel.child(div().flex().flex_1().min_h_0().child(list).child(
-            self.file_viewer_ui.filter_scrollbar.render(
-                track,
-                f.scroll.clone(),
-                |_, _| {},
-                |_| None,
-            ),
-        ))
+        panel.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list)
+                .child(self.file_viewer_ui.filter_scrollbar.render(
+                    track,
+                    f.scroll.clone(),
+                    |_, _| {},
+                    |_| None,
+                )),
+        )
     }
 }

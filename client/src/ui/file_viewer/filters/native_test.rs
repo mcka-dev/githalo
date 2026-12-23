@@ -162,7 +162,7 @@ fn native_files_filters_round_trip() {
             let background = cx.background_executor().clone();
             cx.spawn(async move |cx| {
                 let handle = opened.await.unwrap();
-                let mut previous_row = None;
+                let mut previous_rows = None;
                 let mut resizing_from = None;
                 for _ in 0..250 {
                     background.timer(Duration::from_millis(80)).await;
@@ -298,10 +298,13 @@ fn native_files_filters_round_trip() {
                                     let Some(first) = check_rows(ed) else {
                                         return false;
                                     };
-                                    if !ed.page_ready() || previous_row == Some(first) {
+                                    // A wrapped line can remain at the top when the next
+                                    // page reveals a new line at the bottom.
+                                    let rows = (first, ed.visible_filter_rows().last().unwrap().0);
+                                    if !ed.page_ready() || previous_rows == Some(rows) {
                                         return false;
                                     }
-                                    previous_row = Some(first);
+                                    previous_rows = Some(rows);
                                     if phase < 23 {
                                         let dy = [
                                             -80000., -90000., 130000., -1e8, 1e8, -60000., -90000.,

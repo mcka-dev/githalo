@@ -99,6 +99,88 @@ pub(super) fn check_working_commands(
 
 #[test]
 #[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
+fn native_working_scrollbar_bounds() {
+    use crate::ui::repo_tabs::native_test::{control_center, drag_down, measured, take_bounds};
+    let (_repo, target) = init_test_repo();
+    let root = target.root;
+    std::fs::write(root.join("file.txt"), "base\n").unwrap();
+    run_test_git(&root, &["add", "file.txt"]);
+    run_test_git(&root, &["commit", "-qm", "base"]);
+    std::fs::write(
+        root.join("file.txt"),
+        format!("{}\n", "long line ".repeat(120)).repeat(40),
+    )
+    .unwrap();
+    with_changed_files(root, async |handle, cx| {
+        let bg = cx.background_executor().clone();
+        handle
+            .update(cx, |v, w, cx| {
+                w.resize(gpui::size(px(1500.), px(900.)));
+                v.show_repo_view(Panel::Commit, cx);
+                v.task_workspace_active = true;
+                v.diff_side_by_side = true;
+                v.working_journal_collapsed = false;
+                v.working_files_height = px(300.);
+                v.preview_first_task_file();
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..100 {
+            bg.timer(Duration::from_millis(50)).await;
+            if measured("split-hscroll-left") && measured("working-journal-size") {
+                break;
+            }
+        }
+        for (scale, height) in [(100, 900.), (90, 660.), (130, 940.)] {
+            take_bounds("working-journal-size");
+            handle
+                .update(cx, |v, w, cx| {
+                    // Keep the Journal layout even at 130% on smaller desktops.
+                    v.sidebar_visible = scale != 130;
+                    v.ui_scale = scale;
+                    w.set_rem_size(px(16. * f32::from(scale) / 100.));
+                    w.resize(gpui::size(px(1500.), px(height)));
+                    cx.notify();
+                })
+                .unwrap();
+            bg.timer(Duration::from_millis(220)).await;
+            assert!(measured("working-journal-size"), "Journal at {scale}%");
+            for (grip, delta) in [
+                ("working-journal-size", -1000.),
+                ("working-journal-size", 1000.),
+                ("working-files-size", 1000.),
+            ] {
+                handle
+                    .update(cx, |_, w, cx| {
+                        drag_down(control_center(grip), px(delta), w, cx);
+                        w.refresh();
+                    })
+                    .unwrap();
+                bg.timer(Duration::from_millis(220)).await;
+                let edge = control_center("working-journal-size").y - SPLITTER_THICKNESS * 0.5;
+                let list = handle
+                    .update(cx, |v, _, _| {
+                        v.daily_ui.patch_scroll.0.borrow().base_handle.bounds()
+                    })
+                    .unwrap();
+                for id in ["split-hscroll-left", "split-hscroll-right"] {
+                    let track = take_bounds(id).unwrap();
+                    assert!(
+                        track.bottom() <= edge + px(0.01),
+                        "{id} {track:?} crosses {edge:?}"
+                    );
+                    assert!(
+                        list.bottom() <= track.top() && list.size.height >= px(16.),
+                        "{list:?} {track:?}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
 fn native_changed_files_folder_highlights() {
     let (_repo, target) = init_test_repo();
     let root = target.root;

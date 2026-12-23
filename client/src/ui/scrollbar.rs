@@ -56,6 +56,22 @@ pub(super) fn compute_vscroll_thumb_geometry(
     Some((thumb_offset_y, thumb_h, travel))
 }
 
+/// Use the same thumb and travel for painting and dragging, including narrow panes.
+pub(super) fn horizontal_thumb(
+    offset: f32,
+    max: f32,
+    content: f32,
+    track: f32,
+) -> Option<(f32, f32, f32)> {
+    if max <= 0.5 || track <= 4. || content <= 0. {
+        return None;
+    }
+    let ratio = ((content - max) / content).clamp(0.08, 1.);
+    let width = (ratio * track).clamp(32_f32.min(track * 0.75), track);
+    let travel = track - width;
+    Some(((offset / max).clamp(0., 1.) * travel, width, travel))
+}
+
 pub(super) fn track_click_offset(local_y: f32, thumb_h: f32, travel: f32, max_y: f32) -> f32 {
     if travel <= 0.5 {
         return 0.;
@@ -293,6 +309,7 @@ impl ListScrollbar {
         let down_vscroll = self.clone();
         let down_scroll = scroll.clone();
         track
+            .overflow_hidden()
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -300,14 +317,15 @@ impl ListScrollbar {
                     },
                     move |bounds, _, window, _| {
                         decorate(bounds, window);
-                        let track_h = f32::from(bounds.size.height).max(1.);
+                        let track_h = f32::from(bounds.size.height);
                         let (scroll_y, max_y, viewport_h, _) = paint_scroll.metrics(track_h);
                         if let Some((thumb_offset_y, thumb_h, _)) =
                             compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
                         {
                             let dragging = paint_vscroll.is_dragging();
                             let hovered = paint_vscroll.hovered();
-                            let thumb_w = (f32::from(bounds.size.width) - 6.0).clamp(6.0, 8.0);
+                            let width = f32::from(bounds.size.width);
+                            let thumb_w = (width - 6.).clamp(6., 8.).min(width);
                             let thumb_x = f32::from(bounds.left())
                                 + (f32::from(bounds.size.width) - thumb_w) * 0.5;
                             window.paint_quad(
@@ -391,6 +409,24 @@ impl ListScrollbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbs_stay_inside_short_tracks_even_at_the_end() {
+        for len in [0., 1., 4., 5., 8., 8.5, 12., 24., 31., 32., 42., 1000.] {
+            for max in [0., 1., 10_000.] {
+                for offset in [-1., 0., max / 2., max, max + 1.] {
+                    let horizontal = horizontal_thumb(offset, max, len + max, len);
+                    let vertical = compute_vscroll_thumb_geometry(offset, max, len, len);
+                    assert_eq!(horizontal.is_some(), max > 0. && len > 4.);
+                    assert_eq!(vertical.is_some(), max > 0. && len > 8.);
+                    for (start, size, travel) in [horizontal, vertical].into_iter().flatten() {
+                        assert!(start >= 0. && size > 0. && travel >= 0.);
+                        assert!(start + size <= len + 0.001);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn page_step_tracks_panel_height_and_row_scaling() {
