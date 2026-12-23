@@ -41,11 +41,14 @@ fn main() {
     };
 
     let platform = gpui_platform::current_platform(false);
-    let svg_fonts = ui::SvgFonts(platform.text_system());
+    let platform_fonts = platform.text_system();
     gpui::Application::with_platform(platform)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            cx.set_global(svg_fonts);
+            cx.set_global(ui::SvgFonts {
+                platform: platform_fonts,
+                text: cx.text_system().clone(),
+            });
             cx.set_window_appearance(initial_appearance);
             ui::bind_keys(cx);
             let (bounds, display_id) = ui::window_placement::restore(

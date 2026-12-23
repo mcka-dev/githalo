@@ -983,6 +983,9 @@ fn paint_pair(
                         ));
                     }
                 }
+            } else if matches!(&pic.texture, PictureTexture::Svg(preview) if preview.light_canvas())
+            {
+                window.paint_quad(fill(clip, rgb(0xffffff)));
             }
             match &pic.texture {
                 PictureTexture::Bitmap(image) => {

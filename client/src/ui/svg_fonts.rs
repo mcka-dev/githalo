@@ -5,7 +5,10 @@ use resvg::usvg::{self, FontData, FontFamily, FontKey, FontResolver};
 
 /// Share GPUI's platform font cache with the SVG parser, including fallback faces.
 #[derive(Clone)]
-pub(crate) struct SvgFonts(pub Arc<dyn PlatformTextSystem>);
+pub(crate) struct SvgFonts {
+    pub platform: Arc<dyn PlatformTextSystem>,
+    pub text: Arc<gpui::TextSystem>,
+}
 
 impl gpui::Global for SvgFonts {}
 
@@ -20,7 +23,7 @@ impl FontResolver for SvgFonts {
             },
             ..Default::default()
         };
-        let generic = |family| self.0.generic_font_family(family);
+        let generic = |family| self.platform.generic_font_family(family);
         font.families()
             .iter()
             .chain([&FontFamily::SansSerif])
@@ -33,7 +36,7 @@ impl FontResolver for SvgFonts {
                     FontFamily::Cursive => generic(GenericFontFamily::Cursive)?,
                     FontFamily::Fantasy => generic(GenericFontFamily::Fantasy)?,
                 };
-                self.0
+                self.platform
                     .font_id(&descriptor)
                     .ok()
                     .map(|id| FontKey(id.0 as u64))
@@ -42,12 +45,12 @@ impl FontResolver for SvgFonts {
 
     fn select_fallback(&self, ch: char, _: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
         let ids: Vec<_> = used.iter().map(|key| FontId(key.0 as usize)).collect();
-        let id = self.0.fallback_font(*ids.first()?, ch, &ids)?;
+        let id = self.platform.fallback_font(*ids.first()?, ch, &ids)?;
         Some(FontKey(id.0 as u64))
     }
 
     fn load(&self, key: FontKey) -> Option<FontData> {
-        let face = self.0.font_data(FontId(key.0 as usize))?;
+        let face = self.platform.font_data(FontId(key.0 as usize))?;
         Some(FontData {
             data: face.data,
             index: face.index,

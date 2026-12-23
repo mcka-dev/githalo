@@ -1,7 +1,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use githalo::image_diff::{MAX_TEXTURE, Problem};
 use gpui::{App, Bounds, ImageFrame, Pixels, RenderImage, Size, Window, point, px, size};
@@ -12,11 +12,15 @@ use resvg::{
 
 use super::{DecodeGate, DecodePermit};
 
+mod labels;
+
 const SINGLE_TEXTURE_PIXELS: i64 = 8 * 1024 * 1024;
 const TILE_EDGE: i32 = 512;
+const SETTLE: Duration = Duration::from_millis(60);
 
 pub(super) struct Document {
     tree: Arc<usvg::Tree>,
+    light_canvas: bool,
     pub(super) bytes: usize,
 }
 
@@ -44,13 +48,20 @@ impl Document {
         if let Some(fonts) = fonts {
             resolvers.font = fonts;
         }
-        let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
-            .map_err(|_| Problem::Invalid)?;
+        let source = std::str::from_utf8(bytes).map_err(|_| Problem::Invalid)?;
+        let labeled = fonts.and_then(|fonts| labels::convert(source, &fonts.text));
+        let tree = usvg::Tree::from_str(
+            labeled.as_deref().unwrap_or(source),
+            &usvg::Options::default(),
+            &resolvers,
+        )
+        .map_err(|_| Problem::Invalid)?;
         if tree.size().width().max(tree.size().height()) > 1_000_000. {
             return Err(Problem::TooLarge);
         }
         Ok(Self {
             tree: Arc::new(tree),
+            light_canvas: labels::light_canvas(source),
             bytes: bytes.len(),
         })
     }
@@ -110,9 +121,10 @@ impl Plan {
                 step: MAX_TEXTURE as i32,
             });
         }
-        let step = TILE_EDGE;
-        let floor = |n: i32| n / step * step;
-        let ceil = |n: i32| floor(n - 1) + step;
+        // Keep interior tiles aligned for reuse, trim excess work at the edges.
+        let alignment = TILE_EDGE / 2;
+        let floor = |n: i32| n / alignment * alignment;
+        let ceil = |n: i32| floor(n - 1) + alignment;
         let region = IntRect::from_ltrb(
             floor(visible.left()),
             floor(visible.top()),
@@ -123,7 +135,7 @@ impl Plan {
             scale,
             canvas,
             region,
-            step,
+            step: TILE_EDGE,
         })
     }
 
@@ -144,17 +156,26 @@ impl Plan {
     fn tiles(self) -> impl Iterator<Item = IntRect> {
         let r = self.region;
         let step = self.step as usize;
-        (r.top()..r.bottom()).step_by(step).flat_map(move |y| {
-            (r.left()..r.right()).step_by(step).map(move |x| {
-                IntRect::from_ltrb(
-                    x,
-                    y,
-                    (x + self.step).min(r.right()),
-                    (y + self.step).min(r.bottom()),
-                )
-                .unwrap()
+        let start = move |p| {
+            if self.step == TILE_EDGE {
+                p / TILE_EDGE * TILE_EDGE
+            } else {
+                p
+            }
+        };
+        (start(r.top())..r.bottom())
+            .step_by(step)
+            .flat_map(move |y| {
+                (start(r.left())..r.right()).step_by(step).map(move |x| {
+                    IntRect::from_ltrb(
+                        x.max(r.left()),
+                        y.max(r.top()),
+                        (x + self.step).min(r.right()),
+                        (y + self.step).min(r.bottom()),
+                    )
+                    .unwrap()
+                })
             })
-        })
     }
 }
 
@@ -174,7 +195,7 @@ impl Tile {
         for pixel in bytes.as_chunks_mut::<4>().0 {
             match pixel[3] {
                 0 => (),
-                255 => *pixel = [pixel[2], pixel[1], pixel[0], 255],
+                255 => pixel.swap(0, 2),
                 _ => gpui::swap_rgba_pa_to_bgra(pixel),
             }
         }
@@ -208,6 +229,7 @@ pub(super) struct Preview {
     overview: OnceCell<Frame>,
     frame: RefCell<Option<Frame>>,
     task: RefCell<Option<gpui::Task<()>>>,
+    settle_until: Cell<Option<Instant>>,
     failure: Cell<Option<Problem>>,
 }
 
@@ -220,6 +242,7 @@ impl Preview {
             overview: OnceCell::new(),
             frame: RefCell::new(None),
             task: RefCell::new(None),
+            settle_until: Cell::new(None),
             failure: Cell::new(None),
         }
     }
@@ -236,6 +259,10 @@ impl Preview {
         self.failure.get()
     }
 
+    pub(super) fn light_canvas(&self) -> bool {
+        self.document.light_canvas
+    }
+
     pub(super) fn display_metrics(&self) -> Option<(u32, u32, f32)> {
         let plan = self.wanted.get()?;
         Some((plan.canvas.width(), plan.canvas.height(), plan.scale))
@@ -248,6 +275,7 @@ impl Preview {
     }
 
     pub(super) fn cancel_pending(&self) {
+        self.settle_until.set(None);
         if self.task.borrow_mut().take().is_some() {
             self.wanted.set(None);
         }
@@ -277,19 +305,11 @@ impl Preview {
             filtered,
             [current, self.wanted.get()],
         );
-        let previous = self.wanted.replace(wanted);
-        if previous != wanted {
-            // Cancel pending tiles on zoom. An active decoder retains its permit until it returns.
-            self.task.borrow_mut().take();
-            self.failure.set(None);
-            if let Some(plan) = wanted
-                && current != wanted
-            {
-                self.schedule(plan, window, cx);
-            }
-            if previous.map(|p| p.scale) != wanted.map(|p| p.scale) {
-                window.request_animation_frame();
-            }
+        if self.wanted.get().map(|p| p.scale) != wanted.map(|p| p.scale) {
+            window.request_animation_frame();
+        }
+        if self.request(wanted, current) {
+            self.schedule(window, cx);
         }
         let snap = |p: Pixels| px((f32::from(p) * dpi).round() / dpi);
         Bounds::new(
@@ -329,21 +349,37 @@ impl Preview {
         }
     }
 
-    fn schedule(self: &Rc<Self>, plan: Plan, window: &mut Window, cx: &mut App) {
+    // Keep one task through a gesture. A running tile finishes before we start another.
+    fn request(&self, wanted: Option<Plan>, current: Option<Plan>) -> bool {
+        if self.wanted.replace(wanted) != wanted {
+            self.failure.set(None);
+            if wanted.is_none() || current == wanted {
+                self.task.borrow_mut().take();
+                self.settle_until.set(None);
+            } else if self.overview.get().is_some() || current.is_some() {
+                self.settle_until.set(Some(Instant::now() + SETTLE));
+            }
+        }
+        wanted.is_some()
+            && current != wanted
+            && self.failure.get().is_none()
+            && self.task.borrow().is_none()
+    }
+
+    fn schedule(self: &Rc<Self>, window: &mut Window, cx: &mut App) {
         let weak = Rc::downgrade(self);
         let (acquire, release) = self.gate.clone();
         let executor = cx.background_executor().clone();
         let tree = self.document.tree.clone();
-        let zooming = self
-            .frame
-            .borrow()
-            .as_ref()
-            .or(self.overview.get())
-            .is_some_and(|frame| frame.plan.scale != plan.scale);
         let task = window.spawn(cx, async move |cx| {
-            if zooming {
-                executor.timer(Duration::from_millis(70)).await;
+            while let Some(until) = weak.upgrade().and_then(|p| p.settle_until.take()) {
+                executor
+                    .timer(until.saturating_duration_since(Instant::now()))
+                    .await;
             }
+            let Some(plan) = weak.upgrade().and_then(|p| p.wanted.get()) else {
+                return;
+            };
             let mut tiles = Vec::new();
             let mut error = None;
             for rect in plan.tiles() {
@@ -351,7 +387,7 @@ impl Preview {
                     return;
                 };
                 if preview.wanted.get() != Some(plan) {
-                    return;
+                    break;
                 }
                 if let Some(tile) = preview
                     .frame
@@ -367,6 +403,9 @@ impl Preview {
                     return;
                 }
                 let permit = DecodePermit(release.clone());
+                if !weak.upgrade().is_some_and(|p| p.wanted.get() == Some(plan)) {
+                    break;
+                }
                 let tree = tree.clone();
                 let result = executor
                     .spawn(async move {
@@ -386,11 +425,14 @@ impl Preview {
                 let Some(preview) = weak.upgrade() else {
                     return;
                 };
-                if preview.wanted.get() != Some(plan) {
-                    return;
+                let current = preview.wanted.get() == Some(plan);
+                if current {
+                    preview.failure.set(error);
                 }
-                preview.failure.set(error);
-                if error.is_none() {
+                // Preserve the initial fit as a fallback if zoom began during its render.
+                if error.is_none()
+                    && (current || (plan.is_overview() && preview.loading() && !tiles.is_empty()))
+                {
                     let frame = Frame { plan, tiles };
                     if preview.overview.get().is_none() && plan.is_overview() {
                         let _ = preview.overview.set(frame);
@@ -416,6 +458,31 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the Windows platform font system"]
+    fn windows_svg_labels() {
+        let platform = gpui_platform::current_platform(false);
+        let fonts = crate::ui::SvgFonts {
+            platform: platform.text_system(),
+            text: Arc::new(gpui::TextSystem::new(platform.text_system())),
+        };
+        let example = r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+        <g transform="translate(20 10)"><foreignObject width="120" height="48">
+        <div xmlns="http://www.w3.org/1999/xhtml"><span><p>Запрос × 2<br/>да &amp; нет</p></span></div>
+        </foreignObject></g><text x="20" y="90">Пример</text></svg>"#;
+        let doc = Document::parse_with_fonts(example.as_bytes(), Some(&fonts)).unwrap();
+        let tile =
+            Tile::render(&doc.tree, 1., IntRect::from_xywh(0, 0, 160, 100).unwrap()).unwrap();
+        for y in [10, 34, 72] {
+            let ink = (y..y + 24)
+                .flat_map(|y| (20..140).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixel(&tile, x, y)[3] > 64)
+                .count();
+            assert!(ink > 50, "missing text at {y}");
+        }
+    }
 
     #[test]
     #[ignore = "manual SVG raster timing"]
@@ -523,6 +590,76 @@ mod tests {
                 assert!(plan.region.height() < px);
             }
         }
+    }
+
+    #[test]
+    fn zoom_and_pan_reuse_one_pending_task_and_return_to_cached_fit() {
+        let doc = Document::parse(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"/>"#,
+        )
+        .unwrap();
+        let preview = Preview::new(doc, async_channel::bounded(1));
+        let clip = area(0., 0., 500., 500.);
+        let plan = |x, scale| {
+            Plan::new(
+                area(x, 0., 1000. * scale, 1000. * scale),
+                clip,
+                scale,
+                1.,
+                false,
+                [None; 2],
+            )
+            .unwrap()
+        };
+        let fit = plan(0., 0.5);
+        assert!(preview.request(Some(fit), None));
+        assert!(preview.settle_until.get().is_none());
+        preview
+            .overview
+            .set(Frame {
+                plan: fit,
+                tiles: vec![],
+            })
+            .ok()
+            .unwrap();
+        assert!(preview.request(Some(plan(0., 2.)), None));
+        assert!(preview.settle_until.get().is_some());
+        preview.task.replace(Some(gpui::Task::ready(())));
+        for i in 1..=200 {
+            let target = plan(-i as f32 * 5., 2.);
+            assert!(!preview.request(Some(target), None));
+            assert_eq!(preview.wanted.get(), Some(target));
+        }
+        assert!(!preview.request(Some(fit), Some(fit)));
+        assert!(preview.task.borrow().is_none());
+        assert!(preview.settle_until.get().is_none());
+    }
+
+    #[test]
+    fn partial_edge_tiles_cover_the_viewport_and_keep_interior_tiles_aligned() {
+        let clip = area(0., 0., 1280., 800.);
+        let plan = Plan::new(
+            area(-3456., -3696., 8192., 8192.),
+            clip,
+            8.,
+            1.,
+            true,
+            [None; 2],
+        )
+        .unwrap();
+        let visible = IntRect::from_xywh(3456, 3696, 1280, 800).unwrap();
+        assert!(plan.region.contains(&visible));
+        assert_eq!(plan.region.width(), 1536);
+        let pixels = |r: IntRect| r.width() * r.height();
+        assert_eq!(plan.tiles().map(pixels).sum::<u32>(), pixels(plan.region));
+        assert_eq!(
+            plan.tiles()
+                .filter_map(|r| r.intersect(&visible))
+                .map(pixels)
+                .sum::<u32>(),
+            pixels(visible)
+        );
+        assert!(plan.tiles().any(|r| r.left() == 4096 && r.width() == 512));
     }
 
     #[test]
