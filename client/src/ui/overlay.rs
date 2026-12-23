@@ -300,7 +300,7 @@ pub(super) enum Dialog {
     UnsavedChanges(PendingDirtyAction),
     ErrorDetail {
         title: String,
-        content: String,
+        content: super::DetailText,
     },
 }
 

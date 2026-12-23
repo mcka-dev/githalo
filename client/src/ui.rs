@@ -140,6 +140,58 @@ use text_field::TextField;
 use toolbar::PickerKind;
 use worktrees::WorktreesUi;
 
+struct DetailText {
+    text: gpui::SharedString,
+    color: u32,
+    highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>,
+}
+
+impl DetailText {
+    fn message(text: String, color: u32) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            highlights: Vec::new(),
+        }
+    }
+
+    fn diagnostics<'a>(
+        messages: impl Iterator<Item = &'a githalo::git::diagnostics::Diagnostic>,
+    ) -> Self {
+        let palette = theme();
+        let mut text = String::new();
+        let mut highlights = Vec::new();
+        for message in messages {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            let base = text.len();
+            text.push_str(&message.detail);
+            let start = base + message.message_start;
+            let warnings = base + message.warning_start;
+            for (range, color) in [
+                (start..warnings, palette.error),
+                (warnings..text.len(), palette.warning),
+            ] {
+                if !range.is_empty() {
+                    highlights.push((
+                        range,
+                        gpui::HighlightStyle {
+                            color: Some(rgb(color).into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        Self {
+            text: text.into(),
+            color: palette.text,
+            highlights,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(super) enum StashSubTab {
     #[default]
@@ -3097,7 +3149,7 @@ impl DesktopView {
                         view.open_confirmation(
                             Dialog::ErrorDetail {
                                 title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
-                                content: err,
+                                content: DetailText::message(err, theme().error),
                             },
                             window,
                             cx,
@@ -3256,14 +3308,14 @@ impl DesktopView {
             )
     }
 
-    pub(super) fn error_detail_dialog(
+    fn error_detail_dialog(
         &self,
         title: &str,
-        content: &str,
+        content: &DetailText,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let copy_text = content.to_owned();
+        let copy_text = content.text.clone();
         div()
             .flex()
             .flex_col()
@@ -3282,8 +3334,11 @@ impl DesktopView {
                     .font_family(history::mono_font())
                     .text_size(px(11.5))
                     .line_height(px(17.))
-                    .text_color(rgb(theme().text))
-                    .child(content.to_owned()),
+                    .text_color(rgb(content.color))
+                    .child(
+                        gpui::StyledText::new(content.text.clone())
+                            .with_highlights(content.highlights.iter().cloned()),
+                    ),
             )
             .child(
                 div()
@@ -3293,7 +3348,9 @@ impl DesktopView {
                     .child(
                         text_button("error-detail-copy", tr!(WINDOW_COPY_DETAILS), false).on_click(
                             cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ));
                                 view.notice = Some(tr!(WINDOW_COPIED_CLIPBOARD).to_owned());
                                 cx.notify();
                             }),
@@ -4061,12 +4118,7 @@ impl DesktopView {
                         .button_feedback()
                         .child(format!("{label} ({})", self.git_diagnostics.len()))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            let content = view
-                                .git_diagnostics
-                                .iter()
-                                .map(|d| d.detail.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n\n");
+                            let content = DetailText::diagnostics(view.git_diagnostics.iter());
                             view.open_confirmation(
                                 Dialog::ErrorDetail {
                                     title: label.into(),
@@ -4194,7 +4246,7 @@ impl DesktopView {
                                 view.open_confirmation(
                                     Dialog::ErrorDetail {
                                         title: detail_title.clone(),
-                                        content: message.clone(),
+                                        content: DetailText::message(message.clone(), color),
                                     },
                                     window,
                                     cx,
@@ -4579,6 +4631,44 @@ mod tests {
         WindowCloseAction, format_sync_badge_count, should_reload_on_window_activation,
         window_close_action,
     };
+
+    #[test]
+    fn diagnostic_details_preserve_copy_text_and_status_colors() {
+        use githalo::git::diagnostics::Diagnostic;
+        let path = "D:/проект\n";
+        let error = "fatal: отказ\n";
+        let warning = "warning: invalid ref";
+        let messages = [
+            Diagnostic {
+                detail: format!("{path}{error}{warning}"),
+                error: true,
+                message_start: path.len(),
+                warning_start: path.len() + error.len(),
+            },
+            Diagnostic {
+                detail: warning.into(),
+                error: false,
+                message_start: 0,
+                warning_start: 0,
+            },
+        ];
+        let body = super::DetailText::diagnostics(messages.iter());
+        let palette = super::theme();
+        assert_eq!(
+            body.text.as_str(),
+            format!("{path}{error}{warning}\n\n{warning}")
+        );
+        assert_eq!(body.color, palette.text);
+        assert_eq!(body.highlights.len(), 3);
+        for ((range, style), (expected, color)) in body.highlights.iter().zip([
+            (error, palette.error),
+            (warning, palette.warning),
+            (warning, palette.warning),
+        ]) {
+            assert_eq!(&body.text[range.clone()], expected);
+            assert_eq!(style.color, Some(gpui::rgb(color).into()));
+        }
+    }
 
     #[test]
     fn close_exits_fullscreen_diff_before_asking_about_edits() {

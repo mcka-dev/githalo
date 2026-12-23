@@ -8,6 +8,9 @@ use std::{io::Read, path::Path, process::Command, sync::Mutex};
 pub struct Diagnostic {
     pub error: bool,
     pub detail: String,
+    // Byte offsets in the redacted detail: optional path, errors, warnings.
+    pub message_start: usize,
+    pub warning_start: usize,
 }
 
 // The desktop has one main status bar. Git workers must never block on it.
@@ -31,16 +34,14 @@ pub(crate) fn report(command: &Command, stderr: &[u8]) {
 
 // Optional decorations have no error surface of their own.
 pub(crate) fn background_error(root: &Path, detail: &str) {
+    let mut text = format!("{}\n", root.display());
+    let message_start = text.len();
+    text.extend(redact_urls_in_text(detail).chars().take(2048));
     send(Diagnostic {
         error: true,
-        detail: format!(
-            "{}\n{}",
-            root.display(),
-            redact_urls_in_text(detail)
-                .chars()
-                .take(2048)
-                .collect::<String>()
-        ),
+        message_start,
+        warning_start: text.len(),
+        detail: text,
     });
 }
 
@@ -102,12 +103,27 @@ fn diagnostic(command: &Command, bytes: &[u8]) -> Option<Diagnostic> {
         return None;
     }
     // Never log arguments, environment variables, credentials or file contents.
+    let mut detail = String::new();
     if let Some(root) = worktree(command) {
-        lines.insert(0, redact_urls_in_text(&root.to_string_lossy()));
+        detail.push_str(&redact_urls_in_text(&root.to_string_lossy()));
+        detail.push('\n');
+    }
+    let message_start = detail.len();
+    let mut warning_start = None;
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            detail.push('\n');
+        }
+        if index == errors {
+            warning_start = Some(detail.len());
+        }
+        detail.push_str(line);
     }
     Some(Diagnostic {
         error: errors > 0,
-        detail: lines.join("\n"),
+        message_start,
+        warning_start: warning_start.unwrap_or(detail.len()),
+        detail,
     })
 }
 
@@ -139,6 +155,23 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_ranges_separate_path_errors_and_warnings() {
+        let mut git = Command::new("git");
+        git.args(["-C", "проект", "push"]);
+        let d = diagnostic(
+            &git,
+            "предупреждение: текст\nremote: fatal: отказ\nerror: failed".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(&d.detail[..d.message_start], "проект\n");
+        assert_eq!(
+            &d.detail[d.message_start..d.warning_start],
+            "remote: fatal: отказ\nerror: failed\n"
+        );
+        assert_eq!(&d.detail[d.warning_start..], "предупреждение: текст");
+    }
+
+    #[test]
     fn errors_remain_visible_after_many_warnings() {
         let mut log = (0..15)
             .map(|i| format!("warning: {i}\n"))
@@ -146,6 +179,11 @@ mod tests {
         log.push_str("remote: fatal: rejected");
         let d = diagnostic(&Command::new("git"), log.as_bytes()).unwrap();
         assert!(d.error && d.detail.starts_with("remote: fatal: rejected"));
+        assert_eq!(d.message_start, 0);
+        assert_eq!(
+            d.detail[d.warning_start..].lines().next(),
+            Some("warning: 0")
+        );
         assert_eq!(d.detail.lines().count(), 8);
     }
 
@@ -156,6 +194,7 @@ mod tests {
         assert!(diagnostic(&git, b"Receiving objects: 10%\rremote: done\n").is_none());
         let d = diagnostic(&git, b"remote: warning: https://user:secret@example.com/path?token=hidden\nwarning: extra\nwarning: extra").unwrap();
         assert!(!d.error);
+        assert_eq!(d.message_start, d.warning_start);
         assert_eq!(
             d.detail,
             "repo\nremote: warning: https://***@example.com/path\nwarning: extra"
