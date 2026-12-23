@@ -1357,24 +1357,36 @@ impl Inspector {
             - refs.map_or(px(0.), |r| r.width + SPLITTER_THICKNESS)
             - details.width
             - SPLITTER_THICKNESS;
-        let format = self
+        let (format, refs_right) = self
             .owner
             .upgrade()
-            .map(|owner| owner.read(cx).commit_time_format)
+            .map(|owner| {
+                let view = owner.read(cx);
+                (view.commit_time_format, view.graph_refs_right)
+            })
             .unwrap_or_default();
         let graph = if log.visible.is_none() {
             log.graph.clone()
         } else {
             None
         };
-        let mut columns = history::LogColumns::new(width, graph, format, log.stashes.clone());
+        let mut columns =
+            history::LogColumns::new(width, graph, format, refs_right, log.stashes.clone());
         columns.tag_groups = Some(log.tag_groups.clone());
-        let header = columns.header(cx, |view, format, cx| {
-            let _ = view
-                .owner
-                .update(cx, |v, cx| v.set_commit_time_format(format, cx));
-            cx.notify();
-        });
+        let header = columns.header(
+            cx,
+            |view, format, cx| {
+                let _ = view
+                    .owner
+                    .update(cx, |v, cx| v.set_commit_time_format(format, cx));
+                cx.notify();
+            },
+            |view, cx| {
+                let _ = view
+                    .owner
+                    .update(cx, DesktopView::toggle_graph_refs_position);
+            },
+        );
         let commits = columns
             .list(
                 "inspector-history",

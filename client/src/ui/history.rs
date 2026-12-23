@@ -1236,6 +1236,7 @@ impl DesktopView {
             width,
             graph,
             self.commit_time_format,
+            self.graph_refs_right,
             self.workspace.stashes.graph.clone(),
         );
         columns.checks = self
@@ -1247,7 +1248,13 @@ impl DesktopView {
             .map(|(_, map)| map.clone());
         columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
         let graph_width = columns.graph_width;
-        let header_row = (count > 0).then(|| columns.header(cx, Self::set_commit_time_format));
+        let header_row = (count > 0).then(|| {
+            columns.header(
+                cx,
+                Self::set_commit_time_format,
+                Self::toggle_graph_refs_position,
+            )
+        });
 
         let content = if count == 0
             && self.workspace.history_loading
@@ -1496,6 +1503,14 @@ impl DesktopView {
         let label = format!("{title} {suffix}");
         let suffix_range = title.len() + 1..label.len();
         let branch = self.log_worktree_branch().unwrap_or("HEAD");
+        let badge = || {
+            let badge = ref_pill(CommitRefKind::Head, branch)
+                .id("log-working-branch")
+                .tooltip(tooltip(branch.to_owned()));
+            #[cfg(all(test, windows))]
+            let badge = super::repo_tabs::native_test::track(badge);
+            badge
+        };
         log_entry()
             .id("log-working-tree")
             .role(Role::ListItem)
@@ -1509,19 +1524,17 @@ impl DesktopView {
             .selectable_button_feedback(selected)
             .font_weight(FontWeight::SEMIBOLD)
             .child(graph::working_tree_cell(graph, width, count > 0))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(StyledText::new(label).with_highlights([(
-                        suffix_range,
-                        HighlightStyle {
-                            color: Some(rgb(theme().link).into()),
-                            ..Default::default()
-                        },
-                    )])),
-            )
-            .child(head_pill(branch))
+            .when(!self.graph_refs_right, |row| row.child(badge()))
+            .child(div().flex_auto().min_w_0().truncate().child(
+                StyledText::new(label).with_highlights([(
+                    suffix_range,
+                    HighlightStyle {
+                        color: Some(rgb(theme().link).into()),
+                        ..Default::default()
+                    },
+                )]),
+            ))
+            .when(self.graph_refs_right, |row| row.child(badge()))
     }
 
     fn resolve_selected_commits(&self) -> Vec<&Commit> {
@@ -2107,7 +2120,8 @@ impl DesktopView {
                                     .gap(px(5.))
                                     .min_w_0()
                                     .children(commit.refs.iter().take(2).map(|reference| {
-                                        ref_pill_compact(reference).max_w(relative(0.28))
+                                        ref_pill(reference.kind, &reference.name)
+                                            .max_w(relative(0.28))
                                     }))
                                     .child(
                                         elide(subject(commit).to_owned())
@@ -3115,7 +3129,7 @@ impl DesktopView {
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
             }))
-            .child(ref_pill_full(reference))
+            .child(ref_pill(reference.kind, name).max_w_full())
             .on_click(cx.listener(move |view, _, _, cx| {
                 if view.history_details.holding {
                     return;
@@ -4168,6 +4182,7 @@ pub(super) struct LogColumns {
     graph_width: f32,
     author_width: Option<Pixels>,
     time_format: CommitTimeFormat,
+    refs_right: bool,
     now: chrono::DateTime<chrono::Local>,
 }
 
@@ -4176,6 +4191,7 @@ impl LogColumns {
         width: Pixels,
         graph: Option<graph::Graph>,
         time_format: CommitTimeFormat,
+        refs_right: bool,
         stashes: Arc<githalo::stash::StashGraph>,
     ) -> Self {
         let natural_width = graph.as_ref().map_or(18., |g| g.width);
@@ -4194,6 +4210,7 @@ impl LogColumns {
                 None
             },
             time_format,
+            refs_right,
             now: chrono::Local::now(),
         }
     }
@@ -4202,6 +4219,7 @@ impl LogColumns {
         &self,
         cx: &mut Context<T>,
         set_format: impl Fn(&mut T, CommitTimeFormat, &mut Context<T>) + 'static,
+        toggle_refs: impl Fn(&mut T, &mut Context<T>) + 'static,
     ) -> Div {
         let width = self.width;
         let graph_width = self.graph_width;
@@ -4223,7 +4241,33 @@ impl LogColumns {
                     .whitespace_nowrap()
                     .child(tr!(LOG_GRAPH)),
             )
-            .child(div().flex_1().min_w_0().child(tr!(LOG_SUBJECT)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(elide(tr!(LOG_SUBJECT)))
+                    .when(width >= px(315.), |row| {
+                        let (side, hint) = if self.refs_right {
+                            (tr!(COMMON_RIGHT), tr!(LOG_MOVE_REFS_LEFT))
+                        } else {
+                            (tr!(COMMON_LEFT), tr!(LOG_MOVE_REFS_RIGHT))
+                        };
+                        let button = icon_button("log-ref-position", Icon::Branch, hint)
+                            .h(px(22.))
+                            .w_auto()
+                            .px(px(4.))
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .child(side)
+                            .on_click(cx.listener(move |view, _, _, cx| toggle_refs(view, cx)));
+                        #[cfg(all(test, windows))]
+                        let button = super::repo_tabs::native_test::track(button);
+                        row.child(button)
+                    }),
+            )
             .when_some(self.author_width, |r, author_width| {
                 r.child(
                     div()
@@ -4364,7 +4408,7 @@ impl LogColumns {
                             )
                         },
                     )
-                    .child(commit_subject(commit))
+                    .when(self.refs_right, |row| row.child(commit_subject(commit)))
                     .when(width >= px(315.), |mut row| {
                         let mut refs = refs.peekable();
                         let mut offset = 0;
@@ -4440,22 +4484,31 @@ impl LogColumns {
                                     .and_then(|tags| tags.get(&r.name))
                                     .and_then(|d| d.short_name.as_deref())
                             {
-                                compact_tag(short)
+                                ref_pill(r.kind, short)
                             } else {
-                                ref_pill_compact(r)
+                                ref_pill(r.kind, &r.name)
                             }
-                            .max_w(px(92.));
-                            row = row.child(
+                            .min_w(px(36.))
+                            .id(("log-ref", start))
+                            .tooltip(tooltip(r.name.clone()))
+                            .when_some(GraphBranch::reference(r), &bind_branch);
+                            #[cfg(all(test, windows))]
+                            let badge = if source == 0 {
+                                super::repo_tabs::native_test::track_as(
+                                    badge,
+                                    format!("log-tip-{start}").into(),
+                                )
+                            } else {
                                 badge
-                                    .id(("log-ref", start))
-                                    .when_some(GraphBranch::reference(r), &bind_branch),
-                            );
+                            };
+                            row = row.child(badge);
                         }
                         let extra_refs = refs.count();
                         row.when(extra_refs > 0, |row| {
                             row.child(menu(offset, usize::MAX, format!("+{extra_refs}")))
                         })
-                    }),
+                    })
+                    .when(!self.refs_right, |row| row.child(commit_subject(commit))),
             )
             .when_some(self.author_width, |row, author_width| {
                 row.child(
@@ -4495,7 +4548,7 @@ impl LogColumns {
 pub(super) fn commit_subject(commit: &Commit) -> Div {
     if commit.stash == Some(githalo::stash::StashPart::Unstaged) {
         return elide(subject(commit).to_owned())
-            .flex_1()
+            .flex_auto()
             .text_color(rgb(theme().muted));
     }
     render_styled_subject(subject(commit)).when(commit.is_unpushed, |title| {
@@ -4533,13 +4586,13 @@ fn render_styled_subject(raw: &str) -> Div {
                 ),
             ];
             return div()
-                .flex_1()
+                .flex_auto()
                 .min_w_0()
                 .truncate()
                 .child(StyledText::new(full).with_highlights(highlights));
         }
     }
-    elide(raw.to_owned()).flex_1()
+    elide(raw.to_owned()).flex_auto()
 }
 
 pub(super) fn author_avatar(commit: &Commit, size_px: f32) -> impl IntoElement {
@@ -4635,54 +4688,6 @@ fn middle_truncate_branch(name: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-fn head_pill(name: &str) -> Div {
-    pill(
-        format!("● {}", middle_truncate_branch(name, 24)),
-        theme().brand_bg,
-        theme().brand_border,
-        theme().brand_text,
-    )
-    .font_weight(FontWeight::MEDIUM)
-    .max_w(px(210.))
-    .truncate()
-}
-
-/// Compact ref badge for single-line commit log rows: middle-truncates long names so the
-/// distinguishing trailing part stays visible without starving the commit subject.
-pub(super) fn ref_pill_compact(reference: &CommitRef) -> Div {
-    match reference.kind {
-        CommitRefKind::Head => head_pill(&reference.name),
-        CommitRefKind::LocalBranch => pill(
-            middle_truncate_branch(&reference.name, 24),
-            theme().accent_bg,
-            theme().accent_border,
-            theme().link,
-        )
-        .max_w(px(200.))
-        .truncate(),
-        CommitRefKind::RemoteBranch => pill(
-            middle_truncate_branch(&reference.name, 26),
-            theme().remote_bg,
-            theme().remote_border,
-            theme().remote_text,
-        )
-        .max_w(px(220.))
-        .truncate(),
-        CommitRefKind::Tag => compact_tag(&reference.name),
-    }
-}
-
-fn compact_tag(name: &str) -> Div {
-    pill(
-        format!("⚑ {}", middle_truncate_branch(name, 20)),
-        theme().warn_bg,
-        theme().warn_border,
-        theme().warning,
-    )
-    .max_w(px(170.))
-    .truncate()
-}
-
 fn containing_refs_summary(branches: usize, tags: usize, locale: githalo::i18n::Locale) -> String {
     match (branches, tags) {
         (_, 0) => tr_format!(in locale, LogBranches, branches),
@@ -4695,30 +4700,30 @@ fn containing_refs_summary(branches: usize, tags: usize, locale: githalo::i18n::
     }
 }
 
-fn full_ref_label(reference: &CommitRef) -> String {
-    let name = &reference.name;
-    match reference.kind {
-        CommitRefKind::Head => format!("● {}", middle_truncate_branch(name, 48)),
-        CommitRefKind::LocalBranch => middle_truncate_branch(name, 48),
-        CommitRefKind::RemoteBranch => middle_truncate_branch(name, 52),
-        CommitRefKind::Tag => format!("⚑ {}", middle_truncate_branch(name, 44)),
+fn ref_label(kind: CommitRefKind, name: &str) -> String {
+    match kind {
+        CommitRefKind::Head => format!("● {name}"),
+        CommitRefKind::LocalBranch | CommitRefKind::RemoteBranch => name.to_owned(),
+        CommitRefKind::Tag => format!("⚑ {name}"),
     }
 }
 
-fn ref_pill_full(reference: &CommitRef) -> Div {
+fn ref_pill(kind: CommitRefKind, name: &str) -> Div {
     let t = theme();
-    let (bg, border, fg) = match reference.kind {
+    let (bg, border, fg) = match kind {
         CommitRefKind::Head => (t.brand_bg, t.brand_border, t.brand_text),
         CommitRefKind::LocalBranch => (t.accent_bg, t.accent_border, t.link),
         CommitRefKind::RemoteBranch => (t.remote_bg, t.remote_border, t.remote_text),
         CommitRefKind::Tag => (t.warn_bg, t.warn_border, t.warning),
     };
-    pill(full_ref_label(reference), bg, border, fg)
-        .when(reference.kind == CommitRefKind::Head, |badge| {
+    pill(ref_label(kind, name), bg, border, fg)
+        .when(kind == CommitRefKind::Head, |badge| {
             badge.font_weight(FontWeight::MEDIUM)
         })
-        .max_w_full()
+        .flex_initial()
+        .min_w_0()
         .truncate()
+        .text_ellipsis_middle()
 }
 
 fn measure_containing_refs(
@@ -4740,7 +4745,7 @@ fn measure_containing_refs(
         }
         let measurement = WindowTextSystem::new(text_system.clone());
         widths.extend(batch.iter().map(|reference| {
-            let label = full_ref_label(reference);
+            let label = ref_label(reference.kind, &reference.name);
             let run = TextRun {
                 len: label.len(),
                 font: if reference.kind == CommitRefKind::Head {
@@ -9961,7 +9966,13 @@ mod tests {
             name: "dev".into(),
         });
         for (width, visible) in [(400., 0), (500., 1), (750., 2), (1200., 3)] {
-            let columns = LogColumns::new(px(width), None, Default::default(), Default::default());
+            let columns = LogColumns::new(
+                px(width),
+                None,
+                Default::default(),
+                false,
+                Default::default(),
+            );
             assert_eq!(columns.badge_slots(), visible);
             let hidden =
                 HiddenRefs::new(&target, &commit, commit.refs.iter(), columns.badge_slots())
@@ -10729,6 +10740,21 @@ mod tests {
                 .iter()
                 .all(|l| l.text.len() <= MAX_DIFF_DISPLAY_BYTES + 16)
         );
+    }
+
+    #[test]
+    fn graph_labels_keep_complete_names_until_layout() {
+        use CommitRefKind::*;
+        for name in [
+            "feature/TwoDetector-LargeBuffer-agent",
+            "feature/тест/全链路订单优化/long-branch-name-with-a-distinct-suffix-123456789",
+        ] {
+            let remote = format!("origin/{name}");
+            assert_eq!(ref_label(Head, name), format!("● {name}"));
+            assert_eq!(ref_label(LocalBranch, name), name);
+            assert_eq!(ref_label(RemoteBranch, &remote), remote);
+            assert_eq!(ref_label(Tag, name), format!("⚑ {name}"));
+        }
     }
 
     #[test]

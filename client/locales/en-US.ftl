@@ -1124,6 +1124,7 @@ common-reveal-file-manager = Reveal in File Manager
 common-reveal-finder = Reveal in Finder
 common-reveal-repository-file-manager = Reveal Repository in File Manager
 common-reveal-repository-finder = Reveal Repository in Finder
+common-left = Left
 common-right = Right
 common-save = Save
 common-save-stash = Save Stash
@@ -1866,6 +1867,8 @@ log-showing-relative-time-switch-absolute-time = Showing relative time. Switch t
 log-start-file = · Start of file
 log-stash-untracked-files = Untracked Files
 log-subject = Subject
+log-move-refs-left = Show branches and tags to the left of the commit message
+log-move-refs-right = Show branches and tags to the right of the commit message
 log-summary = Summary
 log-tags =
     { $tags ->

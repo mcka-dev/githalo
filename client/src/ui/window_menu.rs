@@ -1343,8 +1343,13 @@ mod tests {
         a.graph.active = true;
         a.graph.count = 1;
         let menus = RefCell::new(Vec::new());
-        let columns =
-            history::LogColumns::new(px(1200.), None, Default::default(), Default::default());
+        let columns = history::LogColumns::new(
+            px(1200.),
+            None,
+            Default::default(),
+            false,
+            Default::default(),
+        );
         let _row = columns.row(
             &commit,
             0,

@@ -51,6 +51,117 @@ fn test_repo(count: usize) -> (tempfile::TempDir, PathBuf) {
 
 #[test]
 #[ignore = "Requires a Windows desktop and a separate GPUI process"]
+fn native_graph_branch_labels() {
+    use crate::ui::daily::tests::run_test_git;
+    use crate::ui::repo_tabs::native_test::{click, measured, take_bounds};
+
+    let (_temp, root) = test_repo(1);
+    let name = "feature/TwoDetector-LargeBuffer-agent";
+    run_test_git(&root, &["branch", "-m", name]);
+    run_test_git(
+        &root,
+        &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"],
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx| {
+            crate::ui::bind_keys(cx);
+            let opened = cx.open_window(
+                options("GitHalo · Branch labels".into(), None, cx),
+                |w, cx| {
+                    w.resize(size(px(1800.), px(900.)));
+                    cx.new(|cx| {
+                        DesktopView::new(
+                            w,
+                            AppPreferences {
+                                show_commit_details: false,
+                                start_working_tree: false,
+                                ..Default::default()
+                            },
+                            None,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let mut root = Some(root);
+                let mut left = None;
+                let mut right = None;
+                for _ in 0..150 {
+                    bg.timer(Duration::from_millis(100)).await;
+                    let complete = handle
+                        .update(cx, |v, w, cx| {
+                            if !v.workspace.ready {
+                                return false;
+                            }
+                            if let Some(path) = root.take() {
+                                v.dispatch(Action::AddRepo { path, group: None }, cx);
+                                return false;
+                            }
+                            if ![
+                                "log-tip-0",
+                                "log-tip-1",
+                                "log-working-branch",
+                                "log-ref-position",
+                            ]
+                            .into_iter()
+                            .all(measured)
+                            {
+                                return false;
+                            }
+                            let head = take_bounds("log-tip-0").unwrap();
+                            let remote = take_bounds("log-tip-1").unwrap();
+                            let working = take_bounds("log-working-branch").unwrap();
+                            eprintln!(
+                                "right={} head={head:?} remote={remote:?} working={working:?}",
+                                v.graph_refs_right
+                            );
+                            assert!(head.right() < remote.left());
+                            if let Some(wide) = right {
+                                if w.viewport_size().width > px(1200.) || head.size.width >= wide {
+                                    return false;
+                                }
+                                assert!(head.size.width > px(30.) && remote.size.width > px(30.));
+                                return true;
+                            }
+                            assert!(head.size.width > px(190.) && remote.size.width > px(220.));
+                            assert_eq!(head.size.width, working.size.width);
+                            if let Some(x) = left {
+                                if !v.graph_refs_right || head.left() == x {
+                                    return false;
+                                }
+                                assert!(head.left() > x + px(100.));
+                                assert!(working.left() > x + px(100.));
+                                right = Some(head.size.width);
+                                w.resize(size(px(1080.), px(900.)));
+                            } else {
+                                assert!(!v.graph_refs_right);
+                                assert_eq!(head.left(), working.left());
+                                left = Some(head.left());
+                                click("log-ref-position", MouseButton::Left, false, w, cx);
+                            }
+                            false
+                        })
+                        .unwrap();
+                    if complete {
+                        finished.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.load(Ordering::SeqCst));
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop and a separate GPUI process"]
 fn native_graph_splitters() {
     use crate::ui::repo_tabs::native_test::{
         control_center, double_click, drag_down, drag_right, measured,

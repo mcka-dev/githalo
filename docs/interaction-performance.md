@@ -25,6 +25,16 @@ The [single-commit detail view](../client/src/ui/history.rs) in v0.9.20 delayed 
 - **Give the latest selection priority.** Scope results by worktree, path revision, commit and parent, file, and view options as applicable. Bound caches and speculative reads. Skip obsolete work before starting it and check the request generation again on completion.
 - **Keep previews separate from write authorization.** External edits can leave HEAD unchanged. Verify the target, index, file, and selected hunks as appropriate before staging, reverting, or committing. Apply the same checks to mouse, menu, and keyboard actions.
 
+## Profiling bulk Stage and Unstage
+
+Run the following command from the project root on an idle machine.
+
+```sh
+cargo test --manifest-path client/Cargo.toml --locked --release --no-default-features --test integration large_batch_index_timings -- --ignored --nocapture --test-threads=1
+```
+
+The test uses disposable repositories with 1,000, 5,000 and 10,000 distinct files. Compare elapsed Stage and Unstage times separately from the subsequent status reads. The Git command totals include overlapping workers and can exceed elapsed time. Record the Git version, storage and processor count when comparing runs. The test verifies the index and working files after each round trip. It does not measure GPUI frame timing.
+
 ## Repository tabs during validation
 
 A tab can look correct before and after a switch and still flash in between. In the December 2026 tab review, two repositories each had one working change, one linked worktree, and one Stash entry. On returning to a tab, the Commit and Stash counts disappeared. The Cherry-pick and new branch buttons briefly dimmed.

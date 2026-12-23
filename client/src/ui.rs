@@ -635,6 +635,7 @@ pub struct DesktopView {
     pub(super) default_pull_strategy: PullStrategy,
     pub(super) sync_order: SyncOrder,
     commit_time_format: CommitTimeFormat,
+    graph_refs_right: bool,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
     pub(super) use_gravatar: bool,
@@ -1150,6 +1151,7 @@ impl DesktopView {
             default_pull_strategy: prefs.pull_strategy,
             sync_order: prefs.sync_order,
             commit_time_format: prefs.commit_time_format,
+            graph_refs_right: prefs.graph_refs_right,
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
             use_gravatar: prefs.use_gravatar,
@@ -1350,6 +1352,7 @@ impl DesktopView {
             pull_strategy: self.default_pull_strategy,
             sync_order: self.sync_order,
             commit_time_format: self.commit_time_format,
+            graph_refs_right: self.graph_refs_right,
             show_commit_details: self.show_commit_details,
             use_gravatar: self.use_gravatar,
             commit_refs_expanded: self.commit_refs_expanded,
@@ -1505,6 +1508,13 @@ impl DesktopView {
             self.save_preferences();
             cx.notify();
         }
+    }
+
+    fn toggle_graph_refs_position(&mut self, cx: &mut Context<Self>) {
+        self.graph_refs_right = !self.graph_refs_right;
+        self.save_preferences();
+        cx.notify();
+        cx.refresh_windows();
     }
 
     fn sync_relative_time_ticker(&mut self, cx: &mut Context<Self>) {
