@@ -7,7 +7,7 @@ use super::list_keys::Gesture;
 use super::overlay::{marked_menu_item, menu_item, menu_rule};
 use super::scrollbar::ListScrollbar;
 use githalo::project_files::search::{
-    FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort,
+    FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort, SearchMode,
 };
 use githalo::project_files::search::{FileHit, SearchError, SearchResults};
 use githalo::workspace::{Action, FileGitStatus, Panel};
@@ -19,6 +19,9 @@ use gpui::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+const MODE_BUTTON_SIZE: f32 = 1.375;
+pub(super) const MODE_BUTTONS_WIDTH: f32 = 2. * MODE_BUTTON_SIZE;
 
 #[derive(Default)]
 pub(super) struct SearchUi {
@@ -38,6 +41,97 @@ impl SearchUi {
 }
 
 impl DesktopView {
+    pub(super) fn file_search_input(&self, cx: &mut Context<Self>) -> Div {
+        let mut buttons = div()
+            .absolute()
+            .right(px(4.))
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center();
+        for (id, symbol, mode, label, hint) in [
+            (
+                "files-wildcard",
+                "*?",
+                SearchMode::Wildcard,
+                tr!(FILE_SEARCH_WILDCARD),
+                tr!(FILE_SEARCH_WILDCARD_HINT),
+            ),
+            (
+                "files-regex",
+                ".*",
+                SearchMode::Regex,
+                tr!(FILE_SEARCH_REGEX),
+                tr!(FILE_SEARCH_REGEX_HINT),
+            ),
+        ] {
+            let active = self.file_options.mode == mode;
+            let button = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_selected(active)
+                .tab_index(0)
+                .size(rems(MODE_BUTTON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .text_size(rems(0.85))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme().muted))
+                .when(active, |b| {
+                    b.bg(rgb(theme().active))
+                        .text_color(rgb(theme().brand_text))
+                })
+                .selectable_button_feedback(active)
+                .focus_visible(|s| s.border_1().border_color(rgb(theme().link)))
+                .block_mouse_except_scroll()
+                .tooltip(tooltip(format!("{label}\n{hint}")))
+                .child(symbol)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.file_options.mode = if view.file_options.mode == mode {
+                        SearchMode::Quick
+                    } else {
+                        mode
+                    };
+                    view.sync_file_search(cx);
+                    view.file_viewer_ui
+                        .tree_filter
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.notify();
+                }));
+            #[cfg(all(test, windows))]
+            let button = super::repo_tabs::native_test::track(button);
+            buttons = buttons.child(button);
+        }
+        div()
+            .relative()
+            .w_full()
+            .child(self.file_viewer_ui.tree_filter.clone())
+            .when(self.file_pattern_error().is_some(), |field| {
+                field.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(theme().error)),
+                )
+            })
+            .child(buttons)
+    }
+
+    fn file_pattern_error(&self) -> Option<&str> {
+        match self.workspace.file_search.error() {
+            Some(SearchError::InvalidPattern(error)) if self.file_search_ui.timer.is_none() => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn file_tree_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let options = self.file_options;
         let item =
@@ -132,7 +226,12 @@ impl DesktopView {
             }
         }
         let query = self.file_viewer_ui.tree_filter.read(cx).text().trim();
-        let options = self.file_options;
+        // A mode alone does not replace the tree or reset its selection.
+        let options = if self.file_options.indexed(query) {
+            self.file_options
+        } else {
+            FileOptions::default()
+        };
         let search = &self.workspace.file_search;
         if query == ui.query
             && options == ui.options
@@ -487,13 +586,24 @@ impl DesktopView {
                 )
             });
         let mut panel = div().flex().flex_col().flex_1().min_h_0().child(header);
+        if let Some(error) = self.file_pattern_error() {
+            return panel.child(
+                div()
+                    .id("files-pattern-error")
+                    .px(px(10.))
+                    .text_size(rems(0.75))
+                    .text_color(rgb(theme().error))
+                    .tooltip(tooltip(error.to_owned()))
+                    .child(tr!(FILE_SEARCH_INVALID_PATTERN)),
+            );
+        }
         let warning = if ui.timer.is_some() {
             None
         } else if let Some(error) = state.error() {
             Some(
                 if ready && include && self.file_options.filter == FileFilter::All {
                     tr!(FILE_SEARCH_EXTRA_FAILED)
-                } else if error == SearchError::Timeout {
+                } else if *error == SearchError::Timeout {
                     tr!(FILE_SEARCH_TIMED_OUT)
                 } else {
                     tr!(FILE_SEARCH_FAILED)

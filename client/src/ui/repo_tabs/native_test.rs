@@ -179,6 +179,7 @@ fn tab_close_step(
     cx: &mut Context<DesktopView>,
 ) -> bool {
     use MouseButton::{Left, Middle, Right};
+    use githalo::project_files::search::SearchMode;
     let repo = ("close-repo-tab", ids[1].get() as usize);
     let file = ("close-project-file-tab", 0usize);
     match step {
@@ -489,8 +490,29 @@ fn tab_close_step(
             v.sync_file_search(cx);
             assert!(!batch.current(v));
         }
-        43 => click(repo, Middle, false, w, cx),
-        44 => {
+        43 => {
+            assert_eq!(v.file_options.mode, SearchMode::Quick);
+            v.file_viewer_ui
+                .tree_filter
+                .update(cx, |f, cx| f.set_text("txt".into(), cx));
+            click("files-wildcard", Left, false, w, cx);
+        }
+        44..=46 if v.workspace.file_search.ready() && v.workspace.file_search.query() == "txt" => {
+            let field = &v.file_viewer_ui.tree_filter;
+            assert_eq!(field.read(cx).text(), "txt");
+            assert!(field.focus_handle(cx).is_focused(w));
+            let mode = [SearchMode::Wildcard, SearchMode::Regex, SearchMode::Quick][step - 44];
+            assert_eq!(v.file_options.mode, mode);
+            assert_eq!(v.workspace.file_search.options().mode, mode);
+            let count = v.workspace.file_search.results().unwrap().len();
+            assert_eq!(count, if step == 44 { 0 } else { 2 });
+            if step == 46 {
+                click(repo, Middle, false, w, cx);
+            } else {
+                click("files-regex", Left, false, w, cx);
+            }
+        }
+        47 => {
             assert!(v.overlay.is_none());
             assert!(v.repo_tabs.ids().is_empty() && v.workspace.selected.is_none());
         }
@@ -552,11 +574,11 @@ fn native_tab_middle_click_and_close_all() {
                     if advance {
                         step += 1;
                     }
-                    if step == 45 {
+                    if step == 48 {
                         break;
                     }
                 }
-                *done.lock().unwrap() = step == 45;
+                *done.lock().unwrap() = step == 48;
                 cx.update(|cx| cx.quit());
             })
             .detach();

@@ -3101,7 +3101,8 @@ fn wsl_live_project_editor_keeps_case_distinct_files_independent() {
 #[test]
 fn files_view_indexes_collapsed_folders_and_preserves_editor_tabs_across_sort_and_refresh() {
     use githalo::project_files::search::{
-        FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort,
+        FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort, SearchError,
+        SearchMode,
     };
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -3133,6 +3134,7 @@ fn files_view_indexes_collapsed_folders_and_preserves_editor_tabs_across_sort_an
         filter: FileFilter::Changed,
         sort: FileSort::Name,
         group: FileGrouping::State,
+        ..Default::default()
     };
     h.workspace.set_file_view("nested/", false, changed);
     h.workspace.set_file_view("rs", false, changed);
@@ -3143,6 +3145,30 @@ fn files_view_indexes_collapsed_folders_and_preserves_editor_tabs_across_sort_an
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.row(0), Some(FileRow::Header(FileGroup::Added, 1)));
     assert_eq!(rows.row(2), Some(FileRow::Header(FileGroup::Untracked, 1)));
+    let masks = FileOptions {
+        mode: SearchMode::Wildcard,
+        ..changed
+    };
+    let regex = FileOptions {
+        mode: SearchMode::Regex,
+        ..changed
+    };
+    h.workspace.set_file_view("*.rs", false, masks);
+    h.wait("matching masks", |w| w.file_search.ready());
+    assert_eq!(h.workspace.file_search.results().unwrap().len(), 2);
+    h.workspace.set_file_view("*.rs", false, regex);
+    h.wait("invalid regex", |w| {
+        matches!(w.file_search.error(), Some(SearchError::InvalidPattern(_)))
+    });
+    assert!(!h.workspace.file_search.ready());
+    assert!(h.workspace.file_search.results().is_none());
+    h.workspace
+        .set_file_view(r"^nested/first\.rs$", false, regex);
+    h.wait("corrected regex", |w| w.file_search.ready());
+    assert!(h.workspace.file_search.error().is_none());
+    assert_eq!(h.workspace.file_search.results().unwrap().len(), 1);
+    h.workspace.set_file_view("rs", false, changed);
+    h.wait("back to quick search", |w| w.file_search.ready());
     h.workspace.file_search.select(1);
     h.workspace.set_file_view(
         "",

@@ -27,7 +27,16 @@ pub enum FileGrouping {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    Quick,
+    Wildcard,
+    Regex,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileOptions {
+    pub mode: SearchMode,
     pub filter: FileFilter,
     pub sort: FileSort,
     pub group: FileGrouping,
@@ -35,7 +44,13 @@ pub struct FileOptions {
 
 impl FileOptions {
     pub fn indexed(self, query: &str) -> bool {
-        self != Self::default() || !query.trim().is_empty()
+        self.has_layout() || !query.trim().is_empty()
+    }
+
+    pub fn has_layout(self) -> bool {
+        self.filter != FileFilter::All
+            || self.sort != FileSort::Default
+            || self.group != FileGrouping::None
     }
 
     pub fn needs_status(self) -> bool {
@@ -103,7 +118,7 @@ impl SearchResults {
         statuses: Option<&StatusMap>,
         current: impl Fn() -> bool,
     ) -> Result<(), SearchError> {
-        if options == FileOptions::default() {
+        if !options.has_layout() {
             return Ok(());
         }
         let base = &self.files;

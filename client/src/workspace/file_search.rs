@@ -75,8 +75,8 @@ impl FileSearch {
     pub fn busy(&self) -> bool {
         self.listing.is_some() || self.matching.is_some()
     }
-    pub fn error(&self) -> Option<SearchError> {
-        self.error.or(self.extra_error)
+    pub fn error(&self) -> Option<&SearchError> {
+        self.error.as_ref().or(self.extra_error.as_ref())
     }
     pub fn searching_ignored(&self) -> bool {
         matches!(self.listing, Some((_, true)))
@@ -120,7 +120,7 @@ impl Workspace {
         state.matching = None;
         state.ready = false;
         state.deferred = false;
-        if state.query != query {
+        if state.query != query || state.options.mode != options.mode {
             state.anchor = None;
         }
         state.query = query.to_owned();
@@ -235,14 +235,16 @@ impl Workspace {
             if !current() {
                 return Event::Noop;
             }
-            let result = base.matches(extra, &query, &current).and_then(|mut rows| {
-                rows.arrange(options, statuses.as_deref(), &current)?;
-                let cursor = anchor
-                    .as_deref()
-                    .and_then(|path| rows.position(path))
-                    .unwrap_or(0);
-                Ok((Arc::new(rows), cursor))
-            });
+            let result = base
+                .matches(extra, &query, options.mode, &current)
+                .and_then(|mut rows| {
+                    rows.arrange(options, statuses.as_deref(), &current)?;
+                    let cursor = anchor
+                        .as_deref()
+                        .and_then(|path| rows.position(path))
+                        .unwrap_or(0);
+                    Ok((Arc::new(rows), cursor))
+                });
             if !current() {
                 return Event::Noop;
             }
@@ -283,6 +285,11 @@ impl Workspace {
                         state.ready = true;
                         state.error = None;
                     }
+                    Err(e @ SearchError::InvalidPattern(_)) => {
+                        state.results = None;
+                        state.cursor = 0;
+                        state.error = Some(e);
+                    }
                     Err(e) => state.error = Some(e),
                 }
             }
@@ -300,7 +307,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (mut w, _updates) = Workspace::new(d.path().join("db"));
         let index = Arc::new(FileIndex::default());
-        let rows = Arc::new(index.clone().matches(None, "file", || true).unwrap());
+        let rows = Arc::new(
+            index
+                .clone()
+                .matches(None, "file", Default::default(), || true)
+                .unwrap(),
+        );
         w.file_search.listing = Some((3, false));
         w.apply_file_search(SearchUpdate::Index(2, false, Ok(index)));
         assert!(!w.file_search.has_index());
@@ -318,7 +330,7 @@ mod tests {
         w.apply_file_search(SearchUpdate::Index(5, false, Err(SearchError::Timeout)));
         assert!(!w.file_search.ready());
         assert!(Arc::ptr_eq(w.file_search.results().unwrap(), &rows));
-        assert_eq!(w.file_search.error(), Some(SearchError::Timeout));
+        assert_eq!(w.file_search.error(), Some(&SearchError::Timeout));
         assert!(!w.file_search.busy());
     }
 }

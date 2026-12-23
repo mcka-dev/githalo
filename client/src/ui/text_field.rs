@@ -180,6 +180,7 @@ pub(super) struct TextField {
     multiline: bool,
     max_chars: Option<usize>,
     search: bool,
+    search_suffix_rems: f32,
     custom_height: Option<Pixels>,
     anchor: usize,
     caret: usize,
@@ -233,6 +234,7 @@ impl TextField {
             multiline: false,
             max_chars: None,
             search: false,
+            search_suffix_rems: 0.,
             custom_height: None,
             anchor: if select_all { 0 } else { end },
             caret: end,
@@ -261,6 +263,11 @@ impl TextField {
             multiline: true,
             ..Self::new(placeholder, String::new(), false, cx)
         }
+    }
+
+    pub(super) fn with_search_suffix(mut self, width_rems: f32) -> Self {
+        self.search_suffix_rems = width_rems;
+        self
     }
 
     pub(super) fn with_char_limit(mut self, limit: usize) -> Self {
@@ -1177,9 +1184,13 @@ impl Render for TextField {
             .when(self.multiline, |el| el.items_start().py(px(6.)))
             .when(!self.multiline, |el| el.items_center())
             .px(px(7.))
-            .when(self.search && !self.text.is_empty(), |field| {
-                field.pr(rems(1.75))
-            })
+            .when(
+                self.search && (self.search_suffix_rems > 0. || !self.text.is_empty()),
+                |field| {
+                    let padding = if self.text.is_empty() { 0.5 } else { 1.75 };
+                    field.pr(rems(self.search_suffix_rems + padding))
+                },
+            )
             .bg(rgb(theme().panel))
             .border_1()
             .border_color(rgb(if focused {
@@ -1307,7 +1318,7 @@ impl Render for TextField {
                 group.child(
                     div()
                         .absolute()
-                        .right(px(4.))
+                        .right(px(4.) + rems(self.search_suffix_rems).to_pixels(window.rem_size()))
                         .top_0()
                         .bottom_0()
                         .flex()

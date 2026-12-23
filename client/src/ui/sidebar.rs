@@ -4378,7 +4378,7 @@ impl DesktopView {
                     .child(
                         icon_button("file-tree-options", Icon::ListTree, tr!(FILE_TREE_OPTIONS))
                             .size(px(23.))
-                            .when(self.file_options != Default::default(), |b| {
+                            .when(self.file_options.has_layout(), |b| {
                                 b.bg(rgb(theme().active)).aria_selected(true)
                             })
                             .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
@@ -4453,7 +4453,7 @@ impl DesktopView {
                             view.open_search_hit(window, cx)
                         }),
                     )
-                    .child(self.file_viewer_ui.tree_filter.clone()),
+                    .child(self.file_search_input(cx)),
             )
             .child(if filtering {
                 self.file_search_panel(tree, cx).into_any_element()

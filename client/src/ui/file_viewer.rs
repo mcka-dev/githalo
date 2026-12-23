@@ -166,6 +166,7 @@ impl FileViewerUi {
     pub(super) fn new(window: &mut Window, cx: &mut Context<DesktopView>) -> Self {
         let tree_filter = cx.new(|cx| {
             TextField::search(msg::EDITOR_FILTER_FILES_ACTION, cx)
+                .with_search_suffix(super::file_search::MODE_BUTTONS_WIDTH)
                 .with_char_limit(githalo::project_files::search::QUERY_LIMIT)
         });
         cx.subscribe(&tree_filter, |view, _, _: &text_field::LimitReached, cx| {

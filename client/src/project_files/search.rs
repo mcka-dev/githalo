@@ -8,8 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod options;
+mod pattern;
 pub(crate) use options::StatusMap;
-pub use options::{FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort};
+pub use options::{
+    FileFilter, FileGroup, FileGrouping, FileOptions, FileRow, FileSort, SearchMode,
+};
+use pattern::Pattern;
 
 pub const QUERY_LIMIT: usize = 256;
 const MAX_FILES: usize = 300_000;
@@ -19,8 +23,9 @@ const INDEX_TIMEOUT: Duration = Duration::from_secs(8);
 const MATCH_TIMEOUT: Duration = Duration::from_secs(1);
 const IGNORED: u32 = 1 << 31;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SearchError {
+    InvalidPattern(String),
     Unavailable,
     Timeout,
 }
@@ -58,6 +63,7 @@ pub struct SearchResults {
     headers: Vec<(usize, Option<FileGroup<'static>>)>,
     query: String,
     path_query: Option<PathQuery>,
+    pattern: Option<Pattern>,
 }
 
 impl SearchResults {
@@ -75,13 +81,16 @@ impl SearchResults {
     // index are not necessarily valid byte offsets in the original UTF-8.
     pub fn highlights(&self, i: usize) -> FileHighlights {
         let mut hits = FileHighlights::default();
-        if self.query.is_empty() {
+        if self.query.is_empty() && self.pattern.is_none() {
             return hits;
         }
         let Some((index, entry)) = self.entry(i) else {
             return hits;
         };
         let raw = index.raw(entry);
+        if let Some(pattern) = &self.pattern {
+            return pattern.highlights(raw);
+        }
         let (parent, name) = entry.split_key(entry.key(&index.keys));
         let leaf = if let Some(query) = &self.path_query {
             query.rank(parent, name, Some(&mut hits.parent));
@@ -305,10 +314,17 @@ impl FileIndex {
         self: Arc<Self>,
         ignored: Option<Arc<Self>>,
         query: &str,
+        mode: SearchMode,
         current: impl Fn() -> bool,
     ) -> Result<SearchResults, SearchError> {
         let start = Instant::now();
-        let query = query.trim().to_lowercase().replace('\\', "/");
+        let query = query.trim();
+        let pattern = Pattern::compile(query, mode).map_err(SearchError::InvalidPattern)?;
+        let query = if pattern.is_none() {
+            query.to_lowercase().replace('\\', "/")
+        } else {
+            String::new()
+        };
         let path_query = PathQuery::parse(&query);
         let fuzzy = query.len() >= 3 && query.chars().nth(2).is_some();
         let mut groups = [const { Vec::<u32>::new() }; 4 * (PathQuery::LAST_RANK + 1)];
@@ -320,13 +336,14 @@ impl FileIndex {
                     return Err(SearchError::Timeout);
                 }
                 let key = entry.key(&index.keys);
-                let score = match &path_query {
-                    Some(_) if key == query => Some(0),
-                    Some(q) => {
+                let score = match (&pattern, &path_query) {
+                    (Some(p), _) => p.matches(index.raw(entry)).then_some(0),
+                    (_, Some(_)) if key == query => Some(0),
+                    (_, Some(q)) => {
                         let (parent, name) = entry.split_key(key);
                         q.rank(parent, name, None)
                     }
-                    None => rank(&key[entry.basename as usize..], key, &query, fuzzy),
+                    (_, None) => rank(&key[entry.basename as usize..], key, &query, fuzzy),
                 };
                 if let Some(rank) = score {
                     // At equal relevance keep regular files ahead of ignored ones
@@ -350,6 +367,7 @@ impl FileIndex {
             headers: Vec::new(),
             query,
             path_query,
+            pattern,
         })
     }
 }
@@ -569,11 +587,65 @@ mod tests {
     }
     fn results(data: &[u8], q: &str) -> SearchResults {
         Arc::new(FileIndex::parse(data, MAX_OUTPUT, false, || true).unwrap())
-            .matches(None, q, || true)
+            .matches(None, q, SearchMode::Quick, || true)
             .unwrap()
     }
     fn paths(r: &SearchResults) -> Vec<PathBuf> {
         (0..r.len()).map(|i| r.get(i).unwrap().path).collect()
+    }
+
+    #[test]
+    fn masks_match_names_or_anchored_paths_and_keep_quick_search_explicit() {
+        let data = "? lib.rs\0? src/Lib.RS\0? src/ui/test.rs\0? src/ui/fileЯ.txt\0? docs/a+b.png\0";
+        let index =
+            Arc::new(FileIndex::parse(data.as_bytes(), MAX_OUTPUT, false, || true).unwrap());
+        let find = |q| {
+            index
+                .clone()
+                .matches(None, q, SearchMode::Wildcard, || true)
+                .unwrap()
+        };
+        assert!(results(data.as_bytes(), "*.rs").is_empty());
+        assert_eq!(find("*.rs").len(), 3);
+        assert_eq!(paths(&find(r"src\*.rs")), [Path::new("src/Lib.RS")]);
+        assert_eq!(find("**/*.rs").len(), 3);
+        assert_eq!(find("src/**/*.rs").len(), 2);
+        assert_eq!(find("*.rs; *.png|*test*").len(), 3);
+        assert_eq!(find("|*.rs").len(), 2);
+        assert_eq!(
+            paths(&find("file?.txt; a+b.png")),
+            [Path::new("src/ui/fileЯ.txt"), Path::new("docs/a+b.png")]
+        );
+        let marks = find("*.rs").highlights(1);
+        assert!(marks.parent.is_empty());
+        assert_eq!(marks.name.len(), 1);
+        assert_eq!(marks.name[0], 0..6);
+        for mode in [SearchMode::Wildcard, SearchMode::Regex] {
+            assert!(
+                !FileOptions {
+                    mode,
+                    ..Default::default()
+                }
+                .indexed("")
+            );
+        }
+    }
+
+    #[test]
+    fn regex_uses_original_relative_paths_and_utf8_highlight_offsets() {
+        let data = "? Тест/Файл42.RS\0? other/файл42.rs\0";
+        let index =
+            Arc::new(FileIndex::parse(data.as_bytes(), MAX_OUTPUT, false, || true).unwrap());
+        let find = |q| index.clone().matches(None, q, SearchMode::Regex, || true);
+        assert!(matches!(find("["), Err(SearchError::InvalidPattern(_))));
+        assert_eq!(find(r"(?-i)\.RS$").unwrap().len(), 1);
+        let rows = find(r"^тест/файл\d+\.rs$").unwrap();
+        assert_eq!(paths(&rows), [Path::new("Тест/Файл42.RS")]);
+        let marks = rows.highlights(0);
+        assert_eq!((marks.parent.len(), marks.name.len()), (1, 1));
+        assert_eq!(marks.parent[0], 0.."Тест".len());
+        assert_eq!(marks.name[0], 0.."Файл42.RS".len());
+        assert!(find("^").unwrap().highlights(0).name.is_empty());
     }
 
     #[test]
@@ -661,7 +733,7 @@ mod tests {
         };
         let mut rows = base
             .clone()
-            .matches(Some(ignored.clone()), "", || true)
+            .matches(Some(ignored.clone()), "", SearchMode::Quick, || true)
             .unwrap();
         rows.arrange(options, Some(&map), || true).unwrap();
         assert_eq!(
@@ -679,7 +751,9 @@ mod tests {
         {
             assert_eq!(rows.row(2 * i), Some(FileRow::Header(group, 1)));
         }
-        let mut rows = base.matches(Some(ignored), "", || true).unwrap();
+        let mut rows = base
+            .matches(Some(ignored), "", SearchMode::Quick, || true)
+            .unwrap();
         let options = FileOptions {
             filter: FileFilter::Ignored,
             ..options
@@ -740,7 +814,10 @@ mod tests {
         );
         fs::remove_file(root.join("remove.js")).unwrap();
         let base = Arc::new(FileIndex::read(&root, false, || true).unwrap());
-        let hits = base.clone().matches(None, "js", || true).unwrap();
+        let hits = base
+            .clone()
+            .matches(None, "js", SearchMode::Quick, || true)
+            .unwrap();
         assert!(!hits.limited());
         let found = paths(&hits);
         assert_eq!(found.len(), 4, "{found:?}");
@@ -749,11 +826,18 @@ mod tests {
         assert!(found.contains(&PathBuf::from("src/local/bridge.js")));
         assert_eq!(found.last().unwrap(), Path::new("package.json"));
         assert_eq!(
-            paths(&base.clone().matches(None, "LOG", || true).unwrap()),
+            paths(
+                &base
+                    .clone()
+                    .matches(None, "LOG", SearchMode::Quick, || true)
+                    .unwrap()
+            ),
             [PathBuf::from("important.log")]
         );
         let extra = Arc::new(FileIndex::read(&root, true, || true).unwrap());
-        let all = base.matches(Some(extra), "js", || true).unwrap();
+        let all = base
+            .matches(Some(extra), "js", SearchMode::Quick, || true)
+            .unwrap();
         assert_eq!(all.len(), 6);
         let ignored = (0..all.len())
             .filter_map(|i| all.get(i))
@@ -874,7 +958,11 @@ mod tests {
         assert_eq!(index.entries.len(), 1);
         assert!(FileIndex::parse(b"? invalid", 100, false, || true).is_err());
         assert!(FileIndex::parse(b"? a\0", 100, false, || false).is_err());
-        assert!(Arc::new(index).matches(None, "a", || false).is_err());
+        assert!(
+            Arc::new(index)
+                .matches(None, "a", SearchMode::Quick, || false)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
