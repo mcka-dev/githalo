@@ -812,6 +812,52 @@ mod tests {
     }
 
     #[test]
+    fn large_batch_index_selection_includes_folded_paths_only_on_the_active_side() {
+        let (_dir, target) = init_test_repo();
+        let mut snap = staging::changes(&target).unwrap();
+        let files = |prefix| {
+            (0..10_000)
+                .map(move |i| FileChange {
+                    path: format!("{prefix}/group-{:03}/item-{i:05}.txt", i / 100).into(),
+                    previous_path: None,
+                    kind: ChangeKind::Modified,
+                })
+                .collect()
+        };
+        snap.unstaged = files("working");
+        snap.staged = files("index");
+        let snap = Arc::new(snap);
+        let (rows, _) = build_commit_tree_rows(&snap, true, true, None, &WorkingFilter::default());
+        let rows = Arc::new(rows);
+        let collapsed = rows
+            .iter()
+            .filter_map(|row| match row {
+                CommitTreeRow::Directory { collapse_key, .. } => Some(collapse_key.clone()),
+                _ => None,
+            })
+            .collect();
+        let visible = visible_rows(&rows, &collapsed);
+        assert_eq!(visible.len(), 4);
+        for (cursor, stage, expected) in [
+            (visible[1], true, &snap.unstaged),
+            (visible[3], false, &snap.staged),
+        ] {
+            for gesture in [Gesture::Single, Gesture::All] {
+                let selection = WorkingSelection::new(&snap, rows.clone(), true, true)
+                    .update(None, None, cursor, gesture)
+                    .unwrap();
+                assert!(
+                    selection
+                        .index_paths(stage)
+                        .iter()
+                        .eq(expected.iter().map(|f| &f.path))
+                );
+                assert!(!selection.can_index(!stage));
+            }
+        }
+    }
+
+    #[test]
     fn select_all_includes_entire_collapsed_sections_in_tree_and_flat_views() {
         let (_dir, target) = init_test_repo();
         let root = &target.root;

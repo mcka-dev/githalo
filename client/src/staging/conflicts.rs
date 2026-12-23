@@ -147,6 +147,11 @@ impl ConflictSelection {
         repo.track_paths(files.iter().flat_map(FileChange::operation_paths));
         let lock = repo.lock_index()?;
         self.verify(&repo)?;
-        repo.install_staged(&self.snapshot, &files.iter().collect::<Vec<_>>(), lock)
+        repo.install_staged(
+            &self.snapshot,
+            &files.iter().collect::<Vec<_>>(),
+            lock,
+            None,
+        )
     }
 }

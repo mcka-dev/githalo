@@ -656,6 +656,134 @@ fn selected_root_commit_supports_sha256_and_keeps_unselected_additions() {
 }
 
 #[test]
+#[ignore = "manual timing benchmark with up to 10,000 files"]
+fn large_batch_index_timings() {
+    use githalo::git::performance::{self, Metric};
+    use std::time::Instant;
+
+    for count in [1_000, 5_000, 10_000] {
+        let repo = Fixture::empty("sha1");
+        repo.seed(&[("baseline", "unchanged\n")]);
+        let paths: Vec<_> = (0..count)
+            .map(|i| PathBuf::from(format!("src/group {:03}/file {i:05}.txt", i / 100)))
+            .collect();
+        let payload = "x".repeat(995);
+        for kind in ["new", "modified"] {
+            let contents = |i: usize| format!("{kind} {i:05}\n{payload}\n");
+            for (i, path) in paths.iter().enumerate() {
+                let file = repo.target.root.join(path);
+                if i % 100 == 0 {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                }
+                fs::write(file, contents(i)).unwrap();
+            }
+            let before = repo.changes();
+            assert_eq!(before.unstaged.len(), count);
+            assert!(before.staged.is_empty());
+            performance::clear();
+            let start = Instant::now();
+            assert_eq!(
+                staging::batch_stage_paths(&repo.target, &before, &paths).unwrap(),
+                count
+            );
+            let stage = start.elapsed();
+            for (metric, stats) in performance::snapshot() {
+                if matches!(
+                    metric,
+                    Metric::Git("add" | "ls-files" | "update-index" | "status")
+                ) {
+                    eprintln!(
+                        "{metric:?} calls={} peak={:?} cumulative={:?}",
+                        stats.count, stats.peak, stats.total
+                    );
+                }
+            }
+            let start = Instant::now();
+            let staged = repo.changes();
+            let refresh_stage = start.elapsed();
+            assert!(staged.unstaged.is_empty());
+            assert!(staged.staged.iter().map(|f| &f.path).eq(&paths));
+
+            let start = Instant::now();
+            assert_eq!(
+                staging::batch_unstage_paths(&repo.target, &staged, &paths).unwrap(),
+                count
+            );
+            let unstage = start.elapsed();
+            let start = Instant::now();
+            let after = repo.changes();
+            let refresh_unstage = start.elapsed();
+            eprintln!(
+                "{kind} {count}: stage {stage:?} + status {refresh_stage:?}, unstage {unstage:?} + status {refresh_unstage:?}"
+            );
+            assert_eq!(before.unstaged, after.unstaged);
+            assert!(after.staged.is_empty());
+            assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
+            for (i, path) in paths.iter().enumerate() {
+                assert_eq!(
+                    fs::read(repo.target.root.join(path)).unwrap(),
+                    contents(i).as_bytes()
+                );
+            }
+            if kind == "new" {
+                repo.git(&["add", "src"]);
+                repo.git(&["commit", "-qm", "track files for the modified case"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_stage_filter_failure_preserves_the_index_and_retry_matches_git() {
+    let repo = Fixture::empty("sha1");
+    repo.write(
+        ".gitattributes",
+        "*.txt text eol=lf\nlast.txt filter=broken\n",
+    );
+    repo.git(&["config", "filter.broken.clean", "false"]);
+    repo.git(&["config", "filter.broken.required", "true"]);
+    let mut paths: Vec<_> = (0..300)
+        .map(|i| PathBuf::from(format!("file [{i}].txt")))
+        .collect();
+    paths.push("last.txt".into());
+    for path in &paths {
+        repo.write(path.to_str().unwrap(), "changed\r\n");
+    }
+    let before = repo.changes();
+    let git_dir = repo.target.root.join(".git");
+    let index = fs::read(git_dir.join("index")).ok();
+    assert!(staging::batch_stage_paths(&repo.target, &before, &paths).is_err());
+    assert_eq!(fs::read(git_dir.join("index")).ok(), index);
+    assert!(!git_dir.join("index.lock").exists());
+    assert_eq!(repo.changes().unstaged, before.unstaged);
+
+    repo.write(".gitattributes", "*.txt text eol=lf\n");
+    assert_eq!(
+        staging::batch_stage_paths(&repo.target, &repo.changes(), &paths).unwrap(),
+        paths.len()
+    );
+    assert_eq!(repo.read("last.txt"), b"changed\r\n");
+    assert_eq!(repo.git_output(&["show", ":last.txt"]).stdout, b"changed\n");
+    let reference = |args: &[&str]| {
+        assert_git(
+            fixture_git(repo.directory.path())
+                .arg("-C")
+                .arg(&repo.target.root)
+                .env(
+                    "GIT_INDEX_FILE",
+                    repo.directory.path().join("reference-index"),
+                )
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    reference(&["add", "--", "*.txt"]);
+    assert_eq!(repo.git(&["write-tree"]), reference(&["write-tree"]));
+    assert_eq!(repo.changes().unstaged[0].path, Path::new(".gitattributes"));
+}
+
+#[test]
 fn batch_stage_keeps_paths_literal_and_skips_unselected_replacement_children() {
     let fixture = Fixture::empty("sha1");
     fixture.seed(&[("node", "old file\n"), ("a1.txt", "before\n")]);

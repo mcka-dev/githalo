@@ -1,5 +1,7 @@
 //! Working tree and index changes, bound to the checkout that produced the preview.
 
+mod batch;
+pub(crate) use batch::BATCH_PROGRESS_THRESHOLD;
 mod blobs;
 mod commit;
 mod editor;
@@ -485,6 +487,15 @@ pub fn batch_stage_paths(
     snapshot: &ChangesSnapshot,
     paths: &[PathBuf],
 ) -> Result<usize, String> {
+    batch_stage_with_progress(worktree, snapshot, paths, &mut |_, _| {})
+}
+
+pub(crate) fn batch_stage_with_progress(
+    worktree: &WorktreeTarget,
+    snapshot: &ChangesSnapshot,
+    paths: &[PathBuf],
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Result<usize, String> {
     let _timer = Timer::start(Metric::Stage);
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
@@ -511,7 +522,7 @@ pub fn batch_stage_paths(
     if targets.len() > 1 {
         repo.verify_batch(snapshot, &targets, DiffSide::Unstaged)?;
     }
-    repo.install_staged(snapshot, &to_stage, lock)
+    repo.install_staged(snapshot, &to_stage, lock, Some(progress))
 }
 
 impl Repo<'_> {
@@ -549,11 +560,18 @@ impl Repo<'_> {
         snapshot: &ChangesSnapshot,
         to_stage: &[&FileChange],
         lock: IndexLock<'_>,
+        progress: Option<&mut (dyn FnMut(usize, usize) + Send)>,
     ) -> Result<usize, String> {
         let scratch = self.scratch()?;
         let index = scratch.path().join("index");
         self.copy_index(&index)?;
-        self.stage_files(&index, None, to_stage)?;
+        if let Some(progress) = progress
+            && to_stage.len() >= BATCH_PROGRESS_THRESHOLD
+        {
+            self.stage_batch(&index, to_stage, progress)?;
+        } else {
+            self.stage_files(&index, None, to_stage)?;
+        }
         self.verify_current(&snapshot.head)?;
         lock.install(&index)?;
         Ok(to_stage.len())
@@ -1152,13 +1170,13 @@ impl<'a> Repo<'a> {
             if additions.is_empty() {
                 return Ok(entries.into_owned());
             }
-            self.add_paths(index, &additions)?;
+            Self::add_paths(self.command(Some(index)), &additions)?;
             entries
         } else {
             // Read the locked original while Git modifies only the scratch copy.
             Cow::Owned(std::thread::scope(|scope| {
                 let original = scope.spawn(|| self.entries(Some(&self.index)));
-                self.add_paths(index, &additions)?;
+                Self::add_paths(self.command(Some(index)), &additions)?;
                 original.join().expect("Git index reader")
             })?)
         };
@@ -1167,11 +1185,10 @@ impl<'a> Repo<'a> {
         Ok(after)
     }
 
-    fn add_paths(&self, index: &Path, paths: &[&Path]) -> Result<(), String> {
+    fn add_paths(mut command: Command, paths: &[&Path]) -> Result<(), String> {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut command = self.command(Some(index));
         command.args(["add", "-A"]);
         let task = tr!(STAGING_FAILED_STAGE_SELECTED_FILES);
         if let [path] = paths {

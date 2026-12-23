@@ -3985,26 +3985,40 @@ impl DesktopView {
         )
     }
 
-    fn remote_progress_banner(&self) -> Option<gpui::AnyElement> {
-        let id = self.workspace.selected?;
-        let active = self.workspace.active_write(id)?;
-        if !matches!(
-            active.kind,
-            githalo::workspace::WriteKind::Pull
-                | githalo::workspace::WriteKind::Push
-                | githalo::workspace::WriteKind::Sync
-        ) {
+    fn visible_write(&self) -> Option<&githalo::workspace::ActiveWrite> {
+        let target = self.workspace.active_target()?;
+        self.workspace
+            .active_write(target.id)
+            .or_else(|| self.workspace.active_write(self.workspace.selected?))
+    }
+
+    fn operation_progress_banner(&self) -> Option<gpui::AnyElement> {
+        let active = self.visible_write()?;
+        let index =
+            active.kind == githalo::workspace::WriteKind::Index && active.progress.is_some();
+        if !index
+            && !matches!(
+                active.kind,
+                githalo::workspace::WriteKind::Pull
+                    | githalo::workspace::WriteKind::Push
+                    | githalo::workspace::WriteKind::Sync
+            )
+        {
             return None;
         }
         let is_pull = active.kind == githalo::workspace::WriteKind::Pull;
         let syncing = active.kind == githalo::workspace::WriteKind::Sync;
-        let (bg, border, accent, track_bg, ico) = if syncing {
+        let (bg, border, accent, track_bg, ico) = if syncing || index {
             (
                 theme().brand_bg,
                 theme().brand_border,
                 theme().brand_text,
                 theme().card,
-                Icon::Refresh,
+                if index {
+                    Icon::IndexEditor
+                } else {
+                    Icon::Refresh
+                },
             )
         } else {
             let (direction, icon) = if is_pull {
@@ -4028,7 +4042,7 @@ impl DesktopView {
 
         Some(
             div()
-                .id("remote-progress-banner")
+                .id("operation-progress-banner")
                 .h(rems(1.75))
                 .flex_shrink_0()
                 .px(px(12.))
@@ -4073,7 +4087,7 @@ impl DesktopView {
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .w(px(fill_w.max(4.)))
+                                        .w(px(if p == 0 { 0. } else { fill_w.max(4.) }))
                                         .h_full()
                                         .rounded(px(999.))
                                         .bg(rgb(accent)),
@@ -4163,10 +4177,7 @@ impl DesktopView {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.daily;
-        let active_write = self
-            .workspace
-            .selected
-            .and_then(|id| self.workspace.active_write(id));
+        let active_write = self.visible_write();
         let running = active_write.is_some();
         let active_msg = active_write.map(|active| match active.progress.as_deref() {
             Some(detail) => format!("{} · {detail}", active.label),
@@ -4556,7 +4567,7 @@ impl Render for DesktopView {
                         self.titlebar(cx)
                     })
                 })
-                .children(self.remote_progress_banner())
+                .children(self.operation_progress_banner())
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()
                 } else {

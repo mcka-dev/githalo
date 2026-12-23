@@ -974,15 +974,42 @@ impl Workspace {
                     return;
                 }
                 let target = snapshot.worktree.clone();
-                self.write_index(target.clone(), move || {
-                    let count = staging::batch_stage_paths(&target, &snapshot, &paths)?;
-                    let msg = if count == 1 {
-                        tr_format!(WorkingStaged, value = paths[0].display())
-                    } else {
-                        tr_format!(WorkingStagedFiles, count)
-                    };
-                    Ok(Effect::IndexChanged(msg))
-                });
+                self.write_with_progress(
+                    target.clone(),
+                    WriteKind::Index,
+                    tr!(WORKFLOW_STAGE).to_owned(),
+                    move |mut report| {
+                        if paths.len() >= staging::BATCH_PROGRESS_THRESHOLD {
+                            report(tr_format!(WorkingCheckingStage, total = paths.len()), None);
+                        }
+                        let mut last = None;
+                        let count = staging::batch_stage_with_progress(
+                            &target,
+                            &snapshot,
+                            &paths,
+                            &mut |done, total| {
+                                if done == total {
+                                    report(tr_format!(WorkingSavingIndex, total), None);
+                                    return;
+                                }
+                                let percent = (done * 100 / total) as u8;
+                                if last != Some(percent) {
+                                    last = Some(percent);
+                                    report(
+                                        tr_format!(WorkingStageProgress, done, total),
+                                        Some(percent),
+                                    );
+                                }
+                            },
+                        )?;
+                        let msg = if count == 1 {
+                            tr_format!(WorkingStaged, value = paths[0].display())
+                        } else {
+                            tr_format!(WorkingStagedFiles, count)
+                        };
+                        Ok(Effect::IndexChanged(msg))
+                    },
+                );
             }
             DailyAction::BatchUnstage { snapshot, paths } => {
                 if self.panel != Panel::Commit
@@ -993,15 +1020,23 @@ impl Workspace {
                     return;
                 }
                 let target = snapshot.worktree.clone();
-                self.write_index(target.clone(), move || {
-                    let count = staging::batch_unstage_paths(&target, &snapshot, &paths)?;
-                    let msg = if count == 1 {
-                        tr_format!(WorkingUnstagedPath, value = paths[0].display())
-                    } else {
-                        tr_format!(WorkingUnstagedFiles, count)
-                    };
-                    Ok(Effect::IndexChanged(msg))
-                });
+                self.write_with_progress(
+                    target.clone(),
+                    WriteKind::Index,
+                    tr!(WORKFLOW_UNSTAGE).to_owned(),
+                    move |mut report| {
+                        if paths.len() >= staging::BATCH_PROGRESS_THRESHOLD {
+                            report(tr_format!(WorkingRestoringIndex, total = paths.len()), None);
+                        }
+                        let count = staging::batch_unstage_paths(&target, &snapshot, &paths)?;
+                        let msg = if count == 1 {
+                            tr_format!(WorkingUnstagedPath, value = paths[0].display())
+                        } else {
+                            tr_format!(WorkingUnstagedFiles, count)
+                        };
+                        Ok(Effect::IndexChanged(msg))
+                    },
+                );
             }
             DailyAction::AddToGitignore { target, paths } => {
                 self.write(target.clone(), move || {

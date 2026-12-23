@@ -117,7 +117,7 @@ impl Case {
             path,
         )
     }
-    fn wait(&mut self, done: impl Fn(&Workspace) -> bool) {
+    fn wait(&mut self, mut done: impl FnMut(&Workspace) -> bool) {
         let end = Instant::now() + Duration::from_secs(25);
         while !done(&self.ws) {
             assert!(
@@ -354,6 +354,110 @@ fn chosen_unstaged_hunk_commits_only_to_its_reviewed_worktree() {
     );
     assert_eq!(git(&pb, &["rev-parse", "HEAD"]), b_head);
     assert_eq!(git(&pb, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn large_batch_index_actions_refresh_both_lists_and_preserve_unselected_changes() {
+    let mut c = Case::new();
+    git(&c.root, &["init", "-q", "-b", "main", "batch"]);
+    let root = c.configure("batch");
+    let paths: Vec<_> = (0..2_048)
+        .map(|i| PathBuf::from(format!("src/папка {:02}/file [{i:04}].txt", i / 128)))
+        .collect();
+    // Exceed the Windows command line budget with a mix of new, modified and deleted files.
+    for (i, path) in paths.iter().enumerate() {
+        let file = root.join(path);
+        if i % 128 == 0 {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        if i % 3 != 0 {
+            fs::write(file, "original\n").unwrap();
+        }
+    }
+    git(&root, &["add", "src"]);
+    git(&root, &["commit", "-qm", "batch baseline"]);
+    // Keep the number of loose objects small in CI. The timing test uses unique contents.
+    let contents = |i: usize| format!("working {}\r\n", i % 16);
+    for (i, path) in paths.iter().enumerate() {
+        if i % 3 == 2 {
+            fs::remove_file(root.join(path)).unwrap();
+        } else {
+            fs::write(root.join(path), contents(i)).unwrap();
+        }
+    }
+    fs::write(root.join("outside.txt"), "keep staged\n").unwrap();
+    git(&root, &["add", "outside.txt"]);
+    fs::write(root.join("outside.txt"), "keep unstaged\n").unwrap();
+    let index = git(&root, &["write-tree"]);
+    let (id, root) = c.register(root);
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    let before = c.ws.daily.changes.clone().unwrap();
+    assert_eq!(before.unstaged.len(), paths.len() + 1);
+    assert_eq!(before.staged.len(), 1);
+
+    c.action(DailyAction::BatchStage {
+        snapshot: before.clone(),
+        paths: paths.clone(),
+    });
+    let mut percentages = Vec::new();
+    let mut saving = false;
+    c.wait(|w| {
+        if let Some(active) = w.active_write(id) {
+            if let Some(percent) = active.percent {
+                assert!(!saving);
+                assert!(active.progress.as_deref().unwrap().contains("2048"));
+                if percentages.last() != Some(&percent) {
+                    percentages.push(percent);
+                }
+            } else if active.progress.is_some() && !percentages.is_empty() {
+                saving = true;
+            }
+        }
+        !w.writing(id) && !w.daily.changes_loading
+    });
+    assert_eq!(c.ws.daily.error, None);
+    assert_eq!(percentages.first(), Some(&0));
+    assert!(percentages.len() > 1);
+    assert!(percentages.windows(2).all(|p| p[0] < p[1] && p[1] < 100));
+    assert!(saving);
+    assert!(c.ws.active_write(id).is_none());
+    let staged = c.ws.daily.changes.clone().unwrap();
+    assert_eq!(staged.unstaged.len(), 1);
+    assert_eq!(staged.unstaged[0].path, Path::new("outside.txt"));
+    assert_eq!(staged.staged.len(), paths.len() + 1);
+    assert!(
+        staged
+            .staged
+            .iter()
+            .filter(|f| f.path.starts_with("src"))
+            .map(|f| &f.path)
+            .eq(&paths)
+    );
+    assert_eq!(git(&root, &["show", ":outside.txt"]), "keep staged");
+
+    c.action(DailyAction::BatchUnstage {
+        snapshot: staged,
+        paths: paths.clone(),
+    });
+    c.wait(|w| w.active_write(id).is_some_and(|a| a.progress.is_some()));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+    assert_eq!(c.ws.daily.error, None);
+    let after = c.ws.daily.changes.as_ref().unwrap();
+    assert_eq!(after.staged, before.staged);
+    assert_eq!(after.unstaged, before.unstaged);
+    assert_eq!(git(&root, &["write-tree"]), index);
+    assert_eq!(
+        fs::read(root.join("outside.txt")).unwrap(),
+        b"keep unstaged\n"
+    );
+    for (i, path) in paths.iter().enumerate() {
+        if i % 3 == 2 {
+            assert!(!root.join(path).try_exists().unwrap());
+        } else {
+            assert_eq!(fs::read(root.join(path)).unwrap(), contents(i).as_bytes());
+        }
+    }
 }
 
 #[test]

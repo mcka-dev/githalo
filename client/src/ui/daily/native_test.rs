@@ -121,6 +121,161 @@ fn native_changed_files_folder_highlights() {
             run_test_git(&root, &["add", "-A"]);
         }
     }
+    with_changed_files(root, async |handle, cx| {
+        let background = cx.background_executor().clone();
+        for offset in [0, 11] {
+            handle
+                .update(cx, |v, _, cx| {
+                    let snap = v.workspace.daily.changes.clone().unwrap();
+                    v.select_working_row(&snap, offset + 1, Gesture::Single, cx);
+                    v.select_working_row(&snap, offset + 6, Gesture::Toggle, cx);
+                    assert_eq!(v.working_group().unwrap().len(), 6);
+                    let commands = Availability::new(v);
+                    for c in [
+                        Command::Stage,
+                        Command::Unstage,
+                        Command::Discard,
+                        Command::Shelve,
+                    ] {
+                        assert!(commands.allows(c), "{c:?}");
+                    }
+                    for c in [
+                        Command::Index,
+                        Command::Show,
+                        Command::Rename,
+                        Command::Ignore,
+                    ] {
+                        assert!(!commands.allows(c), "{c:?}");
+                    }
+                    v.select_working_row(&snap, offset + 3, Gesture::Single, cx);
+                    assert!(Availability::new(v).allows(Command::Index));
+                })
+                .unwrap();
+            // Indices in the complete section, including the header at zero.
+            let mut hidden = 0..0;
+            for (key, cursor, highlighted) in [
+                ("up", 2, 2..4),
+                ("up", 1, 1..6),
+                ("left", 1, 1..2),
+                ("right", 1, 1..6),
+                ("down", 2, 2..4),
+                ("down", 3, 3..4),
+                ("down", 4, 4..5),
+                ("down", 5, 5..6),
+                ("down", 6, 6..11),
+                ("down", 7, 7..10),
+                ("left", 7, 7..8),
+                ("up", 6, 6..11),
+                ("down", 7, 7..8),
+                ("right", 7, 7..10),
+                ("down", 8, 8..9),
+                ("shift-down", 9, 7..10),
+                ("shift-up", 8, 8..9),
+                ("up", 7, 7..10),
+                ("up", 6, 6..11),
+            ] {
+                if key == "left" {
+                    hidden = if cursor == 1 { 2..6 } else { 8..10 };
+                } else if key == "right" {
+                    hidden = 0..0;
+                }
+                handle
+                    .update(cx, |_, w, cx| {
+                        w.defer(cx, move |w, cx| {
+                            assert!(w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx));
+                        })
+                    })
+                    .unwrap();
+                background.timer(Duration::from_millis(50)).await;
+                handle
+                    .update(cx, |v, w, cx| {
+                        assert!(v.working_focus.contains_focused(w, cx));
+                        let snap = v.workspace.daily.changes.as_ref().unwrap();
+                        let (rows, _) = v.cached_commit_tree(snap, cx);
+                        let visible = v.visible_working_rows(&rows);
+                        assert_eq!(visible.len(), 22 - hidden.len(), "{key}");
+                        for i in hidden.clone() {
+                            assert!(!visible.contains(&(offset + i)));
+                        }
+                        let pos = v.working_cursor_position(&rows, &visible).unwrap();
+                        assert_eq!(visible[pos], offset + cursor, "{key}");
+                        for &i in visible.iter() {
+                            let mut row = v.render_commit_tree_row(snap, i, &rows[i], cx);
+                            let active = row.style().background == Some(rgb(theme().active).into());
+                            assert_eq!(
+                                active,
+                                (offset + highlighted.start..offset + highlighted.end).contains(&i),
+                                "{key}, cursor {}, row {i}",
+                                offset + cursor
+                            );
+                        }
+                    })
+                    .unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
+fn native_batch_stage_progress() {
+    let (_repo, target) = init_test_repo();
+    const COUNT: usize = 1_280;
+    for i in 0..COUNT {
+        std::fs::write(
+            target.root.join(format!("file-{i}.txt")),
+            format!("blob {}", i % 64),
+        )
+        .unwrap();
+    }
+    with_changed_files(target.root, async |handle, cx| {
+        handle
+            .update(cx, |v, _, cx| {
+                assert!(v.operation_progress_banner().is_none());
+                let snap = v.workspace.daily.changes.clone().unwrap();
+                assert_eq!(snap.unstaged.len(), COUNT);
+                let paths = snap.unstaged.iter().map(|f| f.path.clone()).collect();
+                v.dispatch_stage_all(snap, paths, true, cx);
+                assert!(v.visible_write().is_some());
+            })
+            .unwrap();
+        let mut saw_progress = false;
+        for _ in 0..1500 {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            let ready = handle
+                .update(cx, |v, _, _| {
+                    if let Some(active) = v.visible_write() {
+                        if active.percent.is_some() {
+                            assert!(v.operation_progress_banner().is_some());
+                            saw_progress = true;
+                        }
+                        return false;
+                    }
+                    assert!(v.operation_progress_banner().is_none());
+                    assert_eq!(v.workspace.daily.error, None);
+                    v.files_ready()
+                        && v.workspace
+                            .daily
+                            .changes
+                            .as_ref()
+                            .is_some_and(|s| s.staged.len() == COUNT && s.unstaged.is_empty())
+                })
+                .unwrap();
+            if ready {
+                assert!(saw_progress);
+                return;
+            }
+        }
+        panic!("Stage did not refresh the changed files list");
+    });
+}
+
+fn with_changed_files(
+    root: PathBuf,
+    check: impl AsyncFnOnce(gpui::WindowHandle<DesktopView>, &mut gpui::AsyncApp) + 'static,
+) {
     let profile = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("GITHALO_DB");
     // This test runs alone in a dedicated process.
@@ -166,101 +321,7 @@ fn native_changed_files_folder_highlights() {
                         break;
                     }
                 }
-                for offset in [0, 11] {
-                    handle
-                        .update(cx, |v, _, cx| {
-                            let snap = v.workspace.daily.changes.clone().unwrap();
-                            v.select_working_row(&snap, offset + 1, Gesture::Single, cx);
-                            v.select_working_row(&snap, offset + 6, Gesture::Toggle, cx);
-                            assert_eq!(v.working_group().unwrap().len(), 6);
-                            let commands = Availability::new(v);
-                            for c in [
-                                Command::Stage,
-                                Command::Unstage,
-                                Command::Discard,
-                                Command::Shelve,
-                            ] {
-                                assert!(commands.allows(c), "{c:?}");
-                            }
-                            for c in [
-                                Command::Index,
-                                Command::Show,
-                                Command::Rename,
-                                Command::Ignore,
-                            ] {
-                                assert!(!commands.allows(c), "{c:?}");
-                            }
-                            v.select_working_row(&snap, offset + 3, Gesture::Single, cx);
-                            assert!(Availability::new(v).allows(Command::Index));
-                        })
-                        .unwrap();
-                    // Indices in the complete section, including the header at zero.
-                    let mut hidden = 0..0;
-                    for (key, cursor, highlighted) in [
-                        ("up", 2, 2..4),
-                        ("up", 1, 1..6),
-                        ("left", 1, 1..2),
-                        ("right", 1, 1..6),
-                        ("down", 2, 2..4),
-                        ("down", 3, 3..4),
-                        ("down", 4, 4..5),
-                        ("down", 5, 5..6),
-                        ("down", 6, 6..11),
-                        ("down", 7, 7..10),
-                        ("left", 7, 7..8),
-                        ("up", 6, 6..11),
-                        ("down", 7, 7..8),
-                        ("right", 7, 7..10),
-                        ("down", 8, 8..9),
-                        ("shift-down", 9, 7..10),
-                        ("shift-up", 8, 8..9),
-                        ("up", 7, 7..10),
-                        ("up", 6, 6..11),
-                    ] {
-                        if key == "left" {
-                            hidden = if cursor == 1 { 2..6 } else { 8..10 };
-                        } else if key == "right" {
-                            hidden = 0..0;
-                        }
-                        handle
-                            .update(cx, |_, w, cx| {
-                                w.defer(cx, move |w, cx| {
-                                    assert!(w.dispatch_keystroke(
-                                        gpui::Keystroke::parse(key).unwrap(),
-                                        cx
-                                    ));
-                                })
-                            })
-                            .unwrap();
-                        background.timer(Duration::from_millis(50)).await;
-                        handle
-                            .update(cx, |v, w, cx| {
-                                assert!(v.working_focus.contains_focused(w, cx));
-                                let snap = v.workspace.daily.changes.as_ref().unwrap();
-                                let (rows, _) = v.cached_commit_tree(snap, cx);
-                                let visible = v.visible_working_rows(&rows);
-                                assert_eq!(visible.len(), 22 - hidden.len(), "{key}");
-                                for i in hidden.clone() {
-                                    assert!(!visible.contains(&(offset + i)));
-                                }
-                                let pos = v.working_cursor_position(&rows, &visible).unwrap();
-                                assert_eq!(visible[pos], offset + cursor, "{key}");
-                                for &i in visible.iter() {
-                                    let mut row = v.render_commit_tree_row(snap, i, &rows[i], cx);
-                                    let active =
-                                        row.style().background == Some(rgb(theme().active).into());
-                                    assert_eq!(
-                                        active,
-                                        (offset + highlighted.start..offset + highlighted.end)
-                                            .contains(&i),
-                                        "{key}, cursor {}, row {i}",
-                                        offset + cursor
-                                    );
-                                }
-                            })
-                            .unwrap();
-                    }
-                }
+                check(handle, cx).await;
                 finished.set(true);
                 cx.update(|cx| cx.quit());
             })
