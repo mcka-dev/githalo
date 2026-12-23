@@ -3604,7 +3604,7 @@ impl DesktopView {
         name = name
             .child(repository_icon(
                 if nested_summary.is_some() {
-                    Icon::Stack
+                    Icon::NestedRepos
                 } else {
                     Icon::RepoBook
                 },

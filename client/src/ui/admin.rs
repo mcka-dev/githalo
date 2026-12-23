@@ -5131,7 +5131,7 @@ impl DesktopView {
             ),
             (
                 SettingsSection::Updates,
-                Icon::Download,
+                Icon::DownloadToLine,
                 tr!(SETTINGS_UPDATES),
             ),
             (

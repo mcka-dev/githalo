@@ -522,10 +522,12 @@ fn selected_text_stands_out_in_both_themes() {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Icon {
     Radar,
     Add,
+    AllBranches,
+    ApplyStash,
     Branch,
     Calendar,
     CherryPick,
@@ -534,6 +536,7 @@ pub(super) enum Icon {
     ChevronRight,
     ChevronUp,
     Close,
+    CloneRepo,
     CollapseAll,
     Compare,
     Copy,
@@ -541,10 +544,11 @@ pub(super) enum Icon {
     DiffApplyRight,
     DiffRevert,
     Download,
-    DownloadTray,
+    DownloadToLine,
     ExpandAll,
     Eye,
     EyeOff,
+    Fetch,
     File,
     Folder,
     Globe,
@@ -555,8 +559,10 @@ pub(super) enum Icon {
     Chain,
     Lock,
     Maximize,
+    Merge,
     Minus,
     More,
+    NestedRepos,
     PanelBottom,
     PanelLeft,
     PanelRight,
@@ -567,12 +573,15 @@ pub(super) enum Icon {
     Rollback,
     Search,
     SaveFilter,
+    SaveStash,
     Filters,
     Settings,
     Shelve,
     Stack,
+    Stash,
     Star,
     StarFilled,
+    Sync,
     Tag,
     Target,
     Upload,
@@ -728,10 +737,21 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     draw(&[(8., 3.), (8., 13.)]);
                     &[][..]
                 }
+                Icon::AllBranches => {
+                    draw(&[(8., 3.), (8., 13.)]);
+                    draw(&[(2.5, 3.), (2.5, 6.), (8., 9.), (13.5, 6.), (13.5, 3.)]);
+                    &[(2.5, 3.), (8., 3.), (13.5, 3.), (8., 13.)]
+                }
                 Icon::Branch => {
                     draw(&[(4.5, 5.), (4.5, 11.)]);
                     draw(&[(11.5, 5.), (11.5, 7.), (4.5, 10.)]);
                     &[(4.5, 4.), (4.5, 12.), (11.5, 4.)]
+                }
+                Icon::Merge => {
+                    draw(&[(4., 3.), (4., 13.)]);
+                    stroke.move_to(at(12., 12.));
+                    stroke.cubic_bezier_to(at(4., 4.), at(12., 6.), at(4., 10.));
+                    &[(4., 3.), (4., 13.), (12., 12.)]
                 }
                 Icon::Calendar => {
                     draw(&[
@@ -841,10 +861,26 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     draw(&[(4.5, 9.), (8., 12.6), (11.5, 9.)]);
                     &[]
                 }
-                Icon::DownloadTray => {
+                Icon::Sync => {
+                    draw(&[(4.5, 2.5), (4.5, 13.)]);
+                    draw(&[(1.7, 10.2), (4.5, 13.), (7.3, 10.2)]);
+                    draw(&[(11.5, 13.5), (11.5, 3.)]);
+                    draw(&[(8.7, 5.8), (11.5, 3.), (14.3, 5.8)]);
+                    &[]
+                }
+                Icon::Fetch => {
+                    draw(&[(8., 7.), (8., 14.)]);
+                    draw(&[(5.3, 11.3), (8., 14.), (10.7, 11.3)]);
+                    stroke.move_to(at(4., 10.));
+                    stroke.arc_to(rad(2.6), px(0.), false, true, at(4., 4.8));
+                    stroke.arc_to(rad(4.2), px(0.), false, true, at(12., 4.8));
+                    stroke.arc_to(rad(2.6), px(0.), false, true, at(12., 10.));
+                    &[]
+                }
+                Icon::DownloadToLine => {
                     draw(&[(8., 2.5), (8., 10.2)]);
                     draw(&[(5., 7.3), (8., 10.3), (11., 7.3)]);
-                    draw(&[(2.8, 10.5), (2.8, 13.0), (13.2, 13.0), (13.2, 10.5)]);
+                    draw(&[(2.5, 13.5), (13.5, 13.5)]);
                     &[]
                 }
                 Icon::Upload => {
@@ -1007,6 +1043,18 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     draw(&[(6., 5.4), (10., 5.4)]);
                     &[]
                 }
+                Icon::NestedRepos => {
+                    draw(&[(2., 2.), (8., 2.), (8., 6.), (2., 6.), (2., 2.)]);
+                    draw(&[(5., 6.), (5., 12.), (8., 12.)]);
+                    draw(&[(8., 10.), (14., 10.), (14., 14.), (8., 14.), (8., 10.)]);
+                    &[]
+                }
+                Icon::CloneRepo => {
+                    draw(&[(4., 11.), (2., 11.), (2., 2.), (10., 2.)]);
+                    draw(&[(5.5, 5.), (13.5, 5.), (13.5, 14.), (5.5, 14.), (5.5, 5.)]);
+                    draw(&[(5.5, 11.5), (13.5, 11.5)]);
+                    &[]
+                }
                 Icon::Stack => {
                     draw(&[(8., 2.4), (2.2, 5.6), (8., 8.8), (13.8, 5.6), (8., 2.4)]);
                     draw(&[(2.4, 8.6), (8., 11.7), (13.6, 8.6)]);
@@ -1026,10 +1074,27 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     ]);
                     &[]
                 }
+                Icon::SaveStash | Icon::ApplyStash | Icon::Stash => {
+                    draw(&[(2.5, 9.), (2.5, 13.), (13.5, 13.), (13.5, 9.)]);
+                    if kind == Icon::Stash {
+                        draw(&[(4., 4.), (12., 4.)]);
+                        draw(&[(4., 7.), (12., 7.)]);
+                    } else {
+                        let (tip, wing) = if kind == Icon::SaveStash {
+                            (10., 7.)
+                        } else {
+                            (2.5, 5.5)
+                        };
+                        draw(&[(8., 2.5), (8., 10.)]);
+                        draw(&[(5., wing), (8., tip), (11., wing)]);
+                    }
+                    &[]
+                }
                 Icon::Shelve => {
-                    draw(&[(8., 2.8), (8., 9.6)]);
-                    draw(&[(5.3, 7.), (8., 9.7), (10.7, 7.)]);
-                    draw(&[(3., 9.5), (3., 12.6), (13., 12.6), (13., 9.5)]);
+                    draw(&[(1.5, 13.), (14.5, 13.)]);
+                    draw(&[(3., 11.), (3., 3.), (6., 3.), (6., 11.)]);
+                    draw(&[(8.5, 11.), (8.5, 2.)]);
+                    draw(&[(10.5, 4.), (13., 11.)]);
                     &[]
                 }
                 Icon::ExpandAll => {

@@ -3648,7 +3648,7 @@ impl DesktopView {
                 .child(
                     seg(
                         "refresh-current",
-                        Icon::Refresh,
+                        commands::Command::Fetch.descriptor().1,
                         if fetching {
                             tr!(COMMON_FETCHING_ACTION).to_owned()
                         } else {
@@ -3671,7 +3671,7 @@ impl DesktopView {
                 .child(
                     seg(
                         "pull-current",
-                        Icon::Download,
+                        commands::Command::Pull.descriptor().1,
                         pull_label,
                         pull_tip,
                         writable,
@@ -3690,7 +3690,7 @@ impl DesktopView {
                 .child(
                     seg(
                         "push-current",
-                        Icon::Upload,
+                        commands::Command::Push.descriptor().1,
                         push_label,
                         push_tip,
                         writable,
@@ -3756,7 +3756,7 @@ impl DesktopView {
                             .focus_visible(|s| s.bg(rgb(theme().hover)))
                             .child(repository_icon(
                                 if has_nested {
-                                    Icon::Stack
+                                    Icon::NestedRepos
                                 } else {
                                     Icon::RepoBook
                                 },
@@ -3912,7 +3912,7 @@ impl DesktopView {
                     .child(
                         icon_text_button(
                             "welcome-clone",
-                            Icon::Download,
+                            Icon::CloneRepo,
                             tr!(WINDOW_CLONE_REPOSITORY_ACTION),
                             false,
                             self.can_create_repo(),
@@ -4017,14 +4017,14 @@ impl DesktopView {
                 if index {
                     Icon::IndexEditor
                 } else {
-                    Icon::Refresh
+                    commands::Command::Sync.descriptor().1
                 },
             )
         } else {
             let (direction, icon) = if is_pull {
-                (SyncDirection::Pull, Icon::Download)
+                (SyncDirection::Pull, commands::Command::Pull.descriptor().1)
             } else {
-                (SyncDirection::Push, Icon::Upload)
+                (SyncDirection::Push, commands::Command::Push.descriptor().1)
             };
             let (bg, border, accent) = direction.colors();
             (bg, border, accent, theme().card, icon)

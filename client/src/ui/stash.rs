@@ -611,7 +611,7 @@ impl DesktopView {
                 workspace_empty(Icon::Refresh, tr!(STASH_PANEL_LOADING_STASHES), "")
             } else if let Some(err) = &state.error {
                 workspace_empty(
-                    Icon::Shelve,
+                    Icon::Stash,
                     tr!(STASH_PANEL_FAILED_LOAD_STASHES),
                     err.clone(),
                 )
@@ -630,7 +630,7 @@ impl DesktopView {
                 )
             } else {
                 workspace_empty(
-                    Icon::Shelve,
+                    Icon::Stash,
                     tr!(STASH_PANEL_NO_STASHES_YET),
                     tr!(STASH_PANEL_SAVE_WORKING_CHANGES_HERE_INSPECT_OR_REAPPLY),
                 )

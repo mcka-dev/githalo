@@ -659,7 +659,7 @@ impl DesktopView {
                         .bg(rgb(bg))
                         .text_color(rgb(fg))
                         .button_feedback()
-                        .child(icon_sized(Icon::DownloadTray, fg, 12.))
+                        .child(icon_sized(Icon::DownloadToLine, fg, 12.))
                         .child(label)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if scoped {

@@ -106,8 +106,8 @@ impl Command {
 
     pub(super) fn descriptor(self) -> (&'static str, Icon) {
         match self {
-            Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray),
-            Sync => (tr!(WORKFLOW_SYNC), Icon::Refresh),
+            Pull => (tr!(WORKFLOW_PULL), Icon::Download),
+            Sync => (tr!(WORKFLOW_SYNC), Icon::Sync),
             Push => (tr!(WORKFLOW_PUSH), Icon::Upload),
             PushTo => (tr!(WORKFLOW_PUSH_TO), Icon::Upload),
             Commit => (tr!(WORKFLOW_COMMIT), Icon::Stack),
@@ -116,14 +116,14 @@ impl Command {
             Unstage => (tr!(WORKFLOW_UNSTAGE), Icon::DiffApplyLeft),
             Discard => (tr!(WORKFLOW_DISCARD_FILE), Icon::Rollback),
             Clean => (tr!(CLEAN_TITLE), Icon::Rollback),
-            SaveStash => (tr!(WORKFLOW_STASH), Icon::Shelve),
-            ApplyStash => (tr!(WORKFLOW_APPLY), Icon::Stack),
-            StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::Shelve),
+            SaveStash => (tr!(WORKFLOW_STASH), Icon::SaveStash),
+            ApplyStash => (tr!(WORKFLOW_APPLY), Icon::ApplyStash),
+            StashSelection => (tr!(WORKFLOW_STASH_SELECTION), Icon::SaveStash),
             Log => (tr!(WORKFLOW_HISTORY), Icon::HistoryClock),
             Blame => (tr!(WORKFLOW_BLAME), Icon::ListTree),
             Investigate => (tr!(WORKFLOW_INVESTIGATE), Icon::Search),
             Flow => (tr!(WORKFLOW_FLOW), Icon::Branch),
-            Merge => (tr!(WORKFLOW_MERGE), Icon::Branch),
+            Merge => (tr!(WORKFLOW_MERGE), Icon::Merge),
             Rebase => (tr!(WORKFLOW_REBASE), Icon::Target),
             Checkout => (tr!(WORKFLOW_CHECKOUT), Icon::Branch),
             Reset => (tr!(WORKFLOW_RESET), Icon::Rollback),
@@ -153,7 +153,7 @@ impl Command {
             Switch => (tr!(WORKFLOW_SWITCH_BRANCH), Icon::Branch),
             Refresh => (tr!(CHANGE_REFRESH), Icon::Refresh),
             NewBranch => (tr!(WORKFLOW_NEW_BRANCH), Icon::Branch),
-            Fetch => (tr!(MENU_FETCH), Icon::Download),
+            Fetch => (tr!(MENU_FETCH), Icon::Fetch),
             Shelve => (tr!(COMMIT_SHELVE_FILE_ACTION), Icon::Shelve),
             CopyBranch => (tr!(COMMON_COPY), Icon::Copy),
             BranchLog => Log.descriptor(),
@@ -1326,6 +1326,38 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn workflow_icons_distinguish_actions_in_both_toolbar_layouts() {
+        for history in [false, true] {
+            let mut seen = vec![
+                Icon::AllBranches,
+                Icon::NestedRepos,
+                Icon::Stash,
+                Icon::CloneRepo,
+                Icon::DownloadToLine,
+            ];
+            for &command in groups(history)
+                .into_iter()
+                .flatten()
+                .chain(&[Fetch, Shelve])
+            {
+                let icon = command.descriptor().1;
+                assert!(!seen.contains(&icon), "{command:?} reuses {icon:?}");
+                seen.push(icon);
+            }
+        }
+        for (command, icon) in [
+            (Pull, Icon::Download),
+            (Push, Icon::Upload),
+            (SaveStash, Icon::SaveStash),
+            (StashSelection, Icon::SaveStash),
+            (ApplyStash, Icon::ApplyStash),
+            (Shelve, Icon::Shelve),
+        ] {
+            assert_eq!(command.descriptor().1, icon, "{command:?}");
+        }
     }
 
     #[test]

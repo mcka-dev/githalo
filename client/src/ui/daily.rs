@@ -1887,7 +1887,7 @@ impl DesktopView {
             .child(
                 command_icon_button(
                     "commit-toolbar-shelve",
-                    Icon::Shelve,
+                    Command::Shelve.descriptor().1,
                     tr!(COMMIT_SHELVE_CHECKED_SELECTED_CHANGES),
                     can_shelve,
                 )

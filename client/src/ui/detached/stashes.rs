@@ -236,7 +236,7 @@ impl Inspector {
                         v.activate_stash(toggle.clone(), true, cx);
                     })),
             )
-            .child(icon(Icon::Stack, theme().warning))
+            .child(icon(Icon::Stash, theme().warning))
             .child(elide(label).flex_1())
             .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
                 v.log_ref_cursor = Some(i);

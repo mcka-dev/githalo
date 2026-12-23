@@ -3886,7 +3886,7 @@ fn render_branch_row(
             let (label, hint) = stash_row_labels(&entry);
             base.aria_label(hint.clone())
                 .tooltip(tooltip(hint))
-                .child(icon(Icon::Stack, theme().warning))
+                .child(icon(Icon::Stash, theme().warning))
                 .child(elide(label).flex_1().text_size(rems(0.8125)))
                 .on_click(
                     window.listener_for(entity, move |v, e: &gpui::ClickEvent, w, cx| {
@@ -3986,7 +3986,7 @@ fn render_branch_row(
                 el.bg(rgb(theme().brand_bg))
             })
             .child(icon(
-                Icon::Stack,
+                Icon::AllBranches,
                 if is_filtered {
                     theme().brand
                 } else {

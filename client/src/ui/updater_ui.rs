@@ -961,7 +961,7 @@ impl DesktopView {
             .flex()
             .items_center()
             .justify_center()
-            .child(icon_sized(Icon::DownloadTray, icon_color, 13.5))
+            .child(icon_sized(Icon::DownloadToLine, icon_color, 13.5))
             .when(info.show_dot, |badge| {
                 badge.child(
                     div()

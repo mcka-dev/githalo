@@ -322,7 +322,7 @@ pub(super) fn action_rows(
             msg::COMMON_ADD_LOCAL_REPOSITORY_ACTION,
             key_label("⌘O", "Ctrl+O"),
         );
-        add(CloneRepo, Icon::Download, msg::ACTION_CLONE_REPOSITORY, "");
+        add(CloneRepo, Icon::CloneRepo, msg::ACTION_CLONE_REPOSITORY, "");
         add(InitRepo, Icon::RepoBook, msg::ACTION_INIT_REPOSITORY, "");
     }
     add(
@@ -352,19 +352,19 @@ pub(super) fn action_rows(
         );
         add(
             Fetch,
-            Icon::Refresh,
+            Command::Fetch.descriptor().1,
             msg::ACTION_FETCH_REMOTE_UPDATES,
             Command::Fetch.hint(workflow_keys),
         );
         add(
             Pull,
-            Icon::Download,
+            Command::Pull.descriptor().1,
             msg::ACTION_PULL_CURRENT_BRANCH,
             Command::Pull.hint(workflow_keys),
         );
         add(
             Push,
-            Icon::Upload,
+            Command::Push.descriptor().1,
             msg::ACTION_PUSH_CURRENT_BRANCH,
             Command::Push.hint(workflow_keys),
         );
@@ -377,19 +377,19 @@ pub(super) fn action_rows(
         add(CreateTag, Icon::Tag, msg::ACTION_CREATE_TAG, "");
         add(
             StashSave,
-            Icon::Shelve,
+            Command::SaveStash.descriptor().1,
             msg::ACTION_STASH_WORKING_CHANGES,
             "",
         );
         add(
             ShelveChanges,
-            Icon::Shelve,
+            Command::Shelve.descriptor().1,
             msg::ACTION_SHELVE_CHANGES_SHELF,
             "",
         );
         add(
             ScanNested,
-            Icon::Stack,
+            Icon::NestedRepos,
             msg::COMMON_SCAN_NESTED_REPOSITORIES_ACTION,
             "",
         );
@@ -448,7 +448,7 @@ pub(super) fn action_rows(
     );
     add(
         ShowPanel(Panel::Stash),
-        Icon::Shelve,
+        Icon::Stash,
         msg::ACTION_SHOW_STASH_SHELF_PANEL,
         key_label("⌘5", "Ctrl+5"),
     );
