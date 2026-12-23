@@ -104,7 +104,7 @@ impl Command {
         )
     }
 
-    fn descriptor(self) -> (&'static str, Icon) {
+    pub(super) fn descriptor(self) -> (&'static str, Icon) {
         match self {
             Pull => (tr!(WORKFLOW_PULL), Icon::DownloadTray),
             Sync => (tr!(WORKFLOW_SYNC), Icon::Refresh),
@@ -112,7 +112,7 @@ impl Command {
             PushTo => (tr!(WORKFLOW_PUSH_TO), Icon::Upload),
             Commit => (tr!(WORKFLOW_COMMIT), Icon::Stack),
             Stage => (tr!(WORKFLOW_STAGE), Icon::DiffApplyRight),
-            Index => (tr!(WORKFLOW_INDEX), Icon::Compare),
+            Index => (tr!(WORKFLOW_INDEX), Icon::IndexEditor),
             Unstage => (tr!(WORKFLOW_UNSTAGE), Icon::DiffApplyLeft),
             Discard => (tr!(WORKFLOW_DISCARD_FILE), Icon::Rollback),
             Clean => (tr!(CLEAN_TITLE), Icon::Rollback),
@@ -330,6 +330,7 @@ struct SelectedFile<'a> {
     staged: bool,
     unstaged: bool,
     added: bool,
+    index_editable: bool,
 }
 
 impl<'a> SelectedFile<'a> {
@@ -353,6 +354,12 @@ impl<'a> SelectedFile<'a> {
             staged: staged.is_some(),
             unstaged: unstaged.is_some(),
             added: staged.is_some_and(|f| f.kind == ChangeKind::Added),
+            // The editor needs the same path in HEAD, the index and the working tree.
+            index_editable: snapshot.head.oid.is_some()
+                && staged
+                    .into_iter()
+                    .chain(unstaged)
+                    .all(|f| f.kind == ChangeKind::Modified),
         })
     }
     fn allows(&self, command: Command, writable: bool) -> bool {
@@ -362,7 +369,7 @@ impl<'a> SelectedFile<'a> {
         match command {
             Stage => writable && self.unstaged && !conflict,
             Unstage => writable && self.staged && !conflict,
-            Index => writable && self.file.kind == ChangeKind::Modified,
+            Index => writable && self.index_editable,
             Conflict | Resolve => writable && conflict,
             Ignore => writable && !tracked,
             StashSelection => writable && !conflict && self.snapshot.head.oid.is_some(),
@@ -386,7 +393,7 @@ impl<'a> SelectedFile<'a> {
                             .can_delete_entry(&self.file.path, &self.file.kind))
             }
             Show | CopyPath | CopyRelative | CopyName | Directory | Root => true,
-            Blame | Log => tracked && self.snapshot.head.oid.is_some(),
+            Blame | Log => tracked && !self.added && self.snapshot.head.oid.is_some(),
             _ => false,
         }
     }
@@ -410,14 +417,14 @@ impl<'a> SelectedFile<'a> {
     }
 }
 
-struct Availability<'a> {
+pub(super) struct Availability<'a> {
     view: &'a DesktopView,
     file: Option<SelectedFile<'a>>,
     writable: bool,
     git_ready: bool,
 }
 impl<'a> Availability<'a> {
-    fn new(view: &'a DesktopView) -> Self {
+    pub(super) fn new(view: &'a DesktopView) -> Self {
         let d = &view.workspace.daily;
         let file = (|| {
             if !view.files_ready() || view.working_group().is_some() {
@@ -434,7 +441,11 @@ impl<'a> Availability<'a> {
             git_ready: view.active_git_ready(),
         }
     }
-    fn allows(&self, c: Command) -> bool {
+    pub(super) fn selected_kind(&self) -> Option<&ChangeKind> {
+        self.file.as_ref().map(|f| &f.file.kind)
+    }
+
+    pub(super) fn allows(&self, c: Command) -> bool {
         if c.requires_git() && !self.git_ready {
             return false;
         }
@@ -499,16 +510,19 @@ impl<'a> Availability<'a> {
                     .is_some_and(|p| v.project_command_available(c, p))
             }
             PushTo => self.writable && v.can_push_current_to(),
+            Log if v.working_patch_available() && v.workspace.daily.selection.is_some() => {
+                self.file.as_ref().is_some_and(|f| f.allows(Log, false))
+            }
             Refresh | Log | RepoLog | Commit | ApplyStash | RepoSettings => {
                 v.active_worktree().is_some()
             }
             Pick => branch_commit() && v.can_start_cherry_pick(),
             Revert | ResetCommit => branch_commit() && v.can_start_repo_op(),
             UndoLastCommit => v.active_worktree().is_some() && v.can_start_repo_op(),
-            Stage if v.selected_conflict().is_some() => {
+            Stage if self.file.is_some() && v.selected_conflict().is_some() => {
                 v.conflict_action_enabled(githalo::conflict_ops::ConflictAction::Stage)
             }
-            Discard if v.selected_conflict().is_some() => {
+            Discard if self.file.is_some() && v.selected_conflict().is_some() => {
                 v.conflict_action_enabled(githalo::conflict_ops::ConflictAction::RestoreHead)
             }
             _ if c.branch_action() => v.branch_command_available(c),
@@ -730,7 +744,7 @@ impl DesktopView {
                 }
             }
             Log => {
-                if let Some(f) = context.file.filter(|f| f.allows(Log, false)) {
+                if let Some(f) = context.file {
                     self.open_file_log(f.log_path().to_path_buf(), cx);
                 } else {
                     self.open_log(cx);
@@ -1058,10 +1072,10 @@ impl DesktopView {
             }
             for &command in *group {
                 if command == Resolve
+                    && context.allows(Resolve)
                     && context.file.as_ref().is_some_and(
                         |f| matches!(&f.file.kind, ChangeKind::Conflicted(code) if code == "UU"),
                     )
-                    && self.working_group().is_none()
                 {
                     items.push(self.submenu_item(
                         "working-resolve",
@@ -1073,18 +1087,13 @@ impl DesktopView {
                     ));
                     continue;
                 }
-                let enabled = if command == Log && groups.len() > 1 {
-                    context.git_ready && context.file.as_ref().is_some_and(|f| f.allows(Log, false))
-                } else {
-                    context.allows(command)
-                };
                 let label = match command {
                     Checkout => tr!(WORKFLOW_BRANCH_CHECKOUT),
                     Merge => tr!(WORKFLOW_BRANCH_MERGE),
                     Rebase => tr!(WORKFLOW_BRANCH_REBASE),
                     _ => command.label(),
                 };
-                items.push(context.item(label.into(), command, enabled, cx));
+                items.push(context.item(label.into(), command, cx));
             }
         }
         items
@@ -1095,8 +1104,7 @@ impl DesktopView {
         command: Command,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let context = Availability::new(self);
-        context.item(label, command, context.allows(command), cx)
+        Availability::new(self).item(label, command, cx)
     }
 }
 
@@ -1105,12 +1113,11 @@ impl Availability<'_> {
         &self,
         label: SharedString,
         command: Command,
-        enabled: bool,
         cx: &mut Context<DesktopView>,
     ) -> AnyElement {
         let shortcut = command.hint(self.view.workflow_keys);
         let id = ("workflow-command", command as usize);
-        if !enabled {
+        if !self.allows(command) {
             if command == Delete
                 && (self.file.as_ref().is_some_and(|f| !f.allows(Delete, true))
                     || self.view.working_group().is_some_and(|g| !g.deletable))
@@ -1172,15 +1179,6 @@ impl Availability<'_> {
                         .as_ref()
                         .is_some_and(|(s, p)| s == side && p == path)
                 {
-                    return;
-                }
-                if command == Log {
-                    if v.active_git_ready()
-                        && let Some(file) =
-                            Availability::new(v).file.filter(|f| f.allows(Log, false))
-                    {
-                        v.open_file_log(file.log_path().to_path_buf(), cx);
-                    }
                     return;
                 }
             }
@@ -1483,6 +1481,34 @@ mod tests {
     }
 
     #[test]
+    fn index_editor_needs_the_same_file_in_all_three_versions() {
+        use crate::ui::daily::tests::{init_test_repo, run_test_git};
+        let (_dir, target) = init_test_repo();
+        let root = &target.root;
+        fs::write(root.join("removed"), "base\n").unwrap();
+        run_test_git(root, &["add", "."]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        for path in ["removed", "added"] {
+            fs::write(root.join(path), "index\n").unwrap();
+        }
+        run_test_git(root, &["add", "."]);
+        fs::remove_file(root.join("removed")).unwrap();
+        fs::write(root.join("added"), "working\n").unwrap();
+        let snapshot = Arc::new(githalo::staging::changes(&target).unwrap());
+        let mut positions = FilePositions::default();
+        for path in ["removed", "added"] {
+            for side in [DiffSide::Staged, DiffSide::Unstaged] {
+                let file =
+                    SelectedFile::find(&snapshot, side, Path::new(path), &mut positions).unwrap();
+                assert!(!file.allows(Index, true));
+                assert!(file.allows(Show, true));
+                assert_eq!(file.allows(Log, true), path == "removed");
+                assert_eq!(file.allows(Blame, true), path == "removed");
+            }
+        }
+    }
+
+    #[test]
     fn file_commands_follow_the_exact_path_side_and_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1527,6 +1553,7 @@ mod tests {
                 SelectedFile::find(&snapshot, side, Path::new("renamed.txt"), &mut positions)
                     .unwrap();
             assert_eq!(renamed.log_path(), Path::new("old.txt"));
+            assert!(!renamed.allows(Index, true));
         }
         let tracked = Path::new("tracked.txt");
         for side in [DiffSide::Staged, DiffSide::Unstaged] {
@@ -1568,5 +1595,6 @@ mod tests {
         );
         let f = SelectedFile::find(&updated, DiffSide::Staged, tracked, &mut positions).unwrap();
         assert!(!f.allows(Stage, true) && f.allows(Unstage, true));
+        assert!(f.allows(Index, true));
     }
 }

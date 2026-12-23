@@ -43,7 +43,7 @@ pub(super) fn bindings() -> impl IntoIterator<Item = KeyBinding> {
     let edges = Some("(RowList || RowEdges || RowLines) && !TextField && !CodeEditor");
     // Search fields opt into page navigation without giving up Home and End.
     let pages = Some("((RowList || RowEdges) && !TextField && !CodeEditor) || RowPages");
-    let tree = Some("RowTree");
+    let tree = Some("RowTree || WorkingFiles");
     [
         KeyBinding::new("up", Move::Up, rows),
         KeyBinding::new("down", Move::Down, rows),
@@ -276,6 +276,19 @@ mod tests {
             assert_eq!(resolve("CodeEditor", key), None);
         }
         assert_eq!(resolve("RowList", "alt-pageup"), None);
+        for (key, action) in [("left", Move::Left), ("right", Move::Right)] {
+            assert_eq!(resolve("WorkingFiles RowEdges", key), Some(action));
+            for focus in [
+                "TextField",
+                "CodeEditor",
+                "WorkingDiff",
+                "HistoryFiles RowEdges",
+            ] {
+                assert_eq!(resolve(focus, key), None);
+            }
+        }
+        assert_eq!(resolve("WorkingFiles RowEdges", "enter"), None);
+        assert_eq!(resolve("WorkingFiles RowEdges", "shift-left"), None);
         assert_eq!(resolve("RowList", "shift-down"), None);
         assert_eq!(resolve("HistoryFiles RowEdges", "down"), None);
         assert_eq!(resolve("RowPages", "home"), None);

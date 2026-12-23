@@ -550,6 +550,7 @@ pub(super) enum Icon {
     Globe,
     HeadTag,
     HistoryClock,
+    IndexEditor,
     ListTree,
     Chain,
     Lock,
@@ -794,6 +795,13 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                     draw(&[(9.8, 3.2), (12.5, 5.5), (9.8, 7.8)]);
                     draw(&[(13., 10.5), (3.5, 10.5)]);
                     draw(&[(6.2, 8.2), (3.5, 10.5), (6.2, 12.8)]);
+                    &[]
+                }
+                Icon::IndexEditor => {
+                    // HEAD | Index | Working Tree
+                    draw(&[(4., 4.), (1.5, 4.), (1.5, 12.), (4., 12.)]);
+                    draw(&[(6., 2.), (10., 2.), (10., 14.), (6., 14.), (6., 2.)]);
+                    draw(&[(12., 4.), (14.5, 4.), (14.5, 12.), (12., 12.)]);
                     &[]
                 }
                 Icon::Copy => {

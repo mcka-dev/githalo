@@ -44,16 +44,6 @@ impl DesktopView {
         true
     }
 
-    pub(super) fn open_selected_index(&mut self, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || !self.working_patch_open() {
-            return;
-        }
-        let state = &self.workspace.daily;
-        if let (Some(snapshot), Some((_, path))) = (&state.changes, &state.selection) {
-            self.open_index(snapshot.clone(), path.clone(), cx);
-        }
-    }
-
     pub(super) fn open_index(
         &mut self,
         snapshot: Arc<ChangesSnapshot>,
