@@ -1487,7 +1487,7 @@ impl DesktopView {
                     .id("cherry-pick-review-body")
                     .min_h_0()
                     .max_h(viewport_height - px(146.))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .flex()
                     .flex_col()
                     .gap(px(10.))

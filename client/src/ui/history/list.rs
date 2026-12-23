@@ -1,6 +1,6 @@
 use super::*;
 use githalo::history::HistoryMove;
-use gpui::{ClickEvent, Entity, UniformList, UniformListScrollHandle};
+use gpui::{ClickEvent, Entity, UniformListScrollHandle};
 
 fn page_direction(range: &Range<usize>, count: usize) -> Option<HistoryMove> {
     // UniformList also renders one row for measurement, regardless of scroll position.
@@ -86,7 +86,7 @@ impl LogColumns {
         scroll: &UniformListScrollHandle,
         cx: &Context<T>,
         render: impl Fn(&T, usize, &LogRow<'_, T>) -> Option<Stateful<Div>> + 'static,
-    ) -> UniformList {
+    ) -> crate::ui::scrollbar::ScrollFrame<gpui::UniformList> {
         let host = cx.weak_entity();
         let page = Arc::downgrade(page);
         uniform_list(id, count, move |range, window, cx| {
@@ -119,7 +119,7 @@ impl LogColumns {
             }
             items
         })
-        .track_scroll(scroll)
+        .track_scrollbar(scroll)
         .flex_1()
         .min_w_0()
         .min_h_0()

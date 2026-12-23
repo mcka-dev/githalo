@@ -315,8 +315,42 @@ fn native_splitter_matrix() {
                     main.update(cx, |v, w, cx| show_scene(scene, v, w, cx))
                         .unwrap();
                     bg.timer(Duration::from_millis(450)).await;
+                    if scene == "index" {
+                        for _ in 0..100 {
+                            if main
+                                .update(cx, |v, _, _| {
+                                    v.daily_can_write()
+                                        && !v.workspace.daily.changes_loading
+                                        && v.workspace.daily.changes.is_some()
+                                })
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            bg.timer(Duration::from_millis(50)).await;
+                        }
+                    }
                     main.update(cx, |v, _, cx| select_content(scene, v, cx))
                         .unwrap();
+                    if scene == "index" {
+                        for _ in 0..100 {
+                            if main
+                                .update(cx, |v, _, _| !v.index_windows.is_empty())
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            bg.timer(Duration::from_millis(50)).await;
+                        }
+                        main.update(cx, |v, _, _| {
+                            assert!(
+                                !v.index_windows.is_empty(),
+                                "Index Editor failed to open: {:?}",
+                                v.notice
+                            );
+                        })
+                        .unwrap();
+                    }
                     if scene == "editor" {
                         cx.update(|cx| {
                             let h = cx
@@ -376,6 +410,9 @@ fn native_splitter_matrix() {
                                     && b.bottom() <= px(height + 1.)
                             );
                             assert!(b.size.width.min(b.size.height) >= px(5.));
+                            if matches!(scene, "compare" | "conflict" | "base") {
+                                assert!(b.size.height >= px(100.), "{scene} {id} {b:?}");
+                            }
                             if scene == "bottom" && width == 800. && id == "log-compact-summary" {
                                 main.update(cx, |_, w, cx| drag_down(b.center(), px(120.), w, cx))
                                     .unwrap();
@@ -426,8 +463,14 @@ fn native_splitter_matrix() {
                                     assert_eq!(moved.x, px(400.) + SPLITTER_THICKNESS * 0.5);
                                     assert_eq!(prefs.branch_pane_width, 400);
                                 } else {
-                                    assert_eq!(moved.y - start.y, px(24.));
-                                    assert_eq!(prefs.commit_details_bottom_height, 216);
+                                    // Fractional DPI can introduce rounding in the delta.
+                                    assert!((moved.y - start.y - px(24.)).abs() < px(0.001));
+                                    // The bottom dock ends at the 26 px status bar.
+                                    let bottom = moved.y + SPLITTER_THICKNESS * 0.5;
+                                    assert_eq!(
+                                        prefs.commit_details_bottom_height,
+                                        pixels(px(height - 26.) - bottom)
+                                    );
                                 }
                                 main.update(cx, |_, w, cx| double_click(id, w, cx)).unwrap();
                                 bg.timer(Duration::from_millis(200)).await;

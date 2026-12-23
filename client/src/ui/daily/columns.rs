@@ -87,7 +87,8 @@ impl DesktopView {
         let height = px(26.);
         div()
             .h(height)
-            .px(px(4.))
+            .pl(px(4.))
+            .pr(crate::ui::scrollbar::WIDTH)
             .flex_shrink_0()
             .flex()
             .items_center()

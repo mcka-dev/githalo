@@ -636,7 +636,7 @@ impl Inspector {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&self.log_refs_scroll)
+                .track_scrollbar(&self.log_refs_scroll)
                 .tab_index(0)
                 .key_context("RowList RowOpen RowCheck")
                 .on_action(cx.listener(Self::move_log_ref))

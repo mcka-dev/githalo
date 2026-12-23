@@ -1451,14 +1451,14 @@ impl Inspector {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(&self.log_file_scroll)
+        .track_scrollbar(&self.log_file_scroll)
         .flex_1()
         .min_h_0();
         let summary = div()
             .id("inspector-summary-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scrollable_y()
             .when(log.selection.len() > 1, |col| {
                 col.child(self.selection_summary(log))
             })

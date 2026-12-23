@@ -2178,7 +2178,7 @@ impl DesktopView {
                         .id("compact-compose-scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .scrollable_y()
                         .child(self.commit_composer(cx)),
                 );
         }
@@ -3276,7 +3276,7 @@ impl DesktopView {
         .w_full()
         .min_h_0()
         .px(px(4.))
-        .track_scroll(scroll)
+        .track_scrollbar(scroll)
     }
 
     fn render_commit_tree_row(

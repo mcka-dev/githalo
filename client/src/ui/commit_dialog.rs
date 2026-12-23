@@ -1054,7 +1054,7 @@ impl DesktopView {
                     .collect()
             }),
         )
-        .track_scroll(&form.file_scroll)
+        .track_scrollbar(&form.file_scroll)
         .check_keys(
             &form.file_scroll,
             form.file_cursor,
@@ -1130,7 +1130,7 @@ impl DesktopView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .overflow_y_scroll()
+                .scrollable_y()
                 .on_action(
                     cx.listener(|view, _: &CommitNow, w, cx| {
                         view.submit_commit_dialog(false, w, cx)
@@ -1509,7 +1509,7 @@ impl DesktopView {
                                         cx,
                                     )
                                 }))
-                                .track_scroll(&log.scroll)
+                                .track_scrollbar(&log.scroll)
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()

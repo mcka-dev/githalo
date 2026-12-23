@@ -510,7 +510,7 @@ impl DesktopView {
                 .min_h_0()
                 .px(px(6.))
                 .py(px(4.))
-                .track_scroll(&self.stash_ui.entries_scroll)
+                .track_scrollbar(&self.stash_ui.entries_scroll)
                 .row_keys(
                     &self.stash_ui.entries_scroll,
                     keyboard
@@ -1169,7 +1169,7 @@ impl DesktopView {
                 .min_h_0()
                 .px(px(6.))
                 .py(px(4.))
-                .track_scroll(&self.stash_ui.files_scroll)
+                .track_scrollbar(&self.stash_ui.files_scroll)
                 .row_keys(
                     &self.stash_ui.files_scroll,
                     self.stash_ui

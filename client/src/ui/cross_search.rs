@@ -1054,7 +1054,7 @@ impl DesktopView {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&s.scroll)
+            .track_scrollbar(&s.scroll)
             .row_keys(&s.scroll, Some(s.selected), count, cx, |v, i, _, cx| {
                 if v.cross.usable() {
                     v.select_hit(i, cx);
@@ -1182,7 +1182,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&preview.files_scroll)
+                .track_scrollbar(&preview.files_scroll)
                 .row_keys(
                     &preview.files_scroll,
                     Some(preview.requested_file.unwrap_or(preview.file)),
@@ -1229,7 +1229,7 @@ impl DesktopView {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(&preview.diff_scroll)
+        .track_scrollbar(&preview.diff_scroll)
         .scroll_keys(&preview.diff_scroll)
         .min_h_0()
         .flex_1();
@@ -1420,7 +1420,7 @@ impl DesktopView {
                                     .collect::<Vec<_>>()
                             }),
                         )
-                        .track_scroll(&s.scope_scroll)
+                        .track_scrollbar(&s.scope_scroll)
                         .check_keys(&s.scope_scroll, current, n, cx, Self::select_scope_row)
                         .h((height - px(193.)).clamp(px(72.), px(310.)))
                         .min_h_0(),

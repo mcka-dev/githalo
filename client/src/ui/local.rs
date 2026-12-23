@@ -485,7 +485,7 @@ impl DesktopView {
                             .collect()
                     }),
                 )
-                .track_scroll(&form.files_scroll)
+                .track_scrollbar(&form.files_scroll)
                 .scroll_keys(&form.files_scroll)
                 .h(px(24. * paths.len().min(10) as f32));
                 if form.command == Command::Delete {
@@ -557,7 +557,7 @@ impl DesktopView {
                     } else {
                         body = body.child(
                             list()
-                                .track_scroll(&form.trace_scroll)
+                                .track_scrollbar(&form.trace_scroll)
                                 .tab_index(0)
                                 .key_context("RowList RowOpen")
                                 .on_action(cx.listener(
@@ -746,7 +746,7 @@ impl DesktopView {
                 div()
                     .id("local-body")
                     .max_h((height - px(180.)).max(px(100.)))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(body),
             )
             .child(if form.command == Command::Delete {

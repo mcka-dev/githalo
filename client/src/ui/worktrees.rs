@@ -245,7 +245,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&self.worktrees_ui.scroll)
+                .track_scrollbar(&self.worktrees_ui.scroll)
                 .tab_index(0)
                 .key_context("RowList RowOpen ContextMenuTarget")
                 .on_action(
@@ -2051,7 +2051,7 @@ impl DesktopView {
                     .id("wt-sync-review-body")
                     .min_h_0()
                     .max_h(viewport_height - px(146.))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .flex()
                     .flex_col()
                     .gap(px(8.))

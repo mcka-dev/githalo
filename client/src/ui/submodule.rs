@@ -360,7 +360,7 @@ impl DesktopView {
                 .gap(px(4.))
                 .max_h((height * 0.4).max(px(100.)))
                 .overflow_y_scroll()
-                .track_scroll(&form.scroll)
+                .track_scrollbar(&form.scroll)
                 .tab_index(0)
                 .key_context("RowList RowCheck")
                 .on_action(
@@ -476,7 +476,7 @@ impl DesktopView {
                 div()
                     .id("module-body")
                     .max_h((height - px(180.)).max(px(100.)))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(body),
             )
             .child(self.review_buttons(

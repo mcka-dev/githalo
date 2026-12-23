@@ -355,7 +355,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&self.shelf_ui.entries_scroll)
+                .track_scrollbar(&self.shelf_ui.entries_scroll)
                 .row_keys(
                     &self.shelf_ui.entries_scroll,
                     snapshot.as_ref().and_then(|s| {
@@ -509,7 +509,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&self.shelf_ui.files_scroll)
+                .track_scrollbar(&self.shelf_ui.files_scroll)
                 .row_keys(
                     &self.shelf_ui.files_scroll,
                     selected.and_then(|e| {

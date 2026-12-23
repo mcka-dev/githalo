@@ -3864,7 +3864,11 @@ impl DesktopView {
                     .child(self.error_detail_dialog(title, content, viewport_height, cx));
             }
         }
-        container
+        if container.style().overflow.y == Some(gpui::Overflow::Scroll) {
+            container.scrollable_y().into_any_element()
+        } else {
+            container.into_any_element()
+        }
     }
 }
 

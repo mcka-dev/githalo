@@ -509,7 +509,7 @@ impl DesktopView {
                             })
                             .collect()
                     })
-                    .track_scroll(&self.adopt_nested_scroll)
+                    .track_scrollbar(&self.adopt_nested_scroll)
                     .check_keys(
                         &self.adopt_nested_scroll,
                         form.cursor,

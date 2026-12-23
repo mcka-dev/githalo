@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::{
-    components::{ButtonFeedback, elide, tooltip},
+    components::{ButtonFeedback, Scrollable, elide, tooltip},
     overlay::{cursor_menu, menu_panel},
 };
 use gpui::{AnyElement, ScrollStrategy, UniformListScrollHandle, deferred, uniform_list};
@@ -224,7 +224,7 @@ impl TextField {
                                 .collect()
                         }),
                     )
-                    .track_scroll(&paths.scroll)
+                    .track_scrollbar(&paths.scroll)
                     .h(px(26.) * count.min(9) as f32)
                     .w_full(),
                 )

@@ -25,7 +25,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, EventEmitter, FontStyle, FontWeight,
     HighlightStyle, InteractiveText, ListAlignment, ListOffset, ListState, ObjectFit, ScrollHandle,
     SharedString, StrikethroughStyle, StyledImage, Task, TextAlign, UnderlineStyle, WeakEntity,
-    Window, div, img, list, point, prelude::*, px, rems, rgb,
+    Window, div, img, list, prelude::*, px, rems, rgb,
 };
 
 use super::components::*;
@@ -1376,35 +1376,17 @@ struct PreviewScroll {
 }
 
 impl VerticalScroll for PreviewScroll {
-    fn metrics(&self, _: f32) -> (f32, f32, f32, f32) {
-        let max = f32::from(self.list.max_offset_for_scrollbar().y).max(0.);
-        let y = (-f32::from(self.list.scroll_px_offset_for_scrollbar().y)).clamp(0., max);
-        let height = f32::from(self.list.viewport_bounds().size.height);
-        (y, max, height, height + max)
+    fn metrics(&self, track_height: f32) -> (f32, f32, f32, f32) {
+        self.list.metrics(track_height)
     }
 
     fn set_dragging(&self, dragging: bool) {
-        if dragging {
-            self.list.scrollbar_drag_started();
-        } else {
-            self.list.scrollbar_drag_ended();
-        }
+        self.list.set_dragging(dragging);
     }
 
     fn apply_y(&self, y: f32, cx: &mut App) -> bool {
-        let (current, max, ..) = self.metrics(0.);
-        let target = y.clamp(0., max);
-        if max <= 0.5 {
+        if !self.list.apply_y(y, cx) {
             return false;
-        }
-        // The live document may grow beyond the frozen drag range as blocks are measured.
-        if target >= max && self.list.is_scrollbar_dragging() {
-            self.list.scroll_to_end();
-        } else if (target - current).abs() <= 0.1 {
-            return false;
-        } else {
-            self.list
-                .set_offset_from_scrollbar(point(px(0.), px(-target)));
         }
         // Programmatic scrolling bypasses the list's wheel handler.
         let top = self.list.logical_scroll_top().item_ix;

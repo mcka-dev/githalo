@@ -736,7 +736,7 @@ impl DesktopView {
                 let input_entity = form.input.clone();
                 div()
                     .id("upstream-remote-list")
-                    .track_scroll(&form.scroll)
+                    .track_scrollbar(&form.scroll)
                     .tab_index(0)
                     .key_context("RowList")
                     .on_action(cx.listener(|view, key: &super::list_keys::Move, _, cx| {
@@ -1273,11 +1273,11 @@ impl DesktopView {
                                                 .collect::<Vec<_>>()
                                         },
                                     )
-                                    .track_scroll(scroll)
                                     .with_width_from_item(longest)
                                     .with_horizontal_sizing_behavior(
                                         ListHorizontalSizingBehavior::Unconstrained,
                                     )
+                                    .track_scrollbar(scroll)
                                     .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
                                     .bg(rgb(theme().panel))
                                     .rounded(px(4.))
@@ -1386,7 +1386,7 @@ impl DesktopView {
                     .id("review-content")
                     .min_h_0()
                     .max_h(viewport_height - px(146.))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .flex()
                     .flex_col()
                     .gap(px(8.))

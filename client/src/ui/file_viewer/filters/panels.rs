@@ -70,7 +70,7 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .p(px(6.))
-            .overflow_y_scroll();
+            .scrollable_y();
         if f.rules.is_empty() {
             list = list.child(
                 div()
@@ -182,7 +182,7 @@ impl DesktopView {
                 .flex_col()
                 .flex_shrink_0()
                 .max_h(relative(0.65))
-                .overflow_y_scroll()
+                .scrollable_y()
                 .p(px(8.))
                 .gap(px(5.))
                 .border_t_1()

@@ -938,8 +938,11 @@ impl DesktopView {
         });
         let old_len = old_rows.len();
         let new_len = rows.len();
-        if filter_changed {
-            self.sidebar_list_state.reset(new_len);
+        if filter_changed || old_len == 0 {
+            // Estimate offscreen repositories without rendering every row. GPUI replaces
+            // the hint with measured heights for groups, nested rows and expanded details.
+            self.sidebar_list_state
+                .reset_with_uniform_height(new_len, px(28. * f32::from(self.ui_scale) / 100.));
         } else if old_len != new_len || !sidebar_row_shapes_match(old_rows, &rows) {
             // Splice only the changed middle span so expanding/collapsing preserves scroll offset.
             let mut prefix = 0usize;
@@ -1790,7 +1793,7 @@ impl DesktopView {
             .when(has_rows, |list_container| {
                 let state = self.sidebar_list_state.clone();
                 list_container.child(
-                    gpui::list(state, move |ix, window, cx| {
+                    gpui::list(state.clone(), move |ix, window, cx| {
                         let Some(entity) = weak_view.upgrade() else {
                             return div().into_any_element();
                         };
@@ -1806,6 +1809,7 @@ impl DesktopView {
                                 if view.sidebar_board_cache.keyboard_repo == Some((*id,*group))));
                         view.render_sidebar_row(ix, cursor, &entity, window)
                     })
+                    .track_scrollbar(&state)
                     .flex_1()
                     .min_h_0()
                     .w_full(),
@@ -4349,7 +4353,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     },
                 )
-                .track_scroll(&self.project_scroll)
+                .track_scrollbar(&self.project_scroll)
                 .flex_1()
                 .min_h_0(),
             );

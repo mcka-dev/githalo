@@ -163,10 +163,30 @@ fn native_graph_branch_labels() {
 #[test]
 #[ignore = "Requires a Windows desktop and a separate GPUI process"]
 fn native_graph_splitters() {
+    use crate::ui::daily::tests::run_test_git;
     use crate::ui::repo_tabs::native_test::{
         control_center, double_click, drag_down, drag_right, measured,
     };
-    let (_temp, root) = test_repo(8);
+    use gpui::point;
+    let (_temp, root) = test_repo(125);
+    std::fs::create_dir_all(root.join("src/remote")).unwrap();
+    for i in 0..60 {
+        let dir = if i < 13 { "src/remote/" } else { "" };
+        std::fs::write(root.join(format!("{dir}file-{i:02}.rs")), "base").unwrap();
+    }
+    run_test_git(&root, &["add", "src", "*.rs"]);
+    run_test_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Files",
+        ],
+    );
     let done = Arc::new(AtomicBool::new(false));
     let finished = done.clone();
     gpui_platform::application()
@@ -194,6 +214,8 @@ fn native_graph_splitters() {
                 let handle = opened.await.unwrap();
                 let mut step = 0;
                 let mut start = Point::default();
+                let mut scroll_step = 0;
+                let mut selected = None;
                 let cases = [
                     ("log-details", false),
                     ("log-changed-files", false),
@@ -221,13 +243,71 @@ fn native_graph_splitters() {
                                     && !v.workspace.history_loading
                                     && !v.workspace.commits.is_empty()
                                 {
-                                    v.show_repo_view(Panel::Repositories, cx);
+                                    v.show_repo_view(Panel::ProjectFiles, cx);
                                     v.dispatch(
                                         Action::SelectCommit(v.workspace.commits[0].oid.clone()),
                                         cx,
                                     );
                                     step += 1;
                                 }
+                            })
+                            .unwrap();
+                        continue;
+                    }
+                    // Drag each thumb to the end and click back to the top without moving a splitter.
+                    if scroll_step < 9 {
+                        handle
+                            .update(cx, |v, w, cx| {
+                                let lists = [&v.project_scroll, &v.log_scroll, &v.change_scroll];
+                                let active = scroll_step / 3;
+                                let list = lists[active].0.borrow().base_handle.clone();
+                                let bounds = list.bounds();
+                                if list.max_offset().y <= px(0.) || !measured("log-details") {
+                                    return;
+                                }
+                                let x = bounds.right() - crate::ui::scrollbar::WIDTH * 0.5;
+                                match scroll_step % 3 {
+                                    0 => {
+                                        selected = v.workspace.selected_file.clone();
+                                        start = control_center("log-details");
+                                        drag_down(
+                                            point(x, bounds.top() + px(8.)),
+                                            bounds.size.height,
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                    1 => {
+                                        assert!(
+                                            (list.offset().y + list.max_offset().y).abs() <= px(1.),
+                                            "list {active}"
+                                        );
+                                        for (i, other) in lists.iter().enumerate() {
+                                            if i != active {
+                                                assert_eq!(
+                                                    other.0.borrow().base_handle.offset().y,
+                                                    px(0.)
+                                                );
+                                            }
+                                        }
+                                        assert_eq!(v.workspace.selected_file, selected);
+                                        assert_eq!(control_center("log-details"), start);
+                                        drag_down(point(x, bounds.top() + px(1.)), px(0.), w, cx);
+                                    }
+                                    _ => {
+                                        assert_eq!(list.offset().y, px(0.));
+                                        assert_eq!(v.workspace.selected_file, selected);
+                                        assert_eq!(control_center("log-details"), start);
+                                        eprintln!(
+                                            "{} scrollbar passed",
+                                            ["Files", "Graph", "Changed Files"][active]
+                                        );
+                                        if active == 2 {
+                                            v.show_repo_view(Panel::Repositories, cx);
+                                        }
+                                    }
+                                }
+                                scroll_step += 1;
                             })
                             .unwrap();
                         continue;
@@ -298,7 +378,7 @@ fn native_graph_splitters() {
                         break;
                     }
                 }
-                eprintln!("Splitter phase {step}");
+                eprintln!("Scrollbar phase {scroll_step}, splitter phase {step}");
                 cx.update(|cx| cx.quit());
             })
             .detach();

@@ -1041,7 +1041,7 @@ impl DesktopView {
                 div()
                     .id("clone-fields")
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(fields),
             )
             .children(
@@ -2301,7 +2301,7 @@ impl DesktopView {
                                 .collect::<Vec<_>>()
                         },
                     )
-                    .track_scroll(&dialog.blame_scroll)
+                    .track_scrollbar(&dialog.blame_scroll)
                     .row_keys(&dialog.blame_scroll, if filtering || selected_oid.is_some() { Some(current) } else { jumped_idx }, blame_visible, cx, move |v, i, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
                             let raw = key_filtered.as_ref().map_or(i, |indices| indices[i]);
@@ -2534,7 +2534,7 @@ impl DesktopView {
                                 .collect::<Vec<_>>()
                         },
                     )
-                    .track_scroll(&dialog.history_scroll)
+                    .track_scrollbar(&dialog.history_scroll)
                     .row_keys(&dialog.history_scroll, (filtering || selected_oid.is_some()).then_some(current), history_visible, cx, move |v, i, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::FileInspect(d))) = &mut v.overlay {
                             let raw = key_filtered.as_ref().map_or(i, |indices| indices[i]);
@@ -3019,7 +3019,7 @@ impl DesktopView {
                             })
                             .collect()
                     })
-                    .track_scroll(&dialog.files_scroll)
+                    .track_scrollbar(&dialog.files_scroll)
                     .row_keys(
                         &dialog.files_scroll,
                         data.files
@@ -3132,7 +3132,7 @@ impl DesktopView {
                                 })
                                 .collect()
                         })
-                        .track_scroll(&dialog.diff_scroll)
+                        .track_scrollbar(&dialog.diff_scroll)
                         .scroll_keys(&dialog.diff_scroll)
                         .size_full()
                         .into_any_element()
@@ -3541,7 +3541,7 @@ impl DesktopView {
                         })
                         .collect()
                 })
-                .track_scroll(&dialog.scroll)
+                .track_scrollbar(&dialog.scroll)
                 .row_keys(&dialog.scroll, list.iter().position(|tag| Some(&tag.name) == dialog.highlight_tag.as_ref()), count, cx, |v, i, _, cx| {
                     if let Some(Overlay::Dialog(Dialog::Tags(d))) = &mut v.overlay
                         && let Some((_, tags)) = &v.workspace.repo_ops.tags {
@@ -5233,7 +5233,7 @@ impl DesktopView {
             .child(
                 div()
                     .id("settings-sections")
-                    .track_scroll(&self.settings_scroll)
+                    .track_scrollbar(&self.settings_scroll)
                     .tab_index(0)
                     .key_context("RowList")
                     .on_action(cx.listener(
@@ -5415,7 +5415,7 @@ impl DesktopView {
                     .id(("settings-scroll-body", active_section as usize))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .px(px(22.))
                     .py(px(18.))
                     .child(body_content),
@@ -7246,7 +7246,7 @@ impl DesktopView {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .track_scroll(&self.repo_proxy_scroll)
+                    .track_scrollbar(&self.repo_proxy_scroll)
                     .scroll_keys(&self.repo_proxy_scroll)
                     .h(px(PROXY_OVERRIDE_ROW_HEIGHT * count.min(5) as f32))
                     .w_full(),
@@ -7675,7 +7675,7 @@ impl DesktopView {
                     .id("performance-table")
                     .min_h(px(100.))
                     .overflow_y_scroll()
-                    .track_scroll(&self.diagnostics_ui.scroll)
+                    .track_scrollbar(&self.diagnostics_ui.scroll)
                     .role(Role::Table)
                     .aria_label(tr!(PERFORMANCE_SUMMARY))
                     .track_focus(&self.diagnostics_ui.focus)

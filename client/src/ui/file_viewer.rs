@@ -3469,7 +3469,7 @@ impl DesktopView {
                 div()
                     .id("delete-project-paths")
                     .max_h(px(180.))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(review_detail(tr!(EDITOR_PATH), dialog.summary.clone())),
             )
             .child(

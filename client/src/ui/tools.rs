@@ -324,7 +324,7 @@ impl DesktopView {
                 div()
                     .id("review-content")
                     .max_h((height - px(168.)).max(px(180.)))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(self.reviews(f, height, cx)),
             );
         }
@@ -573,7 +573,7 @@ impl DesktopView {
                         div()
                             .id("fetch-available")
                             .max_h(height * 0.2)
-                            .overflow_y_scroll()
+                            .scrollable_y()
                             .children(available.iter().enumerate().map(|(i, branch)| {
                                 let input = input.clone();
                                 let branch = branch.clone();
@@ -614,7 +614,7 @@ impl DesktopView {
             div()
                 .id("tool-list")
                 .max_h(height * 0.42)
-                .overflow_y_scroll()
+                .scrollable_y()
                 .children(data.rows.iter().enumerate().map(|(i, (id, text))| {
                     let selected = f.selected.as_ref() == Some(id);
                     let id = id.clone();
@@ -839,7 +839,7 @@ impl DesktopView {
                 div()
                     .id("reviews")
                     .max_h(height * 0.32)
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(review.project.clone())
                     .when_some(text.details.as_ref(), |row, d| {
                         row.child(format!("#{} · {} · {}", d.number, d.branch, d.head))
@@ -1169,6 +1169,7 @@ impl DesktopView {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .scrollable_y()
                 .w(px(234.))
                 .h_full(),
             );
@@ -1208,7 +1209,7 @@ impl DesktopView {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&scroll)
+            .track_scrollbar(&scroll)
             .flex_1()
             .min_w_0()
             .h_full(),

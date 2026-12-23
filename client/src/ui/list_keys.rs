@@ -212,17 +212,16 @@ pub(super) struct ScrollArea(gpui::Stateful<gpui::Div>);
 
 impl gpui::RenderOnce for ScrollArea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
-        use gpui::{Element, StatefulInteractiveElement, px};
-        let Some(id) = Element::id(&self.0) else {
-            return self.0;
-        };
+        use super::scrollbar::Scrollable;
+        use gpui::{Element, px};
+        let id = Element::id(&self.0).expect("a scroll area has an element id");
         let state = window.with_element_namespace("keyboard-scroll", |w| {
             w.use_keyed_state(id, cx, |_, _| gpui::ScrollHandle::new())
         });
         let handle = state.read(cx).clone();
         self.0
             .tab_index(0)
-            .track_scroll(&handle)
+            .track_scrollbar(&handle)
             .key_context("RowList")
             .on_action(move |key: &Move, window, _| {
                 let mut offset = handle.offset();

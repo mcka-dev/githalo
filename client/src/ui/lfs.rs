@@ -346,7 +346,7 @@ impl DesktopView {
                                 })
                                 .collect()
                         })
-                        .track_scroll(&form.files_scroll)
+                        .track_scrollbar(&form.files_scroll)
                         .scroll_keys(&form.files_scroll)
                         .h(rems(1.5 * count.min(6) as f32))
                         .flex_shrink_0()
@@ -452,7 +452,7 @@ impl DesktopView {
                 div()
                     .id("lfs-body")
                     .max_h((height - px(180.)).max(px(100.)))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(body),
             )
             .child(self.review_buttons(

@@ -58,7 +58,7 @@ pub(super) fn missing_parent_panel<V: 'static>(
     parent: &MissingCommitParent,
     cx: &mut Context<V>,
     retry: impl Fn(&mut V, &mut Context<V>) + 'static,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let (title, detail) = if parent.shallow {
         (
             tr!(LOG_SHALLOW_BOUNDARY_TITLE),
@@ -76,7 +76,7 @@ pub(super) fn missing_parent_panel<V: 'static>(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
+        .scrollable_y()
         .p(px(12.))
         .gap(px(8.))
         .text_size(rems(0.8))
@@ -1609,7 +1609,7 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
+            .scrollable_y()
             .child(self.commit_panel(cx).min_h(px(216. * scale)));
         let panel = div()
             .flex()
@@ -1644,7 +1644,7 @@ impl DesktopView {
                     .id("graph-commit-message")
                     .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .when(bottom, |pane| pane.w(composer.width).flex_shrink_0())
                     .when(!bottom, |pane| pane.max_h(relative(0.48)))
                     .child(self.commit_composer(cx)),
@@ -1769,7 +1769,7 @@ impl DesktopView {
             } else {
                 div()
                     .id("log-compact-selection")
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .flex_1()
                     .min_h_0()
                     .child(self.multi_commit_header(&selected_commits, cx))
@@ -2214,7 +2214,7 @@ impl DesktopView {
                 })
                 .collect()
         })
-        .track_scroll(&self.history_details.multi_commit_scroll)
+        .track_scrollbar(&self.history_details.multi_commit_scroll)
         .scroll_keys(&self.history_details.multi_commit_scroll)
         .flex_1()
         .min_h_0()
@@ -2296,7 +2296,7 @@ impl DesktopView {
                     count,
                     cx.processor(|view, range: Range<usize>, _, cx| view.change_items(range, cx)),
                 )
-                .track_scroll(scroll)
+                .track_scrollbar(scroll)
                 .flex_1()
                 .min_h_0()
                 .px(px(4.))
@@ -2708,7 +2708,7 @@ impl DesktopView {
         };
         let pane = div()
             .id("commit-details")
-            .overflow_y_scroll()
+            .scrollable_y()
             .when(!fill, |d| d.border_b_1().border_color(rgb(theme().border)));
         let pane = match mode {
             // In a short window this pane shares the bottom dock with the
@@ -3003,7 +3003,7 @@ impl DesktopView {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&self.commit_refs_scroll)
+            .track_scrollbar(&self.commit_refs_scroll)
             .scroll_keys(&self.commit_refs_scroll)
             .h(height)
             .flex_shrink_0()
@@ -4225,7 +4225,8 @@ impl LogColumns {
         let graph_width = self.graph_width;
         div()
             .h(px(25.))
-            .px(px(10.))
+            .pl(px(LOG_ROW_PADDING))
+            .pr(px(LOG_ROW_PADDING) + super::scrollbar::WIDTH)
             .gap(px(8.))
             .flex()
             .flex_shrink_0()

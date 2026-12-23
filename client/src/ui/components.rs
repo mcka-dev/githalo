@@ -1,4 +1,5 @@
 pub(super) use super::accent::theme;
+pub(super) use super::scrollbar::Scrollable;
 use githalo::workspace::RepoRow;
 use githalo::worktree::SyncCounts;
 use gpui::{
@@ -1694,8 +1695,6 @@ pub(super) fn danger_button(
 }
 
 pub(super) const SPLITTER_THICKNESS: Pixels = px(6.);
-const GRIP_LENGTH: Pixels = px(26.);
-const GRIP_THICKNESS: Pixels = px(2.);
 
 fn splitter(id: &'static str, label: &'static str, axis: gpui::Axis) -> Stateful<Div> {
     let bar = div()
@@ -1706,19 +1705,23 @@ fn splitter(id: &'static str, label: &'static str, axis: gpui::Axis) -> Stateful
         .flex()
         .items_center()
         .justify_center()
-        .hover(|s| s.bg(rgb(theme().hover)))
-        .active(|s| s.bg(rgb(theme().hover)));
-    let grip = div().rounded(GRIP_THICKNESS).bg(rgb(theme().border_strong));
+        .gap(px(3.))
+        .hover(|s| s.bg(rgb(theme().brand_bg)))
+        .active(|s| s.bg(rgb(theme().brand_border)))
+        .children((0..3).map(|_| {
+            div()
+                .size(px(2.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(theme().subtle))
+        }));
     match axis {
-        gpui::Axis::Horizontal => bar
-            .h(SPLITTER_THICKNESS)
-            .cursor(CursorStyle::ResizeUpDown)
-            .child(grip.w(GRIP_LENGTH).h(GRIP_THICKNESS)),
+        gpui::Axis::Horizontal => bar.h(SPLITTER_THICKNESS).cursor(CursorStyle::ResizeUpDown),
         gpui::Axis::Vertical => bar
+            .flex_col()
             .w(SPLITTER_THICKNESS)
-            .h_full()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .child(grip.w(GRIP_THICKNESS).h(GRIP_LENGTH)),
+            .self_stretch()
+            .cursor(CursorStyle::ResizeLeftRight),
     }
 }
 

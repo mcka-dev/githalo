@@ -8,6 +8,9 @@ use gpui::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+mod frame;
+pub(super) use frame::{ScrollFrame, Scrollable, WIDTH};
+
 const VSCROLL_PAD_Y: f32 = 2.0;
 const VSCROLL_MIN_THUMB: f32 = 28.0;
 
@@ -63,11 +66,11 @@ pub(super) fn track_click_offset(local_y: f32, thumb_h: f32, travel: f32, max_y:
 
 pub(super) fn thumb_rgba(hovered: bool, dragging: bool) -> u32 {
     let alpha = if dragging {
-        0xb8
+        0xe6
     } else if hovered {
-        0x8c
+        0xb8
     } else {
-        0x66
+        0x88
     };
     (theme().scrollbar_thumb_rgba & 0xFFFF_FF00) | alpha
 }
@@ -122,6 +125,40 @@ impl VerticalScroll for ScrollHandle {
             return false;
         }
         self.set_offset(point(offset.x, target));
+        true
+    }
+}
+
+impl VerticalScroll for gpui::ListState {
+    fn metrics(&self, _: f32) -> (f32, f32, f32, f32) {
+        let max = f32::from(self.max_offset_for_scrollbar().y).max(0.);
+        let y = (-f32::from(self.scroll_px_offset_for_scrollbar().y)).clamp(0., max);
+        let height = f32::from(self.viewport_bounds().size.height);
+        (y, max, height, height + max)
+    }
+
+    fn set_dragging(&self, dragging: bool) {
+        if dragging {
+            self.scrollbar_drag_started();
+        } else {
+            self.scrollbar_drag_ended();
+        }
+    }
+
+    fn apply_y(&self, y: f32, _: &mut App) -> bool {
+        let (current, max, ..) = self.metrics(0.);
+        let target = y.clamp(0., max);
+        if max <= 0.5 {
+            return false;
+        }
+        // The live document may grow beyond the frozen drag range as blocks are measured.
+        if target >= max && self.is_scrollbar_dragging() {
+            self.scroll_to_end();
+        } else if (target - current).abs() <= 0.1 {
+            return false;
+        } else {
+            self.set_offset_from_scrollbar(point(px(0.), px(-target)));
+        }
         true
     }
 }

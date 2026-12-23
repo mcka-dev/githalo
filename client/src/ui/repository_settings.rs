@@ -621,7 +621,7 @@ impl DesktopView {
                 div()
                     .id(("repo-config-body", f.tab as usize))
                     .h((height - px(312.)).clamp(px(96.), px(360.)))
-                    .overflow_y_scroll()
+                    .scrollable_y()
                     .child(f.body(settings, self.default_pull_strategy, cx)),
             );
             if f.tab != Tab::Checkout {
@@ -654,7 +654,7 @@ impl DesktopView {
                     div()
                         .id("repo-settings-error")
                         .max_h(px(64.))
-                        .overflow_y_scroll()
+                        .scrollable_y()
                         .text_color(rgb(theme().error))
                         .child(e),
                 )

@@ -435,7 +435,7 @@ impl DesktopView {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&picker.scroll)
+            .track_scrollbar(&picker.scroll)
             .h(list_height)
             .w_full();
             panel = panel.child(
