@@ -1,5 +1,6 @@
 use super::change_menu::{CommitChangeFileTarget, FileAction, FileState};
 use super::edit_menu::{EditCommand, EditMenuHost};
+use super::file_status::{revision_status, state_cell};
 use super::window_menu::{Item, MenuHost};
 use super::*;
 use githalo::history::{self as git_history, ChangedFile, Commit, HistoryMove, HistoryWindow};
@@ -1369,6 +1370,7 @@ impl Inspector {
     }
 
     fn log_panel(&self, log: &Log, viewport: Pixels, cx: &mut Context<Self>) -> Div {
+        let file_state_cell = |text| state_cell(text, px(144.), 0.34);
         let (refs, details) = if log.refs.is_empty() {
             (
                 None,
@@ -1449,19 +1451,60 @@ impl Inspector {
         let files = uniform_list(
             "inspector-files",
             log.files().len(),
-            cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                 let log = view.log.as_ref().unwrap();
                 range
                     .map(|i| {
                         let f = &log.files()[i];
+                        let (status, color) = revision_status(&f.status);
+                        let path = f.previous_path.as_ref().map_or_else(
+                            || f.path.display().to_string(),
+                            |previous| format!("{} → {}", previous.display(), f.path.display()),
+                        );
+                        let state = file_state_cell(gpui::SharedString::from(status.clone()))
+                            .text_color(rgb(color))
+                            .id(("inspect-file-state", i))
+                            .tooltip(tooltip(status.clone()));
+                        #[cfg(all(test, windows))]
+                        let state = state.when(i == 0, |cell| {
+                            super::repo_tabs::native_test::track_as(
+                                cell,
+                                "inspect-first-file-state".into(),
+                            )
+                        });
                         div()
                             .id(("inspect-file", i))
                             .role(Role::ListItem)
+                            .aria_label(format!("{path} {status}"))
                             .aria_selected(log.file == Some(i))
                             .h(px(26.))
+                            .w_full()
                             .px(px(8.))
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
                             .when(log.file == Some(i), |r| r.bg(rgb(theme().active)))
-                            .child(elide(format!("{}  {}", f.status, f.path.display())))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(super::file_icons::file_type_icon(&f.path))
+                                    .child(
+                                        elide(path.clone())
+                                            .flex_1()
+                                            .text_color(rgb(color))
+                                            .when(f.status.starts_with('D'), |name| {
+                                                name.line_through()
+                                            })
+                                            .id(("inspect-file-name", i))
+                                            .tooltip(tooltip(path)),
+                                    ),
+                            )
+                            .child(state)
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.log_file_focus.focus(w, cx);
                                 v.results.in_history = false;
@@ -1489,6 +1532,7 @@ impl Inspector {
         )
         .track_scrollbar(&self.log_file_scroll)
         .flex_1()
+        .w_full()
         .min_h_0();
         let summary = div()
             .id("inspector-summary-scroll")
@@ -1554,6 +1598,10 @@ impl Inspector {
                     }),
                 ))
             });
+        let state_header =
+            file_state_cell(tr!(WORKFLOW_FILE_STATE).into()).id("inspect-state-header");
+        #[cfg(all(test, windows))]
+        let state_header = super::repo_tabs::native_test::track(state_header);
         let changed = div()
             .flex()
             .flex_col()
@@ -1566,6 +1614,22 @@ impl Inspector {
                     .text_color(rgb(theme().muted))
                     .child(tr!(LOG_CHANGED_FILES)),
             )
+            .when(!log.files().is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .h(px(26.))
+                        .pl(px(8.))
+                        .pr(px(8.) + super::scrollbar::WIDTH)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_color(rgb(theme().muted))
+                        .bg(rgb(theme().panel))
+                        .child(elide(tr!(COMMIT_FORM_NAME)).flex_1())
+                        .child(state_header),
+                )
+            })
             .child(
                 div()
                     .id("inspector-changed-files")

@@ -36,10 +36,11 @@ impl DesktopView {
             Some(width) => (width, limit),
             None => (144, limit.min(0.30)),
         };
-        elide(text)
-            .w(px(f32::from(width) * self.ui_scale as f32 / 100.))
-            .max_w(gpui::relative(fraction))
-            .flex_shrink_0()
+        crate::ui::file_status::state_cell(
+            text,
+            px(f32::from(width) * self.ui_scale as f32 / 100.),
+            fraction,
+        )
     }
 
     pub(super) fn working_files_header(&self, cx: &mut Context<Self>) -> Div {

@@ -165,7 +165,7 @@ fn native_graph_branch_labels() {
 fn native_graph_splitters() {
     use crate::ui::daily::tests::run_test_git;
     use crate::ui::repo_tabs::native_test::{
-        control_center, double_click, drag_down, drag_right, measured,
+        control_center, double_click, drag_down, drag_right, measured, take_bounds,
     };
     use gpui::point;
     let (_temp, root) = test_repo(125);
@@ -318,6 +318,22 @@ fn native_graph_splitters() {
                     let mut gesture = |w: &Window, cx: &mut App| {
                         if !measured(id) {
                             return;
+                        }
+                        if id == "inspector-details" {
+                            let Some((header, state)) = take_bounds("inspect-state-header")
+                                .zip(take_bounds("inspect-first-file-state"))
+                            else {
+                                return;
+                            };
+                            assert!(
+                                (header.left() - state.left()).abs() <= px(1.),
+                                "{header:?} {state:?}"
+                            );
+                            assert!(
+                                (header.right() - state.right()).abs() <= px(1.),
+                                "{header:?} {state:?}"
+                            );
+                            assert!(state.size.width > px(0.) && state.size.height <= px(27.));
                         }
                         let point = control_center(id);
                         let distance = if vertical {

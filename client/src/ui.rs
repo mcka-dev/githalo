@@ -50,6 +50,7 @@ mod detached;
 mod edit_menu;
 mod file_icons;
 mod file_search;
+mod file_status;
 mod file_viewer;
 mod git_access;
 #[cfg(windows)]

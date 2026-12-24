@@ -25,6 +25,7 @@ use super::FullscreenDiffSource;
 use super::commands::{Availability, Command};
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
+use super::file_status::change_status;
 use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, DiffRulerMode, ParsedPatch,
     SplitActionColumns, SplitDiffRow, UnifiedGutter, attach_diff_selection_handlers,
@@ -5987,26 +5988,6 @@ fn side_label(side: DiffSide) -> &'static str {
         DiffSide::Staged => tr!(COMMON_STAGED),
         DiffSide::Unstaged => tr!(COMMON_UNSTAGED),
     }
-}
-
-fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {
-    let (mark, text, color) = match kind {
-        ChangeKind::Added => ("A", tr!(COMMIT_ADDED), theme().success),
-        ChangeKind::Modified => ("M", tr!(COMMIT_MODIFIED), theme().link),
-        ChangeKind::Deleted => ("D", tr!(COMMIT_DELETED), theme().error),
-        ChangeKind::Renamed => ("R", tr!(COMMIT_RENAMED), theme().warning),
-        ChangeKind::Copied => ("C", tr!(COMMIT_COPIED), theme().warning),
-        ChangeKind::TypeChanged => ("T", tr!(COMMIT_TYPE_CHANGED), theme().warning),
-        ChangeKind::Untracked => ("U", tr!(COMMON_UNTRACKED), theme().untracked_fg),
-        ChangeKind::Conflicted(code) => {
-            return (
-                "!",
-                format!("{} {code}", tr!(COMMIT_CONFLICTED)),
-                theme().error,
-            );
-        }
-    };
-    (mark, text.into(), color)
 }
 
 #[cfg(test)]
