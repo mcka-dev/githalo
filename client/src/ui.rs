@@ -47,6 +47,7 @@ mod components;
 mod cross_search;
 mod daily;
 mod detached;
+mod detail_dialog;
 mod edit_menu;
 mod file_icons;
 mod file_search;
@@ -133,6 +134,7 @@ use gpui::{
 
 use components::*;
 use daily::DailyUi;
+use detail_dialog::DetailDismissal;
 use history::HistoryDetails;
 use overlay::{Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
@@ -144,7 +146,7 @@ use worktrees::WorktreesUi;
 struct DetailText {
     text: gpui::SharedString,
     color: u32,
-    highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>,
+    highlights: Vec<githalo::syntax::SyntaxSpan>,
 }
 
 impl DetailText {
@@ -175,13 +177,13 @@ impl DetailText {
                 (warnings..text.len(), palette.warning),
             ] {
                 if !range.is_empty() {
-                    highlights.push((
-                        range,
-                        gpui::HighlightStyle {
-                            color: Some(rgb(color).into()),
-                            ..Default::default()
-                        },
-                    ));
+                    highlights.push(githalo::syntax::SyntaxSpan {
+                        start: range.start,
+                        end: range.end,
+                        color,
+                        bold: false,
+                        italic: false,
+                    });
                 }
             }
         }
@@ -568,7 +570,7 @@ pub struct DesktopView {
     popup_ns_window: Option<usize>,
     previous_focus: Option<FocusHandle>,
     notice: Option<String>,
-    git_diagnostics: std::collections::VecDeque<githalo::git::diagnostics::Diagnostic>,
+    git_diagnostics: std::collections::VecDeque<Rc<githalo::git::diagnostics::Diagnostic>>,
     path_prompt_open: bool,
     sidebar_visible: bool,
     window_placements: BTreeMap<WindowKind, WindowPlacement>,
@@ -874,8 +876,8 @@ impl DesktopView {
             while let Ok(message) = diagnostics.recv().await {
                 if view
                     .update(cx, |view, cx| {
-                        if !view.git_diagnostics.contains(&message) {
-                            view.git_diagnostics.push_front(message);
+                        if !view.git_diagnostics.iter().any(|entry| **entry == message) {
+                            view.git_diagnostics.push_front(Rc::new(message));
                             view.git_diagnostics.truncate(16);
                             cx.notify();
                         }
@@ -3178,11 +3180,10 @@ impl DesktopView {
                         if view.workspace.message.as_ref() == Some(&err) {
                             view.workspace.message = None;
                         }
-                        view.open_confirmation(
-                            Dialog::ErrorDetail {
-                                title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
-                                content: DetailText::message(err, theme().error),
-                            },
+                        view.open_detail_dialog(
+                            tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
+                            DetailText::message(err, theme().error),
+                            DetailDismissal::None,
                             window,
                             cx,
                         );
@@ -3337,62 +3338,6 @@ impl DesktopView {
                             )),
                         )
                     }),
-            )
-    }
-
-    fn error_detail_dialog(
-        &self,
-        title: &str,
-        content: &DetailText,
-        viewport_height: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let copy_text = content.text.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(dialog_heading(title.to_owned()))
-            .child(
-                div()
-                    .id("error-detail-body")
-                    .max_h((viewport_height * 0.5).clamp(px(140.), px(360.)))
-                    .overflow_y_scroll()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .bg(rgb(theme().panel))
-                    .p(px(10.))
-                    .font_family(history::mono_font())
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(rgb(content.color))
-                    .child(
-                        gpui::StyledText::new(content.text.clone())
-                            .with_highlights(content.highlights.iter().cloned()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        text_button("error-detail-copy", tr!(WINDOW_COPY_DETAILS), false).on_click(
-                            cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_text.to_string(),
-                                ));
-                                view.notice = Some(tr!(WINDOW_COPIED_CLIPBOARD).to_owned());
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        text_button("error-detail-close", tr!(COMMON_CLOSE), true).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
-                    ),
             )
     }
 
@@ -4146,6 +4091,9 @@ impl DesktopView {
                 theme().warn_bg,
             )
         };
+        let pill = div().id("git-diagnostics");
+        #[cfg(all(test, windows))]
+        let pill = repo_tabs::native_test::track(pill);
         Some(
             div()
                 .flex()
@@ -4153,9 +4101,7 @@ impl DesktopView {
                 .flex_shrink_0()
                 .gap(px(4.))
                 .child(
-                    div()
-                        .id("git-diagnostics")
-                        .role(Role::Button)
+                    pill.role(Role::Button)
                         .tab_index(0)
                         .aria_label(label)
                         .rounded(px(4.))
@@ -4166,12 +4112,12 @@ impl DesktopView {
                         .button_feedback()
                         .child(format!("{label} ({})", self.git_diagnostics.len()))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            let content = DetailText::diagnostics(view.git_diagnostics.iter());
-                            view.open_confirmation(
-                                Dialog::ErrorDetail {
-                                    title: label.into(),
-                                    content,
-                                },
+                            let shown: Vec<_> = view.git_diagnostics.iter().cloned().collect();
+                            let content = DetailText::diagnostics(shown.iter().map(Rc::as_ref));
+                            view.open_detail_dialog(
+                                label.into(),
+                                content,
+                                DetailDismissal::Diagnostics(shown),
                                 window,
                                 cx,
                             );
@@ -4291,10 +4237,13 @@ impl DesktopView {
                             .button_feedback_for(ButtonTone::Link)
                             .tooltip(tooltip(tr_format!(WindowFirstLine, first_line)))
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_confirmation(
-                                    Dialog::ErrorDetail {
-                                        title: detail_title.clone(),
-                                        content: DetailText::message(message.clone(), color),
+                                view.open_detail_dialog(
+                                    detail_title.clone(),
+                                    DetailText::message(message.clone(), color),
+                                    if dismissible {
+                                        DetailDismissal::StatusMessage
+                                    } else {
+                                        DetailDismissal::None
                                     },
                                     window,
                                     cx,
@@ -4708,13 +4657,13 @@ mod tests {
         );
         assert_eq!(body.color, palette.text);
         assert_eq!(body.highlights.len(), 3);
-        for ((range, style), (expected, color)) in body.highlights.iter().zip([
+        for (span, (expected, color)) in body.highlights.iter().zip([
             (error, palette.error),
             (warning, palette.warning),
             (warning, palette.warning),
         ]) {
-            assert_eq!(&body.text[range.clone()], expected);
-            assert_eq!(style.color, Some(gpui::rgb(color).into()));
+            assert_eq!(&body.text[span.start..span.end], expected);
+            assert_eq!(span.color, color);
         }
     }
 

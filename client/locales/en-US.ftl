@@ -4433,3 +4433,11 @@ tools-coalesce = Coalesce
 tools-drag-range = Select two different commits in the same linear history of the current branch.
 tools-drag-hint = Move to the destination position or combine both commits. Review the plan before starting.
 tools-joined-message = Enter a combined commit message.
+
+tools-ci-incomplete = The workflow list is incomplete. Check the latest runs in GitHub Actions.
+tools-reuse-message = Use Message for Commit
+tools-review-web = Open in Web Browser
+tools-commit-comments = View commit comments
+tools-comment-commit = Comment on commit
+tools-comment-sha = Full commit ID or leave blank for the reviewed head
+tools-discussions = Comments

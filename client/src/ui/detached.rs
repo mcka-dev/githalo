@@ -1410,6 +1410,9 @@ impl Inspector {
         };
         let mut columns =
             history::LogColumns::new(width, graph, format, refs_right, log.stashes.clone());
+        if let Some(owner) = self.owner.upgrade() {
+            columns.review_info(&owner.read(cx).workspace.repo_ops, Some(&log.target));
+        }
         columns.tag_groups = Some(log.tag_groups.clone());
         let header = columns.header(
             cx,
@@ -1834,6 +1837,8 @@ impl MenuHost for Inspector {
             | Item::LogPick
             | Item::LogRevert
             | Item::LogReset
+            | Item::LogReuseMessage
+            | Item::LogComments
             | Item::LogAuthor
             | Item::LogRebase
             | Item::LogTag

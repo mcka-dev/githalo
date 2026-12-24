@@ -399,6 +399,23 @@ pub fn commit_message(root: &Path, oid: &str) -> Result<String, String> {
         .to_owned())
 }
 
+/// Only reuse adds the configured prefix. Amend and copying keep the original message.
+pub fn message_for_commit(root: &Path, oid: &str) -> Result<String, String> {
+    let message = commit_message(root, oid)?;
+    let Some(value) = git::config_values(root, OsStr::new("log.useCommitMessage.prefix"))?.pop()
+    else {
+        return Ok(message);
+    };
+    let mut prefix = value
+        .into_string()
+        .map_err(|_| tr!(GIT_RETURNED_INVALID_CONFIGURATION_ENTRY).to_owned())?;
+    if prefix.is_empty() {
+        return Ok(message);
+    }
+    prefix.push_str(&message);
+    Ok(prefix)
+}
+
 /// Check the locally recorded remote-tracking refs without contacting a remote.
 pub fn on_remote_tracking_branch(root: &Path, oid: &str) -> Result<bool, String> {
     if !is_oid(oid.as_bytes()) {

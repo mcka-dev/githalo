@@ -22,6 +22,9 @@ enum ReviewAction {
     Checks,
     Create,
     Comment,
+    CommitComments,
+    CommentCommit,
+    Browser,
     Incoming,
     Outgoing,
     Diff,
@@ -50,7 +53,11 @@ impl ReviewAction {
         )
     }
     fn confirm(self) -> bool {
-        self.pins_head() || matches!(self, Self::Comment | Self::Create | Self::DropLocal)
+        self.pins_head()
+            || matches!(
+                self,
+                Self::Comment | Self::CommentCommit | Self::Create | Self::DropLocal
+            )
     }
 }
 pub(super) struct Form {
@@ -63,6 +70,7 @@ pub(super) struct Form {
     provider: Provider,
     project: Entity<TextField>,
     number: Entity<TextField>,
+    commit: Entity<TextField>,
     source: Entity<TextField>,
     base: Entity<TextField>,
     title: Entity<TextField>,
@@ -112,7 +120,7 @@ impl DesktopView {
                     match review {
                         Ok(review) => v.open_tools_for(Some(review), window, cx),
                         Err(error) => {
-                            v.notice = Some(error.into());
+                            v.notice = Some(error);
                             cx.notify();
                         }
                     }
@@ -124,6 +132,22 @@ impl DesktopView {
 
     pub(super) fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_tools_for(None, window, cx)
+    }
+    pub(super) fn open_commit_comments(
+        &mut self,
+        oid: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tools_for(
+            Some(Review {
+                provider: Provider::GitHub,
+                project: String::new(),
+                request: Request::CommitComments(oid),
+            }),
+            w,
+            cx,
+        );
     }
     fn open_tools_for(
         &mut self,
@@ -145,6 +169,7 @@ impl DesktopView {
             provider: Provider::GitHub,
             project: field(msg::TOOLS_PROJECT),
             number: field(msg::TOOLS_REQUEST),
+            commit: field(msg::TOOLS_COMMENT_SHA),
             source: field(msg::TOOLS_SOURCE),
             base: field(msg::TOOLS_TARGET),
             title: field(msg::TOOLS_TITLE_FIELD),
@@ -161,15 +186,22 @@ impl DesktopView {
         if let Some(Review {
             provider,
             project,
-            request: Request::Diff(id),
+            request,
         }) = review
         {
             form.page = Page::Reviews;
             form.provider = provider;
             form.project
                 .update(cx, |field, cx| field.set_text(project, cx));
-            form.number
-                .update(cx, |field, cx| field.set_text(id.to_string(), cx));
+            match request {
+                Request::Diff(id) => form
+                    .number
+                    .update(cx, |field, cx| field.set_text(id.to_string(), cx)),
+                Request::CommitComments(oid) => {
+                    form.commit.update(cx, |field, cx| field.set_text(oid, cx))
+                }
+                _ => {}
+            }
         }
         let page = form.page;
         for input in [
@@ -184,6 +216,7 @@ impl DesktopView {
             &form.file,
             &form.line,
             &form.number,
+            &form.commit,
         ] {
             cx.subscribe(input, |view, _, _: &super::text_field::Changed, cx| {
                 if let Some(f) = form_mut(view) {
@@ -197,6 +230,7 @@ impl DesktopView {
         for input in [
             &form.project,
             &form.number,
+            &form.commit,
             &form.source,
             &form.file,
             &form.line,
@@ -676,7 +710,13 @@ impl DesktopView {
                 ),
             )
             .child(f.project.clone())
-            .child(f.number.clone())
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().w(px(144.)).child(f.number.clone()))
+                    .child(div().flex_1().min_w_0().child(f.commit.clone())),
+            )
             .child(
                 div()
                     .flex()
@@ -729,6 +769,9 @@ impl DesktopView {
                 [
                     (ReviewAction::List, tr!(TOOLS_LIST)),
                     (ReviewAction::View, tr!(TOOLS_VIEW)),
+                    (ReviewAction::Browser, tr!(TOOLS_REVIEW_WEB)),
+                    (ReviewAction::CommitComments, tr!(TOOLS_COMMIT_COMMENTS)),
+                    (ReviewAction::CommentCommit, tr!(TOOLS_COMMENT_COMMIT)),
                     (ReviewAction::Checks, tr!(TOOLS_CHECKS)),
                     (ReviewAction::Create, tr!(TOOLS_CREATE)),
                     (ReviewAction::Comment, tr!(TOOLS_POST)),
@@ -754,6 +797,7 @@ impl DesktopView {
                             (&r.request, action),
                             (Request::Create { .. }, ReviewAction::Create)
                                 | (Request::Comment(..), ReviewAction::Comment)
+                                | (Request::CommentCommit { .. }, ReviewAction::CommentCommit)
                                 | (Request::DropLocal(_), ReviewAction::DropLocal)
                                 | (Request::Approve(..), ReviewAction::Approve)
                                 | (Request::Merge(..), ReviewAction::Merge)
@@ -825,11 +869,28 @@ impl DesktopView {
         );
         if f.confirm.is_some() {
             col = col.child(tr!(TOOLS_PREVIEW));
+            if let Some(Review {
+                request: Request::CommentCommit { oid, .. },
+                ..
+            }) = &f.confirm
+            {
+                col = col.child(elide(format!(
+                    "{} · {oid}",
+                    f.project.read(cx).text().trim()
+                )));
+            }
         }
         if let Some(RepoOpPreview::Review(target, review, text)) = &self.workspace.repo_ops.preview
             && target == &f.target
             && review.provider == f.provider
             && review.project == f.project.read(cx).text().trim()
+            && match &review.request {
+                Request::CommitComments(oid) | Request::CommentCommit { oid, .. } => {
+                    f.commit.read(cx).text().trim() == oid
+                }
+                Request::BranchChecks(branch) => f.source.read(cx).text().trim() == branch,
+                _ => true,
+            }
             && text
                 .details
                 .as_ref()
@@ -896,6 +957,45 @@ impl DesktopView {
             return;
         }
         let request = match action {
+            ReviewAction::Browser => {
+                let url = id.and_then(|number| {
+                    Review {
+                        project: text(&f.project),
+                        provider: f.provider,
+                        request: Request::View(number),
+                    }
+                    .web_url(number)
+                    .ok()
+                });
+                f.confirm = None;
+                if let Some(url) = url {
+                    f.error = None;
+                    cx.open_url(&url);
+                } else {
+                    f.error = Some(tr!(TOOLS_INVALID).into());
+                }
+                cx.notify();
+                return;
+            }
+            ReviewAction::CommitComments | ReviewAction::CommentCommit => {
+                let mut oid = text(&f.commit);
+                if oid.is_empty() {
+                    oid = head.unwrap_or_default();
+                }
+                let message = text(&f.message);
+                if !matches!(oid.len(), 40 | 64)
+                    || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    || text(&f.project).is_empty()
+                {
+                    None
+                } else if action == ReviewAction::CommitComments {
+                    Some(Request::CommitComments(oid))
+                } else if message.is_empty() {
+                    None
+                } else {
+                    Some(Request::CommentCommit { oid, message })
+                }
+            }
             ReviewAction::List => Some(Request::List),
             ReviewAction::View => id.map(Request::View),
             ReviewAction::Checks => id.map(Request::Checks),
@@ -981,6 +1081,11 @@ impl DesktopView {
             return;
         }
         f.confirm = None;
+        if let Request::CommitComments(oid) | Request::CommentCommit { oid, .. } = &review.request {
+            f.commit
+                .update(cx, |field, cx| field.set_text(oid.clone(), cx));
+            f.sync = None;
+        }
         if action.confirm() {
             f.sync = None;
         }
@@ -1064,21 +1169,30 @@ fn native_workflow_pages_and_review_confirmation() {
                             let f=form_mut(v).unwrap();
                             let number=std::num::NonZeroU32::new(123).unwrap();
                             let pos=Position{old_path:"before".into(),new_path:"after".into(),line:number,removed:true};
-                            let note=Note{id:9,thread:"17".into(),author:"tester".into(),body:"comment".into(),position:Some(pos.clone()),own:true};
+                            let note=Note{file:None,id:9,thread:"17".into(),author:"tester".into(),body:"comment".into(),position:Some(pos.clone()),own:true};
                             f.selected_line=Some(pos.clone());
                             f.note=Some(note.clone());
                             let target=f.target.clone();
                             let review=Review{project:"owner/repo".into(),provider:Provider::GitHub,request:Request::Diff(number)};
                             let rows=vec![githalo::reviews::ReviewRow{text:"-removed".into(),position:Some(pos)}];
                             let result=githalo::reviews::ResultView{
-                                discussion:Some(Arc::new(Discussion{rows,notes:vec![note]})),
+                                discussion:Some(Arc::new(Discussion{rows,notes:vec![note],..Default::default()})),
                                 details:Some(githalo::reviews::Details{number,head:"a".repeat(40),branch:"main".into(),base:"b".repeat(40),start:String::new()}),
                                 ..Default::default()
                             };
-                            v.workspace.repo_ops.preview=Some(RepoOpPreview::Review(target,review,result));
+                            v.workspace.repo_ops.preview=Some(RepoOpPreview::Review(target,Arc::new(review),Arc::new(result)));
                             cx.notify();
                         }
                         8=>{
+                            v.submit_review(ReviewAction::CommentCommit,cx);
+                            let pending=form_mut(v).unwrap().confirm.take().unwrap();
+                            assert!(matches!(pending.request,Request::CommentCommit{oid,message} if oid=="a".repeat(40) && message=="changed"));
+                            assert!(!v.workspace.repo_ops.preparing);
+                            let Some(RepoOpPreview::Review(_,_,result))=&v.workspace.repo_ops.preview else{panic!()};
+                            let data=result.discussion.clone().unwrap();
+                            let form=form_mut(v).unwrap();
+                            form.note=Some(data.notes[0].clone());
+                            form.selected_line=data.rows[0].position.clone();
                             for action in [ReviewAction::Inline,ReviewAction::Reply,ReviewAction::Edit,ReviewAction::Delete]{
                                 v.submit_review(action,cx);
                                 let review=form_mut(v).unwrap().confirm.take().unwrap();
@@ -1095,16 +1209,36 @@ fn native_workflow_pages_and_review_confirmation() {
                             assert!(!v.workspace.repo_ops.preparing);
                             v.close_overlay(w,cx);
                         }
+                        10=>v.open_commit_comments("c".repeat(40),w,cx),
+                        11=>{
+                            let f=form_mut(v).unwrap();
+                            assert_eq!(f.commit.read(cx).text(),"c".repeat(40));
+                            f.project.update(cx,|field,cx|field.set_text("team/repo".into(),cx));
+                            f.message.update(cx,|field,cx|field.set_text("message".into(),cx));
+                        }
+                        12=>{
+                            v.submit_review(ReviewAction::CommentCommit,cx);
+                            let f=form_mut(v).unwrap();
+                            assert!(matches!(&f.confirm.as_ref().unwrap().request,Request::CommentCommit{oid,..} if oid==&"c".repeat(40)));
+                            f.commit.update(cx,|field,cx|field.set_text("abc".into(),cx));
+                        }
+                        13=>{
+                            assert!(form_mut(v).unwrap().confirm.is_none());
+                            v.submit_review(ReviewAction::CommentCommit,cx);
+                            assert!(form_mut(v).unwrap().error.is_some());
+                            assert!(!v.workspace.repo_ops.preparing);
+                            v.close_overlay(w,cx);
+                        }
                         _=>return,
                     }
                     finished.fetch_add(1,Ordering::Relaxed);
                 }).unwrap();
-                if finished.load(Ordering::Relaxed)==10{break}
+                if finished.load(Ordering::Relaxed)==14{break}
             }
             cx.update(|cx|cx.quit());
         }).detach();
     });
-    assert_eq!(done.load(Ordering::Relaxed), 10);
+    assert_eq!(done.load(Ordering::Relaxed), 14);
 }
 
 impl DesktopView {
@@ -1191,6 +1325,15 @@ impl DesktopView {
                             div()
                                 .id(("review-line", index))
                                 .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when_some(data.row_counts.get(&index), |row, count| {
+                                    row.child(super::history::comment_badge(
+                                        ("line-comments", index),
+                                        *count,
+                                    ))
+                                })
                                 .child(elide(label))
                                 .when(active, |r| r.text_color(rgb(theme().link)))
                                 .when_some(pos, |r, p| {

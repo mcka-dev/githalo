@@ -18,6 +18,7 @@ pub struct ResultView {
     pub details: Option<Details>,
     pub ci: Option<String>,
     pub branch: Option<(String, String)>,
+    pub comparisons: std::sync::Arc<[super::BranchResult]>,
     pub discussion: Option<std::sync::Arc<super::Discussion>>,
 }
 
@@ -152,7 +153,14 @@ impl Review {
         })
     }
 
-    fn review_checks(&self, d: &Details) -> Result<(String, String), String> {
+    fn review_checks(
+        &self,
+        d: &Details,
+        target: Option<&WorktreeTarget>,
+    ) -> Result<(String, String), String> {
+        if let Some(result) = self.workflow_checks(target, &d.head)? {
+            return Ok(result);
+        }
         let id = d.number;
         let url = match self.provider {
             Provider::GitHub => format!(
@@ -165,8 +173,27 @@ impl Review {
         checks(self.provider, &d.head, &response)
     }
     pub fn load(&self) -> Result<ResultView, String> {
-        if let Request::BranchChecks(branch) = &self.request {
-            return self.branch_checks(branch);
+        self.load_in(None)
+    }
+
+    pub fn load_for(&self, target: &WorktreeTarget) -> Result<ResultView, String> {
+        self.load_in(Some(target))
+    }
+
+    fn load_in(&self, target: Option<&WorktreeTarget>) -> Result<ResultView, String> {
+        self.validate_project()?;
+        match &self.request {
+            Request::BranchChecks(branch) => return self.branch_checks(branch, target),
+            Request::CommitComments(oid) => {
+                return self
+                    .commit_comments(oid, None, |method, url, body| self.api(method, url, body));
+            }
+            Request::CommentCommit { oid, message } => {
+                return self.commit_comments(oid, Some(message), |method, url, body| {
+                    self.api(method, url, body)
+                });
+            }
+            _ => {}
         }
         let id = match self.request {
             Request::View(id)
@@ -190,7 +217,7 @@ impl Review {
         let mut ci = None;
         let text = match self.request {
             Request::Checks(_) => {
-                let (summary, text) = self.review_checks(&d)?;
+                let (summary, text) = self.review_checks(&d, target)?;
                 ci = Some(summary);
                 text
             }
@@ -207,7 +234,10 @@ impl Review {
                         ..Default::default()
                     });
                 }
-                let loaded = self.discussion(&d)?;
+                let mut loaded = self.discussion(&d)?;
+                if let Some(target) = target {
+                    loaded.marks.preview = virtual_merge::matching_preview(target, self, &d);
+                }
                 let updated = Details::parse(
                     id,
                     self.provider,
@@ -217,7 +247,10 @@ impl Review {
                     return Err(mismatch());
                 }
                 discussion = Some(std::sync::Arc::new(loaded));
-                ci = self.review_checks(&d).ok().map(|(summary, _)| summary);
+                ci = self
+                    .review_checks(&d, target)
+                    .ok()
+                    .map(|(summary, _)| summary);
                 String::new()
             }
             _ => {
@@ -239,8 +272,8 @@ impl Review {
             text,
             details: Some(d),
             discussion,
-            branch: None,
             ci,
+            ..Default::default()
         })
     }
 
@@ -270,6 +303,16 @@ pub(super) fn checks(
     let rows = if gh { &data["check_runs"] } else { data }
         .as_array()
         .ok_or_else(mismatch)?;
+    let incomplete = gh && data["total_count"].as_u64().unwrap_or(0) > rows.len() as u64;
+    Ok(summarize(gh, head, rows, incomplete))
+}
+
+pub(super) fn summarize(
+    gh: bool,
+    head: &str,
+    rows: &[Value],
+    incomplete: bool,
+) -> (String, String) {
     let mut list = Vec::new();
     let mut severity = 0;
     for row in rows {
@@ -294,18 +337,18 @@ pub(super) fn checks(
             break;
         }
     }
-    if gh && data["total_count"].as_u64().unwrap_or(0) > rows.len() as u64 {
+    if incomplete {
         severity = severity.max(2)
     }
     let summary = ["CI —", "CI ✓", "CI …", "CI ×"][severity].to_string();
-    Ok((
+    (
         summary,
         if list.is_empty() {
             tr!(TOOLS_EMPTY).into()
         } else {
             list.join("\n")
         },
-    ))
+    )
 }
 
 #[cfg(test)]

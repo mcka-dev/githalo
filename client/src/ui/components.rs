@@ -570,6 +570,7 @@ pub(super) enum Icon {
     Refresh,
     Reload,
     RepoBook,
+    Comment,
     Repositories,
     Rollback,
     Search,
@@ -1030,6 +1031,21 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32, marker: RepoMarker) -> 
                         (2.2, 3.2),
                     ]);
                     draw(&[(9.8, 3.2), (9.8, 12.8)]);
+                    &[]
+                }
+                Icon::Comment => {
+                    draw(&[
+                        (2., 3.),
+                        (14., 3.),
+                        (14., 11.),
+                        (8., 11.),
+                        (4., 14.),
+                        (4., 11.),
+                        (2., 11.),
+                        (2., 3.),
+                    ]);
+                    draw(&[(5., 6.), (11., 6.)]);
+                    draw(&[(5., 8.5), (9., 8.5)]);
                     &[]
                 }
                 Icon::RepoBook => {

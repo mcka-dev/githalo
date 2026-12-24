@@ -137,6 +137,8 @@ pub(super) enum Item {
     LogBranch,
     LogTag,
     LogReset,
+    LogReuseMessage,
+    LogComments,
     LogAuthor,
     LogRebase,
     LogCompare,
@@ -177,6 +179,8 @@ impl Item {
                     | LogPick
                     | LogRevert
                     | LogReset
+                    | LogReuseMessage
+                    | LogComments
                     | LogAuthor
                     | LogRebase
                     | LogUndo
@@ -210,6 +214,11 @@ impl Item {
                 availability.graph.pick
                     && availability.graph.count > 0
                     && !availability.graph.batch_merge
+            }
+            LogReuseMessage | LogComments => {
+                availability.graph.active
+                    && availability.graph.count == 1
+                    && availability.has_commit
             }
             LogAuthor => {
                 availability.graph.pick
@@ -277,6 +286,8 @@ impl Item {
                 tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
                 commands::Command::ResetCommit.hint(true),
             ),
+            LogReuseMessage => (tr!(TOOLS_REUSE_MESSAGE), ""),
+            LogComments => (tr!(TOOLS_COMMENT_COMMIT), ""),
             LogAuthor => (tr!(TOOLS_EDIT_AUTHOR), ""),
             LogRebase => (tr!(CHERRY_PICK_DIALOG_INTERACTIVE_REBASE_HERE_ACTION), ""),
             LogSelectBase | LogCompareBase => (tr!(DIALOG_COMPARE_REVISIONS), ""),
@@ -350,6 +361,8 @@ impl CommitContext {
             ),
             LogRevert => tr_format!(CherryPickDialogCreateNewCommitReverting, short),
             LogPush => tr_format!(CherryPickDialogAdvanceRemoteBranch, short),
+            LogComments => tr!(TOOLS_COMMIT_COMMENTS).into(),
+            LogReuseMessage => tr!(TOOLS_REUSE_MESSAGE).into(),
             LogAuthor => tr!(TOOLS_AUTHOR_VALUE).into(),
             LogRebase => tr!(CHERRY_PICK_DIALOG_REORDER_SQUASH_FIXUP_REWORD_OR_DROP_COMMITS).into(),
             LogUndo => tr!(CHERRY_PICK_DIALOG_SOFT_RESET_PARENT_KEEP_CHANGES_STAGED).into(),
@@ -526,6 +539,8 @@ impl Popup {
                 LogPick,
                 LogRevert,
                 LogReset,
+                LogReuseMessage,
+                LogComments,
                 LogAuthor,
                 LogRebase,
                 LogUndo,
@@ -1274,19 +1289,32 @@ mod tests {
         };
         assert!(CopyHash.enabled(a) && LogAt.enabled(a));
         for item in [
-            LogWorking, LogCompare, LogPick, LogRevert, LogBranch, LogPush, LogReset, LogTag,
-            LogAuthor, LogRebase, LogUndo,
+            LogWorking,
+            LogCompare,
+            LogPick,
+            LogRevert,
+            LogBranch,
+            LogPush,
+            LogReset,
+            LogTag,
+            LogComments,
+            LogReuseMessage,
+            LogAuthor,
+            LogRebase,
+            LogUndo,
         ] {
             assert!(!item.enabled(a));
         }
         a.graph.active = true;
         a.graph.write = true;
         a.graph.pick = true;
+        assert!(LogComments.enabled(a) && LogReuseMessage.enabled(a));
         assert!(!LogAuthor.enabled(a));
         a.graph.edit_author = true;
         assert!(LogAuthor.enabled(a) && LogReset.enabled(a) && LogTag.enabled(a));
         assert!(!LogUndo.enabled(a));
         a.graph.count = 2;
+        assert!(!LogComments.enabled(a) && !LogReuseMessage.enabled(a));
         assert!(!LogAuthor.enabled(a) && !LogReset.enabled(a) && !LogAt.enabled(a));
         assert!(LogCompare.enabled(a) && LogPick.enabled(a));
         a.graph.batch_merge = true;

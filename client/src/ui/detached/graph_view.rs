@@ -847,6 +847,8 @@ impl Inspector {
                         }
                     }
                     Item::LogReset => v.open_reset_dialog(oid, w, cx),
+                    Item::LogReuseMessage => v.reuse_graph_message(commit.clone(), w, cx),
+                    Item::LogComments => v.open_commit_comments(oid, w, cx),
                     Item::LogAuthor => v.open_author(oid, w, cx),
                     Item::LogRebase => v.open_interactive_rebase_dialog(oid, w, cx),
                     Item::LogBranch => {

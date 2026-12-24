@@ -608,6 +608,20 @@ impl DesktopView {
     }
 
     pub(super) fn open_commit_message_log(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.message_log(None, w, cx)
+    }
+
+    pub(super) fn reuse_graph_message(
+        &mut self,
+        commit: Commit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_commit_dialog(w, cx);
+        self.message_log(Some(commit), w, cx);
+    }
+
+    fn message_log(&mut self, selected: Option<Commit>, w: &mut Window, cx: &mut Context<Self>) {
         if !self.active_git_ready() {
             return;
         }
@@ -630,6 +644,15 @@ impl DesktopView {
             message: None,
             error: None,
         });
+        if let Some(commit) = selected {
+            let rows = vec![commit];
+            if let Some(log) = form.log.as_mut() {
+                log.graph = Some(super::graph::Graph::from_commits(&rows));
+                log.rows = Some(rows);
+            }
+            self.select_commit_message(0, cx);
+            return;
+        }
         let task = cx.background_spawn(async move { history::recent(&root) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
@@ -737,7 +760,7 @@ impl DesktopView {
         log.selected = Some(index);
         log.message = None;
         log.error = None;
-        let task = cx.background_spawn(async move { history::commit_message(&root, &oid) });
+        let task = cx.background_spawn(async move { history::message_for_commit(&root, &oid) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {

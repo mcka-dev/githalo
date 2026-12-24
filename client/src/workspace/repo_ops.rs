@@ -420,8 +420,8 @@ pub enum RepoOpPreview {
     Tools(Arc<crate::workflows::Preview>),
     Review(
         WorktreeTarget,
-        crate::reviews::Review,
-        crate::reviews::ResultView,
+        Arc<crate::reviews::Review>,
+        Arc<crate::reviews::ResultView>,
     ),
     Undo(Arc<history_ops::UndoCommitPreview>),
     Reset(Arc<ResetPreview>),
@@ -435,6 +435,10 @@ pub enum RepoOpPreview {
 #[derive(Default)]
 pub struct RepoOpsState {
     pub checks: Option<(WorktreeTarget, Arc<BTreeMap<String, String>>)>,
+    pub review_marks: Option<(
+        WorktreeTarget,
+        Arc<BTreeMap<String, crate::reviews::Indicators>>,
+    )>,
     pub merge_status: Option<Arc<MergeStatus>>,
     pub revert_status: Option<Arc<RevertStatus>>,
     pub rebase_status: Option<Arc<RebaseStatus>>,
@@ -487,6 +491,74 @@ pub struct RepoOpsState {
 }
 
 impl RepoOpsState {
+    fn record_review(
+        &mut self,
+        target: &WorktreeTarget,
+        review: &crate::reviews::Review,
+        result: &crate::reviews::ResultView,
+    ) {
+        if let Some(data) = &result.discussion
+            && let Some(details) = &result.details
+        {
+            let (scope, map) = self
+                .review_marks
+                .get_or_insert_with(|| (target.clone(), Default::default()));
+            if scope != target {
+                *scope = target.clone();
+                *map = Default::default();
+            }
+            let map = Arc::make_mut(map);
+            let owner = format!(
+                "{:?}/{}/{}",
+                review.provider, review.project, details.number
+            );
+            map.retain(|_, entry| entry.owner != owner);
+            if let Some(oid) = &data.marks.preview
+                && data.marks.total > 0
+            {
+                map.insert(
+                    oid.clone(),
+                    crate::reviews::Indicators {
+                        owner,
+                        ..data.marks.clone()
+                    },
+                );
+            }
+        }
+        let Some(summary) = &result.ci else { return };
+        let Some((head, label)) = result
+            .details
+            .as_ref()
+            .map(|d| (&d.head, format!("#{}", d.number)))
+            .or_else(|| {
+                result
+                    .branch
+                    .as_ref()
+                    .map(|(name, oid)| (oid, name.clone()))
+            })
+        else {
+            return;
+        };
+        let (previous, cache) = self
+            .checks
+            .get_or_insert_with(|| (target.clone(), Default::default()));
+        if previous != target {
+            *previous = target.clone();
+            *cache = Default::default();
+        }
+        let cache = Arc::make_mut(cache);
+        cache.insert(
+            head.clone(),
+            format!("{} · {} {}", summary, review.project, label),
+        );
+        for other in result.comparisons.iter() {
+            cache.insert(
+                other.oid.clone(),
+                format!("{} · {}/{}", other.summary, other.remote, label),
+            );
+        }
+    }
+
     pub fn comparison_request(&self) -> u64 {
         self.compare_diff_request
     }
@@ -870,8 +942,12 @@ impl Workspace {
                         return;
                     }
                     self.start_repo_op_preview(move || {
-                        let text = review.load()?;
-                        Ok(RepoOpPreview::Review(target, review, text))
+                        let text = review.load_for(&target)?;
+                        Ok(RepoOpPreview::Review(
+                            target,
+                            Arc::new(review),
+                            Arc::new(text),
+                        ))
                     });
                 }
             }
@@ -2602,31 +2678,8 @@ impl Workspace {
                 self.repo_ops.preparing = false;
                 match result {
                     Ok(preview) => {
-                        if let RepoOpPreview::Review(target, review, result) = &preview
-                            && let Some(summary) = &result.ci
-                            && let Some((head, label)) = result
-                                .details
-                                .as_ref()
-                                .map(|d| (&d.head, format!("#{}", d.number)))
-                                .or_else(|| {
-                                    result
-                                        .branch
-                                        .as_ref()
-                                        .map(|(name, oid)| (oid, name.clone()))
-                                })
-                        {
-                            let (previous, cache) = self
-                                .repo_ops
-                                .checks
-                                .get_or_insert_with(|| (target.clone(), Default::default()));
-                            if previous != target {
-                                *previous = target.clone();
-                                *cache = Default::default();
-                            }
-                            Arc::make_mut(cache).insert(
-                                head.clone(),
-                                format!("{} · {} {}", summary, review.project, label),
-                            );
+                        if let RepoOpPreview::Review(target, review, result) = &preview {
+                            self.repo_ops.record_review(target, review, result)
                         }
                         self.repo_ops.preview = Some(preview);
                         self.repo_ops.preview_id = serial;
@@ -2894,4 +2947,76 @@ fn autostash_conflict_message(new_head_oid: &str) -> String {
 
 fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::reviews::{
+        BranchResult, Details, Discussion, Indicators, Provider, Request, ResultView, Review,
+    };
+
+    #[test]
+    fn indicators_and_pipeline_labels_follow_their_worktree_and_object() {
+        let mut ops = RepoOpsState::default();
+        let mut target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: "repo".into(),
+            path_revision: 0,
+        };
+        let number = std::num::NonZeroU32::new(7).unwrap();
+        let review = Review {
+            provider: Provider::GitLab,
+            project: "team/repo".into(),
+            request: Request::Diff(number),
+        };
+        let mut result = ResultView {
+            details: Some(Details {
+                head: "head".into(),
+                base: "base".into(),
+                start: "start".into(),
+                branch: "topic".into(),
+                number,
+            }),
+            discussion: Some(Arc::new(Discussion {
+                marks: Indicators {
+                    preview: Some("merge".into()),
+                    total: 2,
+                    files: BTreeMap::from([("a".into(), 2)]).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        ops.record_review(&target, &review, &result);
+        let marks = &ops.review_marks.as_ref().unwrap().1;
+        assert_eq!(marks["merge"].total, 2);
+        assert_eq!(marks["merge"].files[std::path::Path::new("a")], 2);
+        assert!(!marks.contains_key("head"));
+        result.discussion = Some(Default::default());
+        ops.record_review(&target, &review, &result);
+        assert!(ops.review_marks.as_ref().unwrap().1.is_empty());
+        let mut result = ResultView {
+            branch: Some(("topic".into(), "head".into())),
+            ci: Some("CI ✓".into()),
+            comparisons: vec![BranchResult {
+                oid: "other".into(),
+                summary: "CI ×".into(),
+                remote: "fork".into(),
+                project: "other/repo".into(),
+                text: "failed".into(),
+            }]
+            .into(),
+            ..Default::default()
+        };
+        ops.record_review(&target, &review, &result);
+        let labels = &ops.checks.as_ref().unwrap().1;
+        assert_eq!(labels["head"], "CI ✓ · team/repo topic");
+        assert_eq!(labels["other"], "CI × · fork/topic");
+        target.path_revision += 1;
+        result.comparisons = Default::default();
+        ops.record_review(&target, &review, &result);
+        assert_eq!(ops.checks.as_ref().unwrap().1.len(), 1);
+    }
 }

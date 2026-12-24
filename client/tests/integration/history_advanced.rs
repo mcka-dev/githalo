@@ -217,6 +217,22 @@ fn selected_log_message_preserves_paragraphs_and_detects_remote_tracking_history
         history::commit_message(root, &selected).unwrap(),
         "Заголовок\n\nПервый абзац\n\nSecond paragraph"
     );
+    let original = history::commit_message(root, &selected).unwrap();
+    let key = "log.useCommitMessage.prefix";
+    assert_eq!(
+        history::message_for_commit(root, &selected).unwrap(),
+        original
+    );
+    for prefix in ["fixup! ", "[проверка]  ", "", "squash! "] {
+        git(root, &["config", key, prefix]);
+        assert_eq!(
+            history::message_for_commit(root, &selected).unwrap(),
+            format!("{prefix}{original}")
+        );
+        assert_eq!(history::commit_message(root, &selected).unwrap(), original);
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    }
+    assert!(history::message_for_commit(root, "--all").is_err());
     assert!(history::commit_message(root, "--all").is_err());
     assert!(!history::on_remote_tracking_branch(root, &head).unwrap());
     git(root, &["update-ref", "refs/remotes/origin/main", &head]);

@@ -300,10 +300,7 @@ pub(super) enum Dialog {
         anchor: Option<WorktreeId>,
     },
     UnsavedChanges(PendingDirtyAction),
-    ErrorDetail {
-        title: String,
-        content: super::DetailText,
-    },
+    ErrorDetail(super::detail_dialog::DetailDialog),
 }
 
 impl MenuKind {
@@ -3859,11 +3856,11 @@ impl DesktopView {
                     .w(px(480.))
                     .child(self.unsaved_changes_dialog(action, cx));
             }
-            Dialog::ErrorDetail { title, content } => {
+            Dialog::ErrorDetail(dialog) => {
                 container = container
-                    .aria_label(title.clone())
+                    .aria_label(dialog.title.clone())
                     .w((viewport_width - px(48.)).min(px(580.)))
-                    .child(self.error_detail_dialog(title, content, viewport_height, cx));
+                    .child(self.error_detail_dialog(dialog, viewport_height, cx));
             }
         }
         if container.style().overflow.y == Some(gpui::Overflow::Scroll) {

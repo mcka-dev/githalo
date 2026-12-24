@@ -86,6 +86,7 @@ pub(super) fn bind_keys(cx: &mut App) {
 fn bindings() -> impl IntoIterator<Item = KeyBinding> {
     const CTX: Option<&str> = Some("CodeEditor");
     const EDITING: Option<&str> = Some("CodeEditor && !EditMenuOpen");
+    const INDENTING: Option<&str> = Some("CodeEditor && !EditMenuOpen && !DetailText");
     let (
         word_left,
         word_right,
@@ -165,8 +166,8 @@ fn bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("shift-pageup", SelectPageUp, EDITING),
         KeyBinding::new("shift-pagedown", SelectPageDown, EDITING),
         KeyBinding::new("enter", Newline, EDITING),
-        KeyBinding::new("tab", Indent, EDITING),
-        KeyBinding::new("shift-tab", Outdent, EDITING),
+        KeyBinding::new("tab", Indent, INDENTING),
+        KeyBinding::new("shift-tab", Outdent, INDENTING),
         KeyBinding::new(primary_keystroke!("a"), SelectAll, CTX),
         KeyBinding::new(primary_keystroke!("x"), Cut, CTX),
         KeyBinding::new(primary_keystroke!("c"), Copy, CTX),
@@ -391,6 +392,7 @@ pub(super) struct CodeEditor {
     text_version: u64,
     line_starts: Vec<usize>,
     highlights: EditorHighlights,
+    detail_foreground: Option<u32>,
     highlight_task: Option<Task<()>>,
     anchor: usize,
     caret: usize,
@@ -438,6 +440,76 @@ impl CodeEditor {
         read_only: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut editor =
+            Self::from_content(path, raw_content, revision, disk_version, read_only, cx);
+        editor.schedule_highlight(false, cx);
+        editor
+    }
+
+    pub(super) fn for_details(
+        text: String,
+        foreground: u32,
+        colors: &[SyntaxSpan],
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let colors = if !colors.is_empty() && text.contains("\r\n") {
+            // The editor uses LF offsets while Copy Details retains the source text.
+            let offset = |end: usize| {
+                end - text.as_bytes()[..end]
+                    .windows(2)
+                    .filter(|pair| *pair == b"\r\n")
+                    .count()
+            };
+            Cow::Owned(
+                colors
+                    .iter()
+                    .map(|color| SyntaxSpan {
+                        start: offset(color.start),
+                        end: offset(color.end),
+                        ..*color
+                    })
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(colors)
+        };
+        let mut editor =
+            Self::from_content(PathBuf::new(), text, 0, None, true, cx).with_file_edit_menu();
+        editor.detail_foreground = Some(foreground);
+        editor.soft_wrap = true;
+        editor.show_line_numbers = false;
+        editor.show_git_markers = false;
+        editor.show_inline_blame = false;
+        if !colors.is_empty() {
+            editor.highlights.rows = (0..editor.line_starts.len())
+                .map(|line| {
+                    let range = editor.line_byte_range(line);
+                    colors
+                        .iter()
+                        .filter_map(|color| {
+                            let start = range.start.max(color.start);
+                            let end = range.end.min(color.end);
+                            (start < end).then(|| SyntaxSpan {
+                                start: start - range.start,
+                                end: end - range.start,
+                                ..*color
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+        }
+        editor
+    }
+
+    fn from_content(
+        path: PathBuf,
+        raw_content: String,
+        revision: u64,
+        disk_version: Option<FileVersion>,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let uses_crlf = raw_content.contains("\r\n");
         let normalized = normalize_newlines(&raw_content);
         let indent_spaces = detect_indent_spaces_with_default(
@@ -447,10 +519,11 @@ impl CodeEditor {
         );
         let line_starts = compute_line_starts(&normalized);
 
-        let mut editor = Self {
+        Self {
             pager: paging::Pager::default(),
             focus: cx.focus_handle(),
             highlights: EditorHighlights::new(&path),
+            detail_foreground: None,
             path,
             read_only,
             file_edit_menu_enabled: false,
@@ -502,9 +575,7 @@ impl CodeEditor {
             v_scroll_hovered: false,
             wrap_cache: None,
             layout: None,
-        };
-        editor.schedule_highlight(false, cx);
-        editor
+        }
     }
 
     pub(super) fn caret_menu_anchor(&self) -> Option<Point<Pixels>> {
@@ -1105,6 +1176,9 @@ impl CodeEditor {
     }
 
     fn schedule_highlight(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if self.detail_foreground.is_some() {
+            return;
+        }
         if let Some(window) = &mut self.highlights.log_window {
             // The next layout will request only the visible portion of the new text/theme.
             *window = 0..0;
@@ -2227,7 +2301,10 @@ impl CodeEditor {
             if a >= b {
                 continue;
             }
-            let mut color = filter.map_or(theme().text, |(_, c)| c.foreground);
+            let mut color = filter
+                .map_or(self.detail_foreground.unwrap_or(theme().text), |(_, c)| {
+                    c.foreground
+                });
             let mut bold = false;
             let mut italic = false;
             while span_cursor < syntax_spans.len() && syntax_spans[span_cursor].end <= a {
@@ -3596,7 +3673,13 @@ impl Render for CodeEditor {
             } else {
                 CursorStyle::IBeam
             })
-            .key_context(if self.edit_menu.is_some() {
+            .key_context(if self.detail_foreground.is_some() {
+                if self.edit_menu.is_some() {
+                    "CodeEditor DetailText EditMenuTarget EditMenuOpen"
+                } else {
+                    "CodeEditor DetailText EditMenuTarget"
+                }
+            } else if self.edit_menu.is_some() {
                 "CodeEditor EditMenuTarget EditMenuOpen"
             } else if gutter_line.is_some() {
                 "CodeEditor ContextMenuTarget"

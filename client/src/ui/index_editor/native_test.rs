@@ -81,6 +81,7 @@ fn native_workflow_round_trip() {
     };
     git(&["init", "-q"]);
     git(&["config", "user.name", "UI Tester"]);
+    git(&["config", "log.useCommitMessage.prefix", "fixup! "]);
     git(&["config", "user.email", "test@example.invalid"]);
     git(&["config", "commit.gpgsign", "false"]);
     std::fs::write(repo.join("file.txt"), "base\n").unwrap();
@@ -805,7 +806,7 @@ fn native_workflow_round_trip() {
                                 13 if v.test_commit_log_status(&original).1 => {
                                     v.use_commit_message(w, cx);
                                     let draft = v.draft().unwrap().clone();
-                                    assert_eq!(draft.read(cx).text(), "test\n\nOriginal body\n\nSecond paragraph");
+                                    assert_eq!(draft.read(cx).text(), "fixup! test\n\nOriginal body\n\nSecond paragraph");
                                     draft.update(cx, |field, cx| field.set_text("Draft before amend".into(), cx));
                                     v.toggle_commit_amend(cx);
                                     "use full message"

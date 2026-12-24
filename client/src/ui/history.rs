@@ -1240,13 +1240,7 @@ impl DesktopView {
             self.graph_refs_right,
             self.workspace.stashes.graph.clone(),
         );
-        columns.checks = self
-            .workspace
-            .repo_ops
-            .checks
-            .as_ref()
-            .filter(|(t, _)| Some(t) == self.active_worktree())
-            .map(|(_, map)| map.clone());
+        columns.review_info(&self.workspace.repo_ops, self.active_worktree());
         columns.tag_groups = self.active_branch_snapshot().map(|s| s.tag_groups.clone());
         let graph_width = columns.graph_width;
         let header_row = (count > 0).then(|| {
@@ -2548,6 +2542,16 @@ impl DesktopView {
         let click_parent = parent_oid.clone();
         let ctx_file = file.clone();
         let ctx_parent = parent_oid;
+        let comments = self
+            .workspace
+            .repo_ops
+            .review_marks
+            .as_ref()
+            .filter(|(t, _)| {
+                Some(t) == self.active_worktree() && self.workspace.selected_commits.len() <= 1
+            })
+            .and_then(|(_, marks)| marks.get(self.workspace.selected_commit.as_deref()?))
+            .and_then(|entry| entry.files.get(&path));
         file_row(depth)
             .id(("change-file", source_index))
             .role(Role::TreeItem)
@@ -2574,6 +2578,9 @@ impl DesktopView {
             .focus_visible(|s| s.bg(rgb(theme().active)))
             .child(optional_icon(None, theme().subtle))
             .child(file_type_icon(&path))
+            .when_some(comments, |row, count| {
+                row.child(comment_badge(("file-comments", source_index), *count))
+            })
             .child(elide(name).flex_1().text_color(rgb(theme().text)))
             .child(
                 div()
@@ -4174,7 +4181,24 @@ fn stash_tooltip(part: githalo::stash::StashPart, indices: &[usize]) -> String {
     format!("{refs} · {label}")
 }
 
+pub(super) fn comment_badge(id: (&'static str, usize), count: usize) -> Stateful<Div> {
+    let label = format!("{} · {count}", tr!(TOOLS_DISCUSSIONS));
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .text_color(rgb(theme().link))
+        .aria_label(label.clone())
+        .tooltip(tooltip(label))
+        .child(icon_sized(Icon::Comment, theme().link, 16.))
+        .child(count.to_string())
+}
+
 pub(super) struct LogColumns {
+    comments: Option<Arc<BTreeMap<String, githalo::reviews::Indicators>>>,
     checks: Option<Arc<BTreeMap<String, String>>>,
     stashes: Arc<githalo::stash::StashGraph>,
     pub(super) tag_groups: Option<Arc<BTreeMap<String, githalo::repository_settings::TagDisplay>>>,
@@ -4188,6 +4212,22 @@ pub(super) struct LogColumns {
 }
 
 impl LogColumns {
+    pub(super) fn review_info(
+        &mut self,
+        state: &githalo::workspace::RepoOpsState,
+        target: Option<&WorktreeTarget>,
+    ) {
+        self.checks = state
+            .checks
+            .as_ref()
+            .filter(|(t, _)| Some(t) == target)
+            .map(|(_, m)| m.clone());
+        self.comments = state
+            .review_marks
+            .as_ref()
+            .filter(|(t, _)| Some(t) == target)
+            .map(|(_, m)| m.clone());
+    }
     pub(super) fn new(
         width: Pixels,
         graph: Option<graph::Graph>,
@@ -4201,6 +4241,7 @@ impl LogColumns {
             width,
             graph,
             checks: None,
+            comments: None,
             graph_width: natural_width.min(f32::from(width) / 3.2).max(38.),
             tag_groups: None,
             author_width: if width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH) {
@@ -4400,6 +4441,12 @@ impl LogColumns {
                     .items_center()
                     .min_w_0()
                     .gap(px(5.))
+                    .when_some(
+                        self.comments.as_ref().and_then(|m| m.get(&commit.oid)),
+                        |row, marks| {
+                            row.child(comment_badge(("graph-comments", source), marks.total))
+                        },
+                    )
                     .when_some(
                         self.checks.as_ref().and_then(|map| map.get(&commit.oid)),
                         |row, label| {

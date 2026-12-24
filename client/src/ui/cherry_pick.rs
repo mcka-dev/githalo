@@ -475,6 +475,30 @@ impl DesktopView {
             }
             items.push(menu_rule());
         }
+        if self.active_git_ready() && commit.stash.is_none() {
+            let selected = commit.clone();
+            items.push(menu_item(
+                "context-reuse-message",
+                tr!(TOOLS_REUSE_MESSAGE),
+                None,
+                cx,
+                move |view, _, w, cx| {
+                    view.close_overlay(w, cx);
+                    view.reuse_graph_message(selected.clone(), w, cx);
+                },
+            ));
+            let oid = commit.oid.clone();
+            items.push(menu_item(
+                "context-commit-comments",
+                tr!(TOOLS_COMMENT_COMMIT),
+                None,
+                cx,
+                move |view, _, w, cx| {
+                    view.close_overlay(w, cx);
+                    view.open_commit_comments(oid.clone(), w, cx);
+                },
+            ));
+        }
         let copy_oid = commit.oid.clone();
         items.push(super::branches::menu_item_shortcut(
             "context-copy-oid",

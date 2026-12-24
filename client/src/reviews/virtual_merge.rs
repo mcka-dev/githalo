@@ -76,6 +76,21 @@ fn resolve(target: &WorktreeTarget, name: &str) -> Result<String, String> {
     object_id(line_content(&bytes)?)
 }
 
+pub(super) fn matching_preview(
+    target: &WorktreeTarget,
+    review: &Review,
+    d: &Details,
+) -> Option<String> {
+    let oid = resolve(target, &reference(review, d.number)).ok()?;
+    let parents = crate::history::commit_parents(&target.root, &oid).ok()?;
+    let base = if review.provider == Provider::GitHub {
+        &d.base
+    } else {
+        &d.start
+    };
+    (parents.len() == 2 && &parents[0] == base && parents[1] == d.head).then_some(oid)
+}
+
 pub(super) fn fetch(
     target: &WorktreeTarget,
     review: &Review,
@@ -269,6 +284,15 @@ mod tests {
             let name = reference(&review, number);
             let oid = resolve(&target, &name).unwrap();
             assert!(history::recent(&root).unwrap().iter().any(|c| c.oid == oid));
+            assert_eq!(
+                matching_preview(&target, &review, &details).as_ref(),
+                Some(&oid)
+            );
+            let stale = Details {
+                head: "c".repeat(40),
+                ..details.clone()
+            };
+            assert_eq!(matching_preview(&target, &review, &stale), None);
             let resolved = Review::from_preview(&target, &oid).unwrap();
             assert_eq!(resolved.provider, provider);
             assert_eq!(resolved.project, review.project);
@@ -286,6 +310,7 @@ mod tests {
             assert_eq!(resolve(&target, &name).unwrap(), oid);
             drop_local(&target, &review, number).unwrap();
             assert!(resolve(&target, &name).is_err());
+            assert_eq!(matching_preview(&target, &review, &details), None);
             assert!(Review::from_preview(&target, &oid).is_err());
             assert_eq!(git(&root, &["write-tree"]), index);
             assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);

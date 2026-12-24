@@ -1,9 +1,12 @@
 //! Explicit project selection. Authentication and credential storage stay in gh/glab.
 use crate::{git, tr};
 mod actions;
+mod ci;
+mod commit;
+pub use ci::BranchResult;
 mod discussion;
 pub use actions::{Details, ResultView};
-pub use discussion::{Discussion, Note, NoteAction, Position, ReviewRow};
+pub use discussion::{Discussion, Indicators, Note, NoteAction, Position, ReviewRow};
 mod virtual_merge;
 use std::{
     num::NonZeroU32,
@@ -19,6 +22,11 @@ pub enum Provider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     BranchChecks(String),
+    CommitComments(String),
+    CommentCommit {
+        oid: String,
+        message: String,
+    },
     Discuss {
         number: NonZeroU32,
         head: String,
@@ -59,7 +67,7 @@ pub struct Review {
 }
 
 impl Review {
-    fn client(&self) -> Result<Command, String> {
+    fn validate_project(&self) -> Result<(), String> {
         let github = self.provider == Provider::GitHub;
         let parts = self.project.split('/').count();
         if parts < 2
@@ -74,7 +82,27 @@ impl Review {
         {
             return Err(tr!(TOOLS_INVALID).into());
         }
-        let mut cmd = Command::new(if github { "gh" } else { "glab" });
+        Ok(())
+    }
+
+    pub fn web_url(&self, number: NonZeroU32) -> Result<String, String> {
+        self.validate_project()?;
+        Ok(match self.provider {
+            Provider::GitHub => format!("https://github.com/{}/pull/{number}", self.project),
+            Provider::GitLab => format!(
+                "https://gitlab.com/{}/-/merge_requests/{number}",
+                self.project
+            ),
+        })
+    }
+
+    fn client(&self) -> Result<Command, String> {
+        self.validate_project()?;
+        let mut cmd = Command::new(if self.provider == Provider::GitHub {
+            "gh"
+        } else {
+            "glab"
+        });
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

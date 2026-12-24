@@ -365,6 +365,132 @@ fn native_batch_stage_progress() {
     });
 }
 
+#[test]
+#[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
+fn native_git_diagnostic_selection_and_close() {
+    use crate::ui::edit_menu::{EditCommand, EditMenuHost};
+    use crate::ui::repo_tabs::native_test::{click, click_at, drag_right, measured, take_bounds};
+    use githalo::git::diagnostics::Diagnostic;
+
+    let (_repo, target) = init_test_repo();
+    with_changed_files(target.root, async |handle, cx| {
+        let detail = "warning: проверьте рабочую копию";
+        let warning = |text: &str| {
+            Rc::new(Diagnostic {
+                detail: text.into(),
+                error: false,
+                message_start: 0,
+                warning_start: 0,
+            })
+        };
+        let shown = warning(detail);
+        let incoming = warning("warning: новое сообщение");
+        let mut step = 0;
+        for _ in 0..90 {
+            cx.background_executor()
+                .timer(Duration::from_millis(70))
+                .await;
+            let advanced = handle
+                .update(cx, |view, window, cx| {
+                    let key = |keystroke: &'static str, window: &Window, cx: &mut gpui::App| {
+                        let key = gpui::Keystroke::parse(keystroke).unwrap();
+                        window.defer(cx, move |window, cx| {
+                            assert!(window.dispatch_keystroke(key, cx));
+                        });
+                    };
+                    let editor = match &view.overlay {
+                        Some(Overlay::Dialog(Dialog::ErrorDetail(dialog))) => Some(&dialog.editor),
+                        _ => None,
+                    };
+                    match step {
+                        0 => {
+                            view.git_diagnostics.clear();
+                            view.git_diagnostics.push_back(shown.clone());
+                            cx.notify();
+                        }
+                        1 if measured("git-diagnostics") => {
+                            click("git-diagnostics", MouseButton::Left, false, window, cx);
+                        }
+                        2 => {
+                            let Some(body) = take_bounds("error-detail-body") else {
+                                return false;
+                            };
+                            let origin = body.origin + gpui::point(px(12.), px(12.));
+                            drag_right(origin, px(48.), window, cx);
+                        }
+                        3 => {
+                            let editor = editor.unwrap().read(cx);
+                            assert!(!editor.selected_text().is_empty());
+                            assert!(editor.selected_text().len() < detail.len());
+                            assert!(detail.starts_with(editor.selected_text()));
+                            let Some(body) = take_bounds("error-detail-body") else {
+                                return false;
+                            };
+                            click_at(
+                                body.origin + gpui::point(px(24.), px(12.)),
+                                MouseButton::Right,
+                                window,
+                                cx,
+                            );
+                        }
+                        4 => {
+                            let editor = editor.unwrap().read(cx);
+                            assert!(editor.edit_menu().is_some());
+                            assert!(editor.edit_command_enabled(EditCommand::Copy));
+                            assert!(!editor.edit_command_enabled(EditCommand::Cut));
+                            key("escape", window, cx);
+                        }
+                        5 => {
+                            assert!(editor.unwrap().read(cx).edit_menu().is_none());
+                            key("ctrl-a", window, cx);
+                        }
+                        6 => {
+                            assert_eq!(editor.unwrap().read(cx).selected_text(), detail);
+                            key("delete", window, cx);
+                        }
+                        7 => {
+                            assert_eq!(editor.unwrap().read(cx).text(), detail);
+                            view.git_diagnostics.push_front(incoming.clone());
+                            view.notice = Some("Unrelated notification".into());
+                            cx.notify();
+                            click("error-detail-close", MouseButton::Left, false, window, cx);
+                        }
+                        8 => {
+                            assert!(view.overlay.is_none());
+                            assert_eq!(view.git_diagnostics.len(), 1);
+                            assert!(Rc::ptr_eq(&view.git_diagnostics[0], &incoming));
+                            assert_eq!(view.notice.as_deref(), Some("Unrelated notification"));
+                            click("git-diagnostics", MouseButton::Left, false, window, cx);
+                        }
+                        9 => {
+                            assert_eq!(editor.unwrap().read(cx).text(), incoming.detail);
+                            assert!(editor.unwrap().focus_handle(cx).is_focused(window));
+                            key("tab", window, cx);
+                        }
+                        10 => {
+                            assert!(!editor.unwrap().focus_handle(cx).is_focused(window));
+                            click("error-detail-close", MouseButton::Left, false, window, cx);
+                        }
+                        11 => {
+                            assert!(view.overlay.is_none());
+                            assert!(view.git_diagnostic_pill(cx).is_none());
+                        }
+                        _ => return false,
+                    }
+                    true
+                })
+                .unwrap();
+            if advanced {
+                step += 1;
+            }
+            if step == 12 {
+                return;
+            }
+        }
+        panic!("Git diagnostic dialog test stopped at step {step}");
+    });
+}
+
 fn with_changed_files(
     root: PathBuf,
     check: impl AsyncFnOnce(gpui::WindowHandle<DesktopView>, &mut gpui::AsyncApp) + 'static,

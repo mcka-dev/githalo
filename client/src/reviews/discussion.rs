@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{git, tr};
 use serde_json::{Value, json};
-use std::{num::NonZeroU32, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
@@ -30,6 +30,7 @@ pub struct Note {
     pub body: String,
     pub position: Option<Position>,
     pub own: bool,
+    pub file: Option<Arc<str>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteAction {
@@ -43,14 +44,32 @@ pub struct ReviewRow {
     pub text: String,
     pub position: Option<Position>,
 }
+#[derive(Clone, Debug, Default)]
+pub struct Indicators {
+    pub(crate) owner: String,
+    pub preview: Option<String>,
+    pub total: usize,
+    pub files: Arc<BTreeMap<PathBuf, usize>>,
+}
+
 #[derive(Debug, Default)]
 pub struct Discussion {
+    pub marks: Indicators,
+    pub row_counts: BTreeMap<usize, usize>,
+    pub headers: BTreeMap<usize, (Arc<str>, Arc<str>)>,
     pub rows: Vec<ReviewRow>,
     pub notes: Vec<Note>,
 }
 impl Discussion {
     pub fn jump(&self, note: &Note) -> Option<usize> {
-        let target = note.position.as_ref()?;
+        let Some(target) = note.position.as_ref() else {
+            let path = note.file.as_ref()?;
+            return self
+                .headers
+                .iter()
+                .find(|(_, (_, new))| new == path)
+                .map(|(i, _)| *i);
+        };
         self.rows.iter().position(|row| {
             row.position.as_ref().is_some_and(|p| {
                 p.line == target.line
@@ -59,6 +78,41 @@ impl Discussion {
             })
         })
     }
+    // Build the sparse index once in the worker, never while painting the graph.
+    fn index_notes(&mut self) {
+        self.row_counts.clear();
+        let files = Arc::make_mut(&mut self.marks.files);
+        files.clear();
+        self.marks.total = self.notes.len();
+        let mut lines = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        for n in &self.notes {
+            if let Some(p) = &n.position {
+                *lines
+                    .entry((&*p.new_path, p.removed, p.line))
+                    .or_insert(0usize) += 1;
+                *counts.entry(&*p.new_path).or_insert(0usize) += 1;
+            } else if let Some(path) = &n.file {
+                *counts.entry(&**path).or_insert(0usize) += 1;
+            }
+        }
+        for (&idx, (old, new)) in &self.headers {
+            if let Some(&count) = counts.get(&**new) {
+                self.row_counts.insert(idx, count);
+                for path in [old, new] {
+                    files.insert(PathBuf::from(&**path), count);
+                }
+            }
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            if let Some(p) = &row.position
+                && let Some(&count) = lines.get(&(&*p.new_path, p.removed, p.line))
+            {
+                self.row_counts.insert(i, count);
+            }
+        }
+    }
+
     fn file(&mut self, provider: Provider, file: &Value) -> Result<(), String> {
         let gh = provider == Provider::GitHub;
         let new: Arc<str> = file[if gh { "filename" } else { "new_path" }]
@@ -69,6 +123,8 @@ impl Discussion {
             .as_str()
             .map(Into::into)
             .unwrap_or_else(|| new.clone());
+        self.headers
+            .insert(self.rows.len(), (old.clone(), new.clone()));
         let title = if old == new {
             new.to_string()
         } else {
@@ -189,6 +245,7 @@ impl Discussion {
                     .into(),
                 body: n["body"].as_str().unwrap_or_default().into(),
                 position,
+                file: path.as_str().map(Into::into),
                 own: author["id"].as_u64() == Some(user),
             });
         }
@@ -229,6 +286,7 @@ impl Review {
                 }
             }
         }
+        result.index_notes();
         Ok(result)
     }
     pub(super) fn discussion_command(
@@ -305,10 +363,11 @@ impl Review {
             _ => Err(mismatch()),
         }
     }
-    fn branch_url(&self, branch: &str) -> Result<String, String> {
+    pub(super) fn branch_url(&self, branch: &str) -> Result<String, String> {
         if branch.is_empty()
             || branch.starts_with('-')
             || branch.contains("..")
+            || branch.contains("@{")
             || branch
                 .chars()
                 .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
@@ -332,7 +391,11 @@ impl Review {
             ),
         })
     }
-    pub(super) fn branch_checks(&self, branch: &str) -> Result<ResultView, String> {
+    pub(super) fn branch_checks(
+        &self,
+        branch: &str,
+        target: Option<&crate::worktree::WorktreeTarget>,
+    ) -> Result<ResultView, String> {
         let branch_url = self.branch_url(branch)?;
         let data = self.api("GET", &branch_url, None)?;
         let gh = self.provider == Provider::GitHub;
@@ -352,8 +415,26 @@ impl Review {
                 branch_url.rsplit('/').next().ok_or_else(mismatch)?
             )
         };
-        let (ci, text) = checks(self.provider, oid, &self.api("GET", &url, None)?)?;
+        let (ci, mut text) = match self.workflow_checks(target, oid)? {
+            Some(result) => result,
+            None if !gh => super::ci::pipeline(branch, oid, self.api("GET", &url, None)?)?,
+            None => checks(self.provider, oid, &self.api("GET", &url, None)?)?,
+        };
+        let mut comparisons = Vec::new();
+        if !gh && let Some(target) = target {
+            comparisons =
+                self.compare_remotes(target, branch, oid, |url| self.api("GET", url, None))?;
+            for other in &comparisons {
+                use std::fmt::Write;
+                let _ = write!(
+                    text,
+                    "\n{} · {} · {} · {}\n{}",
+                    other.remote, other.project, other.oid, other.summary, other.text
+                );
+            }
+        }
         Ok(ResultView {
+            comparisons: comparisons.into(),
             branch: Some((branch.to_owned(), oid.to_owned())),
             ci: Some(ci),
             text,
@@ -422,6 +503,27 @@ mod tests {
             p.removed = true;
             p.line = NonZeroU32::new(10).unwrap();
             assert_eq!(view.jump(&deleted), Some(3));
+            view.notes.push(deleted);
+            view.notes.push(n.clone());
+            view.index_notes();
+            assert_eq!(view.row_counts, BTreeMap::from([(0, 3), (3, 1), (4, 2)]));
+            for name in ["old name", "new name"] {
+                assert_eq!(view.marks.files[std::path::Path::new(name)], 3);
+            }
+            let file = Note {
+                position: None,
+                file: Some("new name".into()),
+                ..n.clone()
+            };
+            assert_eq!(view.jump(&file), Some(0));
+            view.notes.push(file);
+            view.index_notes();
+            assert_eq!(view.row_counts, BTreeMap::from([(0, 4), (3, 1), (4, 2)]));
+            view.notes.clear();
+            view.index_notes();
+            assert!(
+                view.row_counts.is_empty() && view.marks.files.is_empty() && view.marks.total == 0
+            );
             let (method, url, _) = review
                 .discussion_command(&d, &NoteAction::Reply(n.clone(), "reply".into()))
                 .unwrap();
