@@ -12,6 +12,48 @@ fn key(w: &Window, cx: &mut App, key: &'static str) {
     });
 }
 
+fn check_text_menus(view: &mut IndexWindow, window: &mut Window, cx: &mut Context<IndexWindow>) {
+    use crate::ui::edit_menu::EditCommand::*;
+    for pane in [0, 2, 1] {
+        view.editors[pane].focus_handle(cx).focus(window, cx);
+        view.open_editor_menu(pane, Default::default(), cx);
+        let menu = view.menu.as_ref().unwrap();
+        assert_eq!(
+            menu.editor_item(SelectAll),
+            Item::Editor(pane, SelectAll, true)
+        );
+        view.execute(menu.editor_item(SelectAll), window, cx);
+        let editor = view.editors[pane].read(cx);
+        assert!(!editor.text().is_empty());
+        assert_eq!(editor.selected_text(), editor.text());
+        view.open_editor_menu(pane, Default::default(), cx);
+        let menu = view.menu.as_ref().unwrap();
+        assert_eq!(menu.editor_item(Copy), Item::Editor(pane, Copy, true));
+        for action in [Cut, Delete] {
+            assert_eq!(
+                menu.editor_item(action),
+                Item::Editor(pane, action, pane == 1)
+            );
+        }
+        if pane != 1 {
+            for action in [Undo, Redo, Paste] {
+                assert_eq!(menu.editor_item(action), Item::Editor(pane, action, false));
+            }
+        }
+    }
+    let before = view.editors[1].read(cx).text().to_owned();
+    for command in [Delete, Undo] {
+        view.open_editor_menu(1, Default::default(), cx);
+        let item = view.menu.as_ref().unwrap().editor_item(command);
+        assert_eq!(item, Item::Editor(1, command, true));
+        view.execute(item, window, cx);
+        if command == Delete {
+            assert!(view.editors[1].read(cx).text().is_empty());
+        }
+    }
+    assert_eq!(view.editors[1].read(cx).text(), before);
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
 fn native_workflow_round_trip() {
@@ -192,21 +234,35 @@ fn native_workflow_round_trip() {
                                 {
                                     let menus = cx.get_menus().unwrap();
                                     let local = &menus[4];
-                                    if caret_step < 6 {
+                                    if caret_step < 10 {
                                         let Some(patch) = v.daily_ui.working_patch_rc() else { return false };
-                                        match caret_step {
-                                            0 | 3 => {
+                                        match caret_step % 5 {
+                                            0 => {
                                                 v.diff_side_by_side = caret_step == 0;
                                                 v.activate_diff_patch(&patch, w, cx);
                                                 cx.notify();
                                             }
-                                            1 | 4 => {
+                                            1 => {
                                                 assert!(patch.is_focused(w));
                                                 key(w, cx, "ctrl-end");
                                                 key(w, cx, "shift-home");
                                             }
-                                            _ => {
+                                            2 => {
                                                 assert_eq!(patch.selected_text().as_deref(), Some("working"));
+                                                key(w, cx, "shift-f10");
+                                            }
+                                            3 => {
+                                                assert!(matches!(v.visible_menu(cx), Some(MenuKind::DiffText { .. })));
+                                                assert_eq!(patch.selected_text().as_deref(), Some("working"));
+                                                super::super::repo_tabs::native_test::click(
+                                                    ("text-command", 6usize), MouseButton::Left, false, w, cx,
+                                                );
+                                            }
+                                            _ => {
+                                                assert!(v.visible_menu(cx).is_none());
+                                                let text = patch.selected_text().unwrap();
+                                                assert!(text.contains("working"));
+                                                assert_eq!(text.contains("base"), !v.diff_side_by_side);
                                                 patch.selection.clear();
                                                 v.working_focus.focus(w, cx);
                                                 v.diff_side_by_side = true;
@@ -616,6 +672,7 @@ fn native_workflow_round_trip() {
                                     cx.defer(move |cx| {
                                         editor
                                             .update(cx, |v, window, cx| {
+                                                check_text_menus(v, window, cx);
                                                 v.execute(Item::Head,window,cx);
                                                 assert_eq!(v.search_pane,0);
                                                 v.find.update(cx, |f, cx| f.set_text("BASE".into(), cx));

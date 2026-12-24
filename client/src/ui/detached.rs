@@ -443,7 +443,6 @@ pub(super) struct Inspector {
     find: Entity<TextField>,
     results: find::Results,
     find_case: bool,
-    popup: Option<(Point<Pixels>, String)>,
     edit: Option<edit::Working>,
     query: Entity<TextField>,
     focus: FocusHandle,
@@ -535,7 +534,6 @@ impl Inspector {
             find,
             results: Default::default(),
             find_case: false,
-            popup: None,
             edit: None,
             query,
             focus,
@@ -1196,16 +1194,47 @@ impl Inspector {
         Some(state)
     }
 
-    fn copy_popup_text(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, text)) = self.popup.take() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+    fn run_diff_command(
+        &self,
+        command: EditCommand,
+        side: Option<history::DiffSelectionSide>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(patch) = &self.patch else { return };
+        match command {
+            EditCommand::Copy => {
+                if let Some(text) = patch.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            EditCommand::SelectAll => {
+                if let Some(side) = side {
+                    patch.select_all_for_side(side);
+                } else {
+                    patch.select_all_diff(self.split);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_editor_menu(&mut self, side: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.set_search_side(side, cx);
+        if let Some(editor) = self.edit.as_ref().and_then(|edit| edit.pane(side)) {
+            self.menu = Some(window_menu::Popup::for_editor(
+                side,
+                position,
+                editor.read(cx),
+                &[Item::TakeLeft, Item::TakeRight, Item::Find, Item::Save],
+                cx,
+            ));
             cx.notify();
         }
     }
 
     fn show_file_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some(state) = self.file_state(cx) {
-            self.popup = None;
             self.menu = Some(window_menu::Popup::for_log_file(position, state));
             cx.notify();
         }
@@ -1271,7 +1300,14 @@ impl Inspector {
     ) {
         self.patch = None;
         self.labels = labels;
-        self.popup = None;
+        if self
+            .menu
+            .as_ref()
+            .and_then(window_menu::Popup::diff_side)
+            .is_some()
+        {
+            self.menu = None;
+        }
         self.patch_loaded(cx);
         self.block = None;
         self.scroll = UniformListScrollHandle::new();
@@ -1691,6 +1727,17 @@ impl MenuHost for Inspector {
         cx: &mut Context<Self>,
     ) {
         match item {
+            Item::Editor(side, command, true) => {
+                if let Some(editor) = self.edit.as_ref().and_then(|edit| edit.pane(side)) {
+                    window_menu::run_editor_command(editor, command, w, cx);
+                }
+            }
+            Item::Diff(side, command, true) => self.run_diff_command(command, Some(side), cx),
+            Item::CopyLine(side, row) => {
+                if let Some(text) = self.patch.as_ref().and_then(|p| p.code_line_at(side, row)) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
             Item::LogStash(action, true) => {
                 if let Some(entry) = menu.as_ref().and_then(|m| m.stash.as_deref()) {
                     self.run_stash_action(entry, action, cx);
@@ -1737,20 +1784,16 @@ impl MenuHost for Inspector {
             Item::FindNext | Item::FindPrevious => self.search(Some(item == Item::FindNext), w, cx),
             Item::TakeLeft => self.take_draft_block(0, w, cx),
             Item::TakeRight => self.take_draft_block(1, w, cx),
-            Item::Copy | Item::SelectAll if self.log.is_some() => {
+            Item::Copy | Item::SelectAll if self.log.is_some() || self.edit.is_none() => {
+                let command = if item == Item::Copy {
+                    EditCommand::Copy
+                } else {
+                    EditCommand::SelectAll
+                };
                 if let Some(field) = self.focused_search(w, cx) {
-                    let command = if item == Item::Copy {
-                        EditCommand::Copy
-                    } else {
-                        EditCommand::SelectAll
-                    };
                     field.update(cx, |field, cx| field.run_edit_command(command, w, cx));
-                } else if let Some(patch) = &self.patch {
-                    if item == Item::SelectAll {
-                        patch.select_all_diff(self.split);
-                    } else if let Some(text) = patch.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
+                } else {
+                    self.run_diff_command(command, None, cx);
                 }
             }
             Item::Undo | Item::Redo | Item::Cut | Item::Paste | Item::SelectAll => {
@@ -1767,8 +1810,8 @@ impl MenuHost for Inspector {
                     .is_some_and(|e| e.focus_handle(cx).is_focused(w))
                 {
                     w.dispatch_action(Box::new(code_editor::Copy), cx);
-                } else if let Some(text) = self.patch.as_ref().and_then(|p| p.selected_text()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                } else {
+                    self.run_diff_command(EditCommand::Copy, None, cx);
                 }
             }
             Item::Previous | Item::Next => {
@@ -1811,11 +1854,8 @@ impl Render for Inspector {
             focus: patch.focus_handle(cx).clone(),
             on_activate: Rc::new(move |patch, w, cx| patch.focus_handle(cx).focus(w, cx)),
             on_context_menu: Rc::new(move |patch, side, row, position, _, cx| {
-                let text = patch
-                    .selected_text()
-                    .or_else(|| row.and_then(|r| patch.code_line_at(side, r)));
                 let _ = weak.update(cx, |v, cx| {
-                    v.popup = text.map(|s| (position, s));
+                    v.menu = Some(window_menu::Popup::for_diff(position, &patch, side, row));
                     cx.notify();
                 });
             }),
@@ -1825,26 +1865,12 @@ impl Render for Inspector {
         let root = div()
             .key_context(if log {
                 "Inspector InspectorLog"
-            } else if self.focus.is_focused(window)
-                && self.patch.is_some()
-                && self.menu.is_none()
-                && self.popup.is_none()
-            {
+            } else if self.focus.is_focused(window) && self.patch.is_some() && self.menu.is_none() {
                 "Inspector DiffList RowLines ContextMenuTarget"
             } else {
                 "Inspector"
             })
             .track_focus(&self.focus)
-            .when(self.popup.is_some(), |root| {
-                root.capture_key_down(cx.listener(|v, event: &gpui::KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "enter"
-                        && event.keystroke.modifiers == Default::default()
-                    {
-                        cx.stop_propagation();
-                        v.copy_popup_text(cx);
-                    }
-                }))
-            })
             .when(!log && self.focus.is_focused(window), |root| {
                 root.when_some(
                     selection.clone().zip(self.patch.clone()),
@@ -1877,7 +1903,7 @@ impl Render for Inspector {
                 }
             }))
             .on_action(cx.listener(|v, _: &Dismiss, w, cx| {
-                if v.menu.take().is_some() || v.popup.take().is_some() {
+                if v.menu.take().is_some() {
                     cx.notify();
                 } else if v.find.focus_handle(cx).is_focused(w)
                     || v.query.focus_handle(cx).is_focused(w)
@@ -1899,10 +1925,15 @@ impl Render for Inspector {
             .on_action(
                 cx.listener(|v, _: &workflow::FindPrevious, w, cx| v.search(Some(false), w, cx)),
             )
+            .on_action(cx.listener(|view, _: &DiffSelectAll, _, cx| {
+                let side = view.menu.take().and_then(|menu| menu.diff_side());
+                view.run_diff_command(EditCommand::SelectAll, side, cx);
+            }))
             .on_action(cx.listener(|view, _: &DiffCopy, _, cx| {
-                if let Some(text) = view.patch.as_ref().and_then(|p| p.selected_text()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if view.menu.take().is_some() {
+                    cx.notify();
                 }
+                view.run_diff_command(EditCommand::Copy, None, cx);
             }));
         let root = window_menu::with_menu(
             panes::track(root, cx),
@@ -2171,26 +2202,6 @@ impl Render for Inspector {
             )
         } else {
             diff
-        })
-        .when_some(self.popup.as_ref(), |root, (point, _)| {
-            root.child(
-                super::overlay::cursor_menu(*point).child(
-                    super::overlay::menu_panel("inspect-copy-popup", px(160.), px(64.))
-                        .on_mouse_down_out(cx.listener(|v, _, _, cx| {
-                            v.popup = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            super::window_menu::shortcut_row(
-                                "inspect-copy",
-                                tr!(COMMON_COPY).into(),
-                                "",
-                                false,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| v.copy_popup_text(cx))),
-                        ),
-                ),
-            )
         })
     }
 }

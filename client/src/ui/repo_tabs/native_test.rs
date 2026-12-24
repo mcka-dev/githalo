@@ -108,7 +108,12 @@ pub(in crate::ui) fn drag_down(
     );
 }
 
-fn click_at(position: gpui::Point<Pixels>, button: MouseButton, w: &Window, cx: &mut App) {
+pub(in crate::ui) fn click_at(
+    position: gpui::Point<Pixels>,
+    button: MouseButton,
+    w: &Window,
+    cx: &mut App,
+) {
     pointer_gesture(
         position,
         button,

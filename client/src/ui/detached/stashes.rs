@@ -251,7 +251,6 @@ impl Inspector {
                 cx.listener(move |v, e: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     v.log_ref_cursor = Some(i);
-                    v.popup = None;
                     v.menu = Some(window_menu::Popup::for_stash(e.position, &menu, |action| {
                         v.stash_action_enabled(&menu, action, cx)
                     }));

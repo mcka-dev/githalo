@@ -1,4 +1,6 @@
 use super::change_menu::{FileAction, FileState};
+use super::edit_menu::{EditCommand, EditMenuHost};
+use super::history::DiffSelectionSide;
 use super::stash::StashMenuAction;
 use super::*;
 use Item::*;
@@ -110,6 +112,9 @@ pub(super) fn shortcut_row(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
+    Editor(usize, EditCommand, bool),
+    Diff(DiffSelectionSide, EditCommand, bool),
+    CopyLine(DiffSelectionSide, usize),
     Save,
     Reload,
     Close,
@@ -183,7 +188,8 @@ impl Item {
             return false;
         }
         match self {
-            LogStash(_, enabled) => enabled,
+            Editor(_, _, enabled) | Diff(_, _, enabled) | LogStash(_, enabled) => enabled,
+            Changed(FileAction::Rule) => false,
             Changed(action) => availability.file.is_some_and(|s| action.enabled(s)),
             LogRef(action, enabled) => {
                 enabled
@@ -244,6 +250,8 @@ impl Item {
 
     fn caption(self) -> (&'static str, &'static str) {
         match self {
+            Editor(_, command, _) | Diff(_, command, _) => command.caption(),
+            CopyLine(..) => (tr!(DIALOG_COPY_LINE), ""),
             Save => (tr!(COMMON_SAVE), "Ctrl+S"),
             Reload => (tr!(WORKFLOW_RELOAD), "F5"),
             Close => (tr!(COMMON_CLOSE), "Ctrl+W"),
@@ -364,6 +372,15 @@ pub(super) struct Popup {
 }
 
 impl Popup {
+    #[cfg(all(test, windows))]
+    pub(super) fn editor_item(&self, command: EditCommand) -> Item {
+        *self
+            .items
+            .iter()
+            .find(|item| matches!(item, Editor(_, c, _) if *c == command))
+            .unwrap()
+    }
+
     #[cfg(test)]
     pub(super) fn assert_branch_actions(
         &self,
@@ -409,12 +426,22 @@ impl Popup {
         }
     }
 
-    pub(super) fn for_editor(pane: usize, position: Point<Pixels>) -> Self {
-        let items: &'static [Item] = match pane {
-            0 => &[TakeHead, Copy, SelectAll, Find, Lines],
-            2 => &[TakeWorking, Copy, SelectAll, Find, Lines],
-            _ => &[Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Save],
-        };
+    fn for_text(
+        position: Point<Pixels>,
+        command_item: impl Fn(EditCommand) -> Item,
+        extra: &[Item],
+    ) -> Self {
+        let mut items = Vec::with_capacity(EditCommand::ALL.len() + 3 + extra.len());
+        for command in EditCommand::ALL {
+            if command.starts_group() {
+                items.push(Changed(FileAction::Rule));
+            }
+            items.push(command_item(command));
+        }
+        if !extra.is_empty() {
+            items.push(Changed(FileAction::Rule));
+            items.extend_from_slice(extra);
+        }
         Self {
             scroll: Default::default(),
             section: None,
@@ -427,19 +454,52 @@ impl Popup {
         }
     }
 
-    pub(super) fn for_compare_editor(position: Point<Pixels>) -> Self {
-        Self {
-            scroll: Default::default(),
-            section: None,
+    pub(super) fn for_editor(
+        pane: usize,
+        position: Point<Pixels>,
+        editor: &code_editor::CodeEditor,
+        extra: &[Item],
+        cx: &App,
+    ) -> Self {
+        let mut menu = Self::for_text(
             position,
-            items: Rc::new([
-                TakeLeft, TakeRight, Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Save,
-            ]),
-            hidden: None,
-            stash: None,
-            commit: None,
-            selected: None,
+            |command| {
+                let enabled = if command == EditCommand::Paste {
+                    editor.can_paste(cx)
+                } else {
+                    editor.edit_command_enabled(command)
+                };
+                Editor(pane, command, enabled)
+            },
+            extra,
+        );
+        menu.step(true, Availability::default());
+        menu
+    }
+
+    pub(super) fn diff_side(&self) -> Option<DiffSelectionSide> {
+        match self.items.first()? {
+            Diff(side, ..) => Some(*side),
+            _ => None,
         }
+    }
+
+    pub(super) fn for_diff(
+        position: Point<Pixels>,
+        patch: &history::ParsedPatch,
+        side: DiffSelectionSide,
+        row: Option<usize>,
+    ) -> Self {
+        let selected = patch.selection.has_selection();
+        let has_text = patch.has_code(side);
+        let line = row.map(|row| CopyLine(side, row));
+        let mut popup = Self::for_text(
+            position,
+            |command| Diff(side, command, command.read_only_enabled(selected, has_text)),
+            line.as_slice(),
+        );
+        popup.step(true, Availability::default());
+        popup
     }
 
     pub(super) fn for_log_commit(
@@ -702,6 +762,21 @@ fn file_bindings() -> Vec<KeyBinding> {
     keys
 }
 
+pub(super) fn run_editor_command(
+    editor: &Entity<code_editor::CodeEditor>,
+    command: EditCommand,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if editor.focus_handle(cx).is_focused(window) {
+        editor.update(cx, |editor, cx| {
+            if editor.edit_command_enabled(command) {
+                editor.run_edit_command(command, window, cx);
+            }
+        });
+    }
+}
+
 pub(super) trait MenuHost: Sized + 'static {
     fn active_menu(&mut self) -> &mut Option<Popup>;
     fn run_item(&mut self, item: Item, menu: Option<Popup>, w: &mut Window, cx: &mut Context<Self>);
@@ -894,30 +969,22 @@ pub(super) fn with_menu<T: MenuHost>(
     let Some(popup) = active else {
         return root;
     };
-    let root = root.capture_key_down(cx.listener(move |v, event: &gpui::KeyDownEvent, w, cx| {
+    // Bound actions run before raw keys. Keep navigation in the menu even over a diff or editor.
+    let navigate = move |v: &mut T, key: &str, w: &mut Window, cx: &mut Context<T>| {
         let Some(menu) = v.active_menu().as_mut() else {
             return;
         };
-        match event.keystroke.key.as_str() {
-            "up" | "down" => menu.step(event.keystroke.key == "down", availability),
+        match key {
+            "up" | "down" => menu.step(key == "down", availability),
             "right" | "left" => {
                 if let Some(current) = menu.section {
                     let count = sections.len();
-                    let delta = if event.keystroke.key == "right" {
-                        1
-                    } else {
-                        count - 1
-                    };
+                    let delta = if key == "right" { 1 } else { count - 1 };
                     *menu = Popup::for_section(kind, (current + delta) % count);
                 }
             }
             "escape" => *v.active_menu() = None,
-            key if key == "enter"
-                || (menu.hidden.is_some()
-                    && ((key == "menu" && event.keystroke.modifiers == Default::default())
-                        || (key == "f10"
-                            && event.keystroke.modifiers == gpui::Modifiers::shift()))) =>
-            {
+            "enter" => {
                 if let Some(i) = menu.selected {
                     let item = menu.items[i];
                     if item.enabled(availability) {
@@ -929,7 +996,35 @@ pub(super) fn with_menu<T: MenuHost>(
         }
         cx.stop_propagation();
         cx.notify();
-    }));
+    };
+    let hidden = popup.hidden.is_some();
+    let root = root
+        .capture_action(
+            cx.listener(move |v, action: &list_keys::Move, w, cx| match action {
+                list_keys::Move::Up => navigate(v, "up", w, cx),
+                list_keys::Move::Down => navigate(v, "down", w, cx),
+                _ => {}
+            }),
+        )
+        .capture_action(cx.listener(move |v, _: &code_editor::Up, w, cx| navigate(v, "up", w, cx)))
+        .capture_action(
+            cx.listener(move |v, _: &code_editor::Down, w, cx| navigate(v, "down", w, cx)),
+        )
+        .capture_action(
+            cx.listener(move |v, _: &code_editor::Newline, w, cx| navigate(v, "enter", w, cx)),
+        )
+        .capture_key_down(cx.listener(move |v, event: &gpui::KeyDownEvent, w, cx| {
+            let key = &event.keystroke;
+            if hidden
+                && ((key.key == "menu" && key.modifiers == Default::default())
+                    || (key.key == "f10" && key.modifiers == gpui::Modifiers::shift()))
+            {
+                navigate(v, "enter", w, cx);
+            } else {
+                navigate(v, &key.key, w, cx);
+            }
+        }));
+
     let (placement, width, top) = if let Some(section) = popup.section {
         let Some(button) = bounds.borrow().get(section).copied() else {
             return root;
@@ -1545,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_skips_disabled_save_and_outer_panes_never_offer_writes() {
+    fn keyboard_skips_disabled_save() {
         let mut file = Popup::for_section(WindowKind::Compare, 0);
         file.step(true, Availability::default());
         assert_eq!(file.selected, Some(2));
@@ -1567,17 +1662,53 @@ mod tests {
             },
         );
         assert_eq!(file.selected, Some(0));
-        for pane in [0, 2] {
-            let menu = Popup::for_editor(pane, Default::default());
-            assert!(
-                !menu
-                    .items
-                    .iter()
-                    .any(|i| matches!(i, Cut | Paste | Save | Undo | Redo))
-            );
-            assert!(menu.items.contains(&Copy));
-        }
     }
+
+    #[test]
+    fn diff_menu_has_standard_commands_and_skips_disabled_entries() {
+        use DiffSelectionSide::*;
+        let patch = history::ParsedPatch::for_path("@@ -1 +1 @@\n-старое\n+новое\n", None);
+        for side in [SplitLeft, SplitRight, Unified] {
+            patch.selection.clear();
+            let popup = Popup::for_diff(Default::default(), &patch, side, None);
+            assert_eq!(popup.selected, Some(8));
+            let rule = Changed(FileAction::Rule);
+            assert_eq!(
+                &*popup.items,
+                &[
+                    Diff(side, EditCommand::Undo, false),
+                    Diff(side, EditCommand::Redo, false),
+                    rule,
+                    Diff(side, EditCommand::Cut, false),
+                    Diff(side, EditCommand::Copy, false),
+                    Diff(side, EditCommand::Paste, false),
+                    Diff(side, EditCommand::Delete, false),
+                    rule,
+                    Diff(side, EditCommand::SelectAll, true),
+                ]
+            );
+            assert!(patch.select_all_for_side(side));
+            let mut menu = Popup::for_diff(Default::default(), &patch, side, Some(1));
+            assert_eq!(menu.selected, Some(4));
+            assert_eq!(menu.items[4], Diff(side, EditCommand::Copy, true));
+            assert_eq!(menu.items[4].caption(), EditCommand::Copy.caption());
+            for (forward, expected) in [(true, 8), (true, 10), (true, 4), (false, 10)] {
+                menu.step(forward, Availability::default());
+                assert_eq!(menu.selected, Some(expected));
+            }
+            assert_eq!(menu.items[10], CopyLine(side, 1));
+        }
+        let added = history::ParsedPatch::for_path("@@ -0,0 +1 @@\n+новое\n", None);
+        let empty = Popup::for_diff(Default::default(), &added, SplitLeft, None);
+        assert_eq!(empty.selected, None);
+        assert!(
+            empty
+                .items
+                .iter()
+                .all(|i| !i.enabled(Availability::default()))
+        );
+    }
+
     #[test]
     fn log_menu_uses_the_selected_commit_and_file_without_editor_commands() {
         let sections = sections(WindowKind::LogGraph);

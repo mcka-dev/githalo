@@ -374,6 +374,23 @@ impl IndexWindow {
         .detach();
     }
 
+    fn open_editor_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.set_search_pane(index, cx);
+        let extra: &[Item] = match index {
+            0 => &[Item::TakeHead, Item::Find, Item::Lines],
+            2 => &[Item::TakeWorking, Item::Find, Item::Lines],
+            _ => &[Item::Find, Item::Save],
+        };
+        self.menu = Some(window_menu::Popup::for_editor(
+            index,
+            position,
+            self.editors[index].read(cx),
+            extra,
+            cx,
+        ));
+        cx.notify();
+    }
+
     fn pane(&self, index: usize, title: &'static str, cx: &mut Context<Self>) -> Div {
         div()
             .on_mouse_down(
@@ -386,19 +403,15 @@ impl IndexWindow {
                     && editor.focus_handle(cx).is_focused(w)
                     && let Some(anchor) = editor.read(cx).caret_menu_anchor()
                 {
-                    v.set_search_pane(index, cx);
-                    v.menu = Some(window_menu::Popup::for_editor(index, anchor));
-                    cx.notify();
+                    v.open_editor_menu(index, anchor, cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, event: &gpui::MouseDownEvent, w, cx| {
                     v.editors[index].focus_handle(cx).focus(w, cx);
-                    v.set_search_pane(index, cx);
-                    v.menu = Some(window_menu::Popup::for_editor(index, event.position));
+                    v.open_editor_menu(index, event.position, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }),
             )
             .flex()
@@ -449,6 +462,9 @@ impl MenuHost for IndexWindow {
             .position(|editor| editor.focus_handle(cx).is_focused(w))
             .unwrap_or(self.search_pane);
         match item {
+            Item::Editor(pane, command, true) => {
+                window_menu::run_editor_command(&self.editors[pane], command, w, cx);
+            }
             Item::Save => self.save(cx),
             Item::Reload => self.reload(cx),
             Item::Previous | Item::Next => {

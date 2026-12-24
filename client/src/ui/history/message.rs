@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{DiffCopy, DiffSelectAll};
+use crate::ui::{DiffCopy, DiffSelectAll, edit_menu::EditCommand, workflow::FilePopup};
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -34,7 +34,7 @@ impl Selection {
 
 // Keep the two font sizes, but address both layouts as one Git message.
 #[derive(Clone)]
-struct Layout {
+pub(in crate::ui) struct Layout {
     subject: TextLayout,
     body: Option<TextLayout>,
 }
@@ -79,6 +79,50 @@ impl Layout {
 }
 
 impl DesktopView {
+    fn run_message_command(
+        &mut self,
+        layout: &Layout,
+        command: EditCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let details = &mut self.history_details;
+        match command {
+            EditCommand::SelectAll => {
+                details.body_expanded = true;
+                details.message_selection = Selection {
+                    anchor: 0,
+                    head: usize::MAX,
+                    dragging: false,
+                };
+                cx.notify();
+            }
+            EditCommand::Copy => {
+                let range = details.message_selection.range();
+                if !range.is_empty() {
+                    let text = layout.selected_text(range);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::ui) fn message_menu_items(
+        &self,
+        layout: &Layout,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let layout = layout.clone();
+        Self::read_only_text_items(
+            !self.history_details.message_selection.range().is_empty(),
+            layout.len() > 0,
+            cx,
+            move |view, command, cx| view.run_message_command(&layout, command, cx),
+        )
+    }
+
     pub(super) fn commit_message(
         &self,
         commit: &Commit,
@@ -189,8 +233,33 @@ impl DesktopView {
                 }
             }
         };
+        let pointer = layout.clone();
+        let keyboard = layout.clone();
+        let select = layout.clone();
         message
+            .key_context("CommitMessage ContextMenuTarget")
             .track_focus(&self.commit_message_focus)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.commit_message_focus.focus(window, cx);
+                    view.open_menu(
+                        MenuKind::CommitMessage(pointer.clone()),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(cx.listener(move |view, _: &FilePopup, window, cx| {
+                view.open_menu(
+                    MenuKind::CommitMessage(keyboard.clone()),
+                    keyboard.subject.bounds().bottom_left(),
+                    window,
+                    cx,
+                );
+            }))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
@@ -227,30 +296,20 @@ impl DesktopView {
             .on_mouse_up(MouseButton::Left, cx.listener(release.clone()))
             .on_mouse_up_out(MouseButton::Left, cx.listener(release))
             .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                if matches!(view.visible_menu(cx), Some(MenuKind::CommitMessage(_))) {
+                    return;
+                }
                 let selection = &mut view.history_details.message_selection;
                 if !selection.range().is_empty() || selection.dragging {
                     *selection = Selection::default();
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|view, _: &DiffSelectAll, _, cx| {
-                let details = &mut view.history_details;
-                details.body_expanded = true;
-                details.message_selection = Selection {
-                    anchor: 0,
-                    head: usize::MAX,
-                    dragging: false,
-                };
-                cx.notify();
+            .on_action(cx.listener(move |view, _: &DiffSelectAll, _, cx| {
+                view.run_message_command(&select, EditCommand::SelectAll, cx);
             }))
             .on_action(cx.listener(move |view, _: &DiffCopy, _, cx| {
-                let range = view.history_details.message_selection.range();
-                if !range.is_empty() {
-                    let text = layout.selected_text(range);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                }
+                view.run_message_command(&layout, EditCommand::Copy, cx);
             }))
     }
 }

@@ -51,6 +51,7 @@ pub(super) mod caret;
 mod compact;
 mod list;
 mod message;
+pub(super) use message::Layout as MessageLayout;
 mod preview;
 pub(super) use list::{LogHost, preserve_top};
 
@@ -6096,6 +6097,16 @@ struct DiffSelectionState {
 pub(super) struct DiffSelection(Rc<RefCell<DiffSelectionState>>);
 
 impl DiffSelection {
+    #[cfg(all(test, windows))]
+    pub(super) fn text_row_center(&self, side: DiffSelectionSide) -> Option<Point<Pixels>> {
+        self.0
+            .borrow()
+            .visible_rows
+            .iter()
+            .find(|row| row.side == side)
+            .map(|row| row.pane_bounds.center())
+    }
+
     fn begin_paint_frame(&self, list_bounds: Bounds<Pixels>) {
         let mut s = self.0.borrow_mut();
         s.list_bounds = Some(list_bounds);
@@ -6937,6 +6948,23 @@ impl ParsedPatch {
             out.push_str(&text[from..to]);
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    pub(super) fn has_code(&self, side: DiffSelectionSide) -> bool {
+        use DiffSelectionSide::*;
+        match side {
+            Unified => self
+                .lines
+                .iter()
+                .any(|line| line.selectable_text().is_some()),
+            SplitLeft | SplitRight => self.split_rows.iter().any(|pair| {
+                let SplitDiffRow::Pair { left, right } = pair else {
+                    return false;
+                };
+                let cell = if side == SplitLeft { left } else { right };
+                cell.kind != SplitCellKind::Empty
+            }),
+        }
     }
 
     pub(super) fn select_all_diff(&self, split: bool) -> bool {

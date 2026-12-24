@@ -625,10 +625,20 @@ fn native_graph_page_keys() {
                                             );
                                             key(w, cx, "home");
                                         }
-                                        _ => assert_eq!(
-                                            (log.selected, log.selection.len()),
-                                            (Some(0), 1)
-                                        ),
+                                        18 => {
+                                            assert_eq!(
+                                                (log.selected, log.selection.len()),
+                                                (Some(0), 1)
+                                            );
+                                            v.split = true;
+                                            v.patch =
+                                                Some(Rc::new(history::ParsedPatch::for_path(
+                                                    "@@ -1 +1 @@\n-old value\n+new value\n",
+                                                    None,
+                                                )));
+                                            cx.notify();
+                                        }
+                                        _ => return check_diff_menu(step, v, w, cx),
                                     }
                                     true
                                 })
@@ -639,17 +649,70 @@ fn native_graph_page_keys() {
                         eprintln!("Passed phase {step}");
                         step += 1;
                     }
-                    if step == 19 {
+                    if step == 29 {
                         break;
                     }
                 }
-                eprintln!("Graph navigation completed {step}/19");
-                finished.store(step == 19, Ordering::Relaxed);
+                eprintln!("Graph navigation and diff menus completed {step}/29");
+                finished.store(step == 29, Ordering::Relaxed);
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
     assert!(done.load(Ordering::Relaxed));
+}
+
+fn check_diff_menu(step: usize, view: &Inspector, w: &Window, cx: &mut App) -> bool {
+    use crate::ui::repo_tabs::native_test::{click, click_at};
+    use history::{DiffSelectionSide::*, DiffTextPos};
+    let patch = view.patch.as_ref().unwrap();
+    match step {
+        19 => {
+            let Some(point) = patch.selection.text_row_center(SplitRight) else {
+                return false;
+            };
+            let row = patch.visible_split_rows[0];
+            patch.selection.set_range(
+                SplitRight,
+                DiffTextPos { row, byte: 0 },
+                DiffTextPos { row, byte: 3 },
+            );
+            click_at(point, MouseButton::Right, w, cx);
+        }
+        20 => {
+            assert_eq!(patch.selected_text().as_deref(), Some("new"));
+            assert!(view.menu.is_some());
+            key(w, cx, "down");
+        }
+        21 => key(w, cx, "enter"),
+        22 => {
+            assert!(view.menu.is_none());
+            assert_eq!(patch.selected_text().as_deref(), Some("new value"));
+            key(w, cx, "shift-f10");
+        }
+        23 => {
+            assert!(view.menu.is_some());
+            key(w, cx, "escape");
+        }
+        24 => {
+            assert!(view.menu.is_none());
+            let point = patch.selection.text_row_center(SplitLeft).unwrap();
+            click_at(point, MouseButton::Right, w, cx);
+        }
+        25 => click(("window-command", 8usize), MouseButton::Left, false, w, cx),
+        26 => {
+            assert!(view.menu.is_none());
+            assert_eq!(patch.selected_text().as_deref(), Some("old value"));
+            let point = patch.selection.text_row_center(SplitRight).unwrap();
+            click_at(point, MouseButton::Right, w, cx);
+        }
+        27 => key(w, cx, "ctrl-a"),
+        _ => {
+            assert!(view.menu.is_none());
+            assert_eq!(patch.selected_text().as_deref(), Some("new value"));
+        }
+    }
+    true
 }
 
 #[test]

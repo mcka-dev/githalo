@@ -343,11 +343,7 @@ impl EditMenuHost for MarkdownPreview {
     }
 
     fn edit_command_enabled(&self, command: EditCommand) -> bool {
-        match command {
-            EditCommand::Copy => !self.selection.is_empty(),
-            EditCommand::SelectAll => !self.doc.blocks.is_empty(),
-            _ => false,
-        }
+        command.read_only_enabled(!self.selection.is_empty(), !self.doc.blocks.is_empty())
     }
 
     fn run_edit_command(&mut self, command: EditCommand, _: &mut Window, cx: &mut Context<Self>) {

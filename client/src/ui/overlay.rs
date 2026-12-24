@@ -41,6 +41,7 @@ use super::cherry_pick::{
 };
 use super::components::*;
 use super::daily::WorkingChangeMenuTarget;
+use super::edit_menu::EditCommand;
 use super::file_viewer::{
     DeleteProjectEntryDialog, GutterHunkPreviewDialog, ProjectEntryForm, ProjectEntryMenuTarget,
 };
@@ -86,6 +87,7 @@ pub(super) enum MenuKind {
     CommitDiffOptions(super::history::CommitTools),
     StashActions(Box<githalo::stash::StashEntry>),
     ShelfActions,
+    CommitMessage(super::history::MessageLayout),
     DiffText {
         patch: Rc<ParsedPatch>,
         side: DiffSelectionSide,
@@ -874,7 +876,6 @@ fn path_prompt_launch_mode(
 }
 
 impl DesktopView {
-    #[cfg(all(test, windows))]
     pub(super) fn visible_menu<'a>(&'a self, cx: &'a gpui::App) -> Option<&'a MenuKind> {
         if self.popup_menu_visible {
             let popup = self.popup_menu?.read(cx).ok()?;
@@ -2289,6 +2290,7 @@ impl DesktopView {
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions(expected) => self.stash_operation_items(expected, cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),
+            MenuKind::CommitMessage(layout) => self.message_menu_items(layout, cx),
             MenuKind::DiffText {
                 patch,
                 side,
@@ -4004,6 +4006,51 @@ pub(super) fn menu_rule() -> AnyElement {
 }
 
 impl DesktopView {
+    pub(super) fn read_only_text_items(
+        selected: bool,
+        has_text: bool,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, EditCommand, &mut Context<Self>) + 'static,
+    ) -> Vec<AnyElement> {
+        let run = Rc::new(run);
+        let mut items = Vec::with_capacity(14);
+        for (index, command) in EditCommand::ALL.into_iter().enumerate() {
+            if command.starts_group() {
+                items.push(menu_rule());
+            }
+            let (label, hint) = command.caption();
+            let id = ("text-command", index);
+            if !command.read_only_enabled(selected, has_text) {
+                items.push(super::commands::disabled_item(
+                    id,
+                    label.into(),
+                    hint,
+                    false,
+                ));
+                continue;
+            }
+            let run = run.clone();
+            let action = Rc::new(
+                move |view: &mut Self,
+                      _: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+                    run(view, command, cx);
+                    view.close_overlay(window, cx);
+                },
+            );
+            items.push(
+                super::window_menu::shortcut_row(id, label.into(), hint, false)
+                    .on_click(cx.listener(move |view, event, window, cx| {
+                        cx.stop_propagation();
+                        view.run_menu_action(event, window, cx, action.clone());
+                    }))
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
     fn diff_text_menu_items(
         &self,
         patch: &Rc<ParsedPatch>,
@@ -4011,114 +4058,75 @@ impl DesktopView {
         clicked_row: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut items = Vec::new();
-        let has_sel = patch.selection.has_selection();
-        let copy_key = format!("{}C", primary_key!());
-        let select_all_key = format!("{}A", primary_key!());
-
-        if has_sel {
-            let p = patch.clone();
-            items.push(menu_item(
-                "diff-copy-selection",
-                format!("{} ({copy_key})", tr!(COMMON_COPY)),
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    if let Some(text) = p.selected_text() {
+        use DiffSelectionSide::*;
+        let selected = patch.selection.has_selection();
+        let target = patch.clone();
+        let mut items = Self::read_only_text_items(
+            selected,
+            patch.has_code(side),
+            cx,
+            move |view, command, cx| match command {
+                EditCommand::Copy => {
+                    if let Some(text) = target.selected_text() {
                         view.copy_diff_text_to_clipboard(text, cx);
                     }
-                    view.close_overlay(window, cx);
-                },
-            ));
+                }
+                EditCommand::SelectAll => {
+                    target.select_all_for_side(side);
+                }
+                _ => {}
+            },
+        );
+        let other = match side {
+            SplitLeft => Some((SplitRight, tr!(DIALOG_SELECT_ALL_RIGHT))),
+            SplitRight => Some((SplitLeft, tr!(DIALOG_SELECT_ALL_LEFT))),
+            Unified => None,
         }
-
-        if let Some(line_code) = clicked_row.and_then(|r| patch.code_line_at(side, r)) {
+        .filter(|(other, _)| patch.has_code(*other));
+        if clicked_row.is_some() || other.is_some() || selected {
+            items.push(menu_rule());
+        }
+        if let Some(row) = clicked_row {
+            let patch = patch.clone();
             items.push(menu_item(
                 "diff-copy-line",
                 tr!(DIALOG_COPY_LINE),
                 None,
                 cx,
                 move |view, _, window, cx| {
-                    view.copy_diff_text_to_clipboard(line_code.clone(), cx);
+                    if let Some(text) = patch.code_line_at(side, row) {
+                        view.copy_diff_text_to_clipboard(text, cx);
+                    }
                     view.close_overlay(window, cx);
                 },
             ));
         }
-
-        if !items.is_empty() {
-            items.push(menu_rule());
+        if let Some((other, label)) = other {
+            let patch = patch.clone();
+            items.push(menu_item(
+                "diff-select-other",
+                label,
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    patch.select_all_for_side(other);
+                    view.close_overlay(window, cx);
+                },
+            ));
         }
-
-        match side {
-            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
-                let p_left = patch.clone();
-                let left_label = if side == DiffSelectionSide::SplitLeft {
-                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_LEFT))
-                } else {
-                    tr!(DIALOG_SELECT_ALL_LEFT).to_owned()
-                };
-                items.push(menu_item(
-                    "diff-select-all-left",
-                    left_label,
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        p_left.select_all_for_side(DiffSelectionSide::SplitLeft);
-                        view.close_overlay(window, cx);
-                        cx.notify();
-                    },
-                ));
-
-                let p_right = patch.clone();
-                let right_label = if side == DiffSelectionSide::SplitRight {
-                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_RIGHT))
-                } else {
-                    tr!(DIALOG_SELECT_ALL_RIGHT).to_owned()
-                };
-                items.push(menu_item(
-                    "diff-select-all-right",
-                    right_label,
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        p_right.select_all_for_side(DiffSelectionSide::SplitRight);
-                        view.close_overlay(window, cx);
-                        cx.notify();
-                    },
-                ));
-            }
-            DiffSelectionSide::Unified => {
-                let p_all = patch.clone();
-                items.push(menu_item(
-                    "diff-select-all-unified",
-                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_CODE)),
-                    None,
-                    cx,
-                    move |view, _, window, cx| {
-                        p_all.select_all_for_side(DiffSelectionSide::Unified);
-                        view.close_overlay(window, cx);
-                        cx.notify();
-                    },
-                ));
-            }
-        }
-
-        if has_sel {
-            let p_clear = patch.clone();
-            items.push(menu_rule());
+        if selected {
+            let patch = patch.clone();
             items.push(menu_item(
                 "diff-clear-selection",
                 tr!(DIALOG_CLEAR_SELECTION),
                 None,
                 cx,
                 move |view, _, window, cx| {
-                    p_clear.selection.clear();
+                    patch.selection.clear();
                     view.close_overlay(window, cx);
-                    cx.notify();
                 },
             ));
         }
-
         items
     }
 }

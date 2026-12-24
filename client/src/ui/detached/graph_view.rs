@@ -365,7 +365,6 @@ impl history::LogHost for Inspector {
         if log.selection.len() != 1 || !log.selection.contains(&event.source) {
             self.select_commit(event.source, cx);
         }
-        self.popup = None;
         self.menu = Some(window_menu::Popup::for_hidden_refs(event.position, hidden));
         cx.notify();
     }
@@ -763,7 +762,6 @@ impl Inspector {
         let Some(menu) = log.commit_popup(position, reference, self.graph_state(cx), view) else {
             return;
         };
-        self.popup = None;
         self.menu = Some(menu);
         cx.notify();
     }

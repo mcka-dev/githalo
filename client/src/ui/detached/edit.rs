@@ -353,21 +353,17 @@ impl Inspector {
                         && editor.focus_handle(cx).is_focused(w)
                         && let Some(anchor) = editor.read(cx).caret_menu_anchor()
                     {
-                        view.set_search_side(side, cx);
-                        view.menu = Some(window_menu::Popup::for_compare_editor(anchor));
-                        cx.notify();
+                        view.open_editor_menu(side, anchor, cx);
                     }
                 }))
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, w, cx| {
-                        view.set_search_side(side, cx);
                         if let Some(editor) = view.edit.as_ref().and_then(|edit| edit.pane(side)) {
                             editor.focus_handle(cx).focus(w, cx);
+                            view.open_editor_menu(side, event.position, cx);
+                            cx.stop_propagation();
                         }
-                        view.menu = Some(window_menu::Popup::for_compare_editor(event.position));
-                        cx.stop_propagation();
-                        cx.notify();
                     }),
                 )
                 .child(

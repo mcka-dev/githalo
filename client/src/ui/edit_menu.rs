@@ -93,7 +93,7 @@ fn insert_shortcuts_follow_the_focused_editor() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EditCommand {
     Undo,
     Redo,
@@ -105,7 +105,7 @@ pub(super) enum EditCommand {
 }
 
 impl EditCommand {
-    const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Undo,
         Self::Redo,
         Self::Cut,
@@ -115,7 +115,19 @@ impl EditCommand {
         Self::SelectAll,
     ];
 
-    fn caption(self) -> (&'static str, &'static str) {
+    pub(super) fn starts_group(self) -> bool {
+        matches!(self, Self::Cut | Self::SelectAll)
+    }
+
+    pub(super) fn read_only_enabled(self, selected: bool, has_text: bool) -> bool {
+        match self {
+            Self::Copy => selected,
+            Self::SelectAll => has_text,
+            _ => false,
+        }
+    }
+
+    pub(super) fn caption(self) -> (&'static str, &'static str) {
         let mac = cfg!(target_os = "macos");
         match self {
             Self::Undo => (tr!(MENU_UNDO), if mac { "Cmd+Z" } else { "Ctrl+Z" }),
@@ -148,17 +160,21 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
         cx: &mut Context<Self>,
     );
 
+    fn can_paste(&self, cx: &App) -> bool {
+        self.edit_command_enabled(EditCommand::Paste)
+            && cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| !text.is_empty())
+    }
+
     fn open_edit_menu(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let can_paste = self.edit_command_enabled(EditCommand::Paste)
-            && cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some_and(|text| !text.is_empty());
+        let can_paste = self.can_paste(cx);
         let focus = self.focus_handle(cx);
         *self.edit_menu_slot() = Some(EditMenu {
             position,
@@ -265,7 +281,7 @@ pub(super) trait EditMenuHost: Focusable + Sized + 'static {
         .cursor(CursorStyle::Arrow)
         .on_mouse_down_out(cx.listener(|field, _, _, cx| field.close_edit_menu(cx)));
         for (index, command) in EditCommand::ALL.into_iter().enumerate() {
-            if matches!(command, EditCommand::Cut | EditCommand::SelectAll) {
+            if command.starts_group() {
                 panel = panel.child(menu_rule());
             }
             let (label, shortcut) = command.caption();
