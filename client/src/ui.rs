@@ -4051,9 +4051,11 @@ impl DesktopView {
         });
         let pct = active.percent;
 
+        let banner = div().id("operation-progress-banner");
+        #[cfg(all(test, windows))]
+        let banner = repo_tabs::native_test::track(banner);
         Some(
-            div()
-                .id("operation-progress-banner")
+            banner
                 .h(rems(1.75))
                 .flex_shrink_0()
                 .px(px(12.))
@@ -4186,7 +4188,7 @@ impl DesktopView {
         )
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn status_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let state = &self.workspace.daily;
         let active_write = self.visible_write();
         let running = active_write.is_some();
@@ -4214,7 +4216,10 @@ impl DesktopView {
                 .map(|message| (message, theme().warning, true, false))
         };
 
-        let bar = div()
+        let bar = div().id("status-bar");
+        #[cfg(all(test, windows))]
+        let bar = repo_tabs::native_test::track(bar);
+        let bar = bar
             .h(rems(1.625))
             .flex_shrink_0()
             .px(px(12.))
@@ -4578,7 +4583,6 @@ impl Render for DesktopView {
                         self.titlebar(cx)
                     })
                 })
-                .children(self.operation_progress_banner())
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()
                 } else {
@@ -4602,6 +4606,7 @@ impl Render for DesktopView {
                     )
                     .into_any_element()
                 })
+                .children(self.operation_progress_banner())
                 .child(self.status_bar(cx))
         };
         #[cfg(target_os = "linux")]

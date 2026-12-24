@@ -301,6 +301,8 @@ fn native_changed_files_folder_highlights() {
 #[test]
 #[ignore = "requires an interactive Windows desktop, run alone with --test-threads=1"]
 fn native_batch_stage_progress() {
+    use crate::ui::repo_tabs::native_test::take_bounds;
+
     let (_repo, target) = init_test_repo();
     const COUNT: usize = 1_280;
     for i in 0..COUNT {
@@ -322,12 +324,20 @@ fn native_batch_stage_progress() {
             })
             .unwrap();
         let mut saw_progress = false;
+        let mut saw_banner_above_status = false;
         for _ in 0..1500 {
             cx.background_executor()
                 .timer(Duration::from_millis(20))
                 .await;
             let ready = handle
-                .update(cx, |v, _, _| {
+                .update(cx, |v, window, _| {
+                    if let Some(banner) = take_bounds("operation-progress-banner") {
+                        let status = take_bounds("status-bar").expect("status bar bounds");
+                        assert!((banner.bottom() - status.top()).abs() <= px(1.));
+                        assert!((status.bottom() - window.viewport_size().height).abs() <= px(1.));
+                        assert!((banner.size.width - status.size.width).abs() <= px(1.));
+                        saw_banner_above_status = true;
+                    }
                     if let Some(active) = v.visible_write() {
                         if active.percent.is_some() {
                             assert!(v.operation_progress_banner().is_some());
@@ -347,6 +357,7 @@ fn native_batch_stage_progress() {
                 .unwrap();
             if ready {
                 assert!(saw_progress);
+                assert!(saw_banner_above_status);
                 return;
             }
         }
