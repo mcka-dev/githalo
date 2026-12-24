@@ -132,6 +132,7 @@ pub(super) enum Item {
     LogBranch,
     LogTag,
     LogReset,
+    LogAuthor,
     LogRebase,
     LogCompare,
     LogSelectBase,
@@ -171,6 +172,7 @@ impl Item {
                     | LogPick
                     | LogRevert
                     | LogReset
+                    | LogAuthor
                     | LogRebase
                     | LogUndo
                     | LogBranch
@@ -202,6 +204,11 @@ impl Item {
                 availability.graph.pick
                     && availability.graph.count > 0
                     && !availability.graph.batch_merge
+            }
+            LogAuthor => {
+                availability.graph.pick
+                    && availability.graph.count == 1
+                    && availability.graph.edit_author
             }
             LogReset | LogRebase => availability.graph.pick && availability.graph.count == 1,
             LogUndo => availability.graph.pick && availability.graph.undo,
@@ -262,6 +269,7 @@ impl Item {
                 tr!(CHERRY_PICK_DIALOG_RESET_CURRENT_BRANCH_HERE_ACTION),
                 commands::Command::ResetCommit.hint(true),
             ),
+            LogAuthor => (tr!(TOOLS_EDIT_AUTHOR), ""),
             LogRebase => (tr!(CHERRY_PICK_DIALOG_INTERACTIVE_REBASE_HERE_ACTION), ""),
             LogSelectBase | LogCompareBase => (tr!(DIALOG_COMPARE_REVISIONS), ""),
             LogCompare => (
@@ -334,6 +342,7 @@ impl CommitContext {
             ),
             LogRevert => tr_format!(CherryPickDialogCreateNewCommitReverting, short),
             LogPush => tr_format!(CherryPickDialogAdvanceRemoteBranch, short),
+            LogAuthor => tr!(TOOLS_AUTHOR_VALUE).into(),
             LogRebase => tr!(CHERRY_PICK_DIALOG_REORDER_SQUASH_FIXUP_REWORD_OR_DROP_COMMITS).into(),
             LogUndo => tr!(CHERRY_PICK_DIALOG_SOFT_RESET_PARENT_KEEP_CHANGES_STAGED).into(),
             LogCompareBase => format!("{} → {short}", self.base.as_ref()?),
@@ -457,6 +466,7 @@ impl Popup {
                 LogPick,
                 LogRevert,
                 LogReset,
+                LogAuthor,
                 LogRebase,
                 LogUndo,
                 RULE,
@@ -829,6 +839,7 @@ pub(super) struct GraphState {
     pub(super) undo: bool,
     pub(super) compare_base: bool,
     pub(super) batch_merge: bool,
+    pub(super) edit_author: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1169,17 +1180,19 @@ mod tests {
         assert!(CopyHash.enabled(a) && LogAt.enabled(a));
         for item in [
             LogWorking, LogCompare, LogPick, LogRevert, LogBranch, LogPush, LogReset, LogTag,
-            LogRebase, LogUndo,
+            LogAuthor, LogRebase, LogUndo,
         ] {
             assert!(!item.enabled(a));
         }
         a.graph.active = true;
         a.graph.write = true;
         a.graph.pick = true;
-        assert!(LogReset.enabled(a) && LogTag.enabled(a));
+        assert!(!LogAuthor.enabled(a));
+        a.graph.edit_author = true;
+        assert!(LogAuthor.enabled(a) && LogReset.enabled(a) && LogTag.enabled(a));
         assert!(!LogUndo.enabled(a));
         a.graph.count = 2;
-        assert!(!LogReset.enabled(a) && !LogAt.enabled(a));
+        assert!(!LogAuthor.enabled(a) && !LogReset.enabled(a) && !LogAt.enabled(a));
         assert!(LogCompare.enabled(a) && LogPick.enabled(a));
         a.graph.batch_merge = true;
         assert!(!LogPick.enabled(a) && !LogRevert.enabled(a));

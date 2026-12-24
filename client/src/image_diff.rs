@@ -44,6 +44,7 @@ pub enum Problem {
     Unsupported,
     Invalid,
     Missing,
+    Download,
     Lfs,
 }
 
@@ -174,8 +175,18 @@ impl Side {
                 };
                 let spec = history::git_path_spec_arg(&revision, &self.path)
                     .map_err(|_| Problem::Missing)?;
-                history::read_blob_bounded(root, &spec, MAX_BYTES + 1)
-                    .map_err(|_| Problem::Missing)?
+                if matches!(version, Version::Index) {
+                    history::read_blob_bounded(root, &spec, MAX_BYTES + 1)
+                        .map_err(|_| Problem::Missing)?
+                } else {
+                    history::explicit_blob(root, &revision, &self.path, |cmd| {
+                        history::read_blob_command(cmd, &spec, MAX_BYTES + 1)
+                    })
+                    .map_err(|error| match error {
+                        history::BlobFailure::Missing(_) => Problem::Missing,
+                        history::BlobFailure::Download(_) => Problem::Download,
+                    })?
+                }
             }
         };
         validate_bytes(&data)?;

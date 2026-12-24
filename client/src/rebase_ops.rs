@@ -180,6 +180,7 @@ pub enum RebaseTodoAction {
     Split,
     Pick,
     Reword(String),
+    EditAuthor(String),
     Fixup,
     Squash(Option<String>),
     Drop,
@@ -192,6 +193,7 @@ impl RebaseTodoAction {
             Self::Split => "Split",
             Self::Pick => "Pick",
             Self::Reword(_) => "Reword",
+            Self::EditAuthor(_) => tr!(TOOLS_EDIT_AUTHOR),
             Self::Fixup => "Fixup",
             Self::Squash(_) => "Squash",
             Self::Drop => "Drop",
@@ -457,6 +459,30 @@ pub fn preview_interactive(
     })
 }
 
+pub fn parse_author(value: &str) -> Result<(&str, &str), String> {
+    let invalid = || tr!(TOOLS_AUTHOR_INVALID).to_owned();
+    if value.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (name, email) = value
+        .trim()
+        .strip_suffix('>')
+        .and_then(|s| s.rsplit_once('<'))
+        .ok_or_else(invalid)?;
+    let name = name.trim();
+    if name.is_empty()
+        || name.contains(['<', '>'])
+        || email.contains(['<', '>'])
+        || email.chars().any(char::is_whitespace)
+        || !email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+    {
+        return Err(invalid());
+    }
+    Ok((name, email))
+}
+
 /// Execute an interactive rebase according to `items` (ordered oldest-to-newest).
 pub fn execute_interactive(
     preview: &InteractiveRebasePreview,
@@ -486,6 +512,10 @@ pub fn execute_interactive(
         match &item.action {
             RebaseTodoAction::Modify | RebaseTodoAction::Split | RebaseTodoAction::Pick => {
                 has_prior_commit = true
+            }
+            RebaseTodoAction::EditAuthor(value) => {
+                parse_author(value)?;
+                has_prior_commit = true;
             }
             RebaseTodoAction::Reword(msg) => {
                 if msg.trim().is_empty() || msg.contains('\0') {
@@ -534,6 +564,17 @@ pub fn execute_interactive(
             RebaseTodoAction::Pick => {
                 todo.push_str(&format!("pick {}\n", item.oid));
             }
+            RebaseTodoAction::EditAuthor(value) => {
+                let (name, email) = parse_author(value)?;
+                let commit = preview
+                    .commits
+                    .iter()
+                    .find(|c| c.oid == item.oid)
+                    .ok_or(STALE_REBASE.get())?;
+                let replacement =
+                    crate::history_ops::with_author(&preview.worktree, commit, name, email)?;
+                todo.push_str(&format!("pick {replacement}\n"));
+            }
             RebaseTodoAction::Reword(msg) => {
                 let file = by_oid_dir.join(format!("{}.txt", item.oid));
                 fs::write(&file, msg)
@@ -581,6 +622,9 @@ pub fn execute_interactive(
             cmd.arg("--root");
         }
     }
+    // Preparing replacement objects may take time. Recheck before moving the branch.
+    checkout.verify_head(&preview.head)?;
+    checkout.ensure_idle()?;
     start_rebase(
         &checkout,
         &preview.head,

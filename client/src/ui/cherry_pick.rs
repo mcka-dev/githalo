@@ -291,6 +291,19 @@ impl DesktopView {
                     view.open_reset_dialog(reset_oid.clone(), window, cx);
                 },
             ));
+            if commit.stash.is_none() && commit.parents.len() <= 1 {
+                let oid = commit.oid.clone();
+                items.push(menu_item(
+                    "context-edit-author",
+                    tr!(TOOLS_EDIT_AUTHOR),
+                    Some(format!("{} <{}>", commit.author, commit.author_email)),
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.open_author(oid.clone(), window, cx);
+                    },
+                ));
+            }
             let irebase_oid = commit.oid.clone();
             items.push(menu_item(
                 "context-interactive-rebase",

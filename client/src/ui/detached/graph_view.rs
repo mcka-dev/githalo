@@ -260,6 +260,39 @@ impl Log {
 }
 
 impl history::LogHost for Inspector {
+    fn log_drop(
+        &mut self,
+        source: usize,
+        destination: usize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(log) = &self.log else { return };
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let Some(handle) = owner.read(cx).main_window else {
+            return;
+        };
+        let _ = handle.update(cx, |_, w, cx| {
+            owner.update(cx, |v, cx| {
+                if v.overlay.is_none()
+                    && v.active_worktree() == Some(&log.target)
+                    && v.can_start_repo_op()
+                {
+                    w.activate_window();
+                    v.open_graph_rewrite(
+                        log.commits[source].oid.clone(),
+                        log.commits[destination].oid.clone(),
+                        source > destination,
+                        w,
+                        cx,
+                    );
+                }
+            })
+        });
+    }
+
     fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>) {
         if self.log.as_ref().is_some_and(|log| {
             log.visible.is_none()
@@ -705,6 +738,9 @@ impl Inspector {
                                 .iter()
                                 .any(|r| r.kind == git_history::CommitRefKind::Head)
                     });
+                state.edit_author = self
+                    .selected_commit()
+                    .is_some_and(|c| c.stash.is_none() && c.parents.len() <= 1);
                 state.batch_merge = state.count > 1
                     && log
                         .selection
@@ -813,6 +849,7 @@ impl Inspector {
                         }
                     }
                     Item::LogReset => v.open_reset_dialog(oid, w, cx),
+                    Item::LogAuthor => v.open_author(oid, w, cx),
                     Item::LogRebase => v.open_interactive_rebase_dialog(oid, w, cx),
                     Item::LogBranch => {
                         v.open_create_branch_at_dialog(oid, commit.subject.clone(), w, cx)

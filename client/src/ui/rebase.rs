@@ -31,6 +31,7 @@ pub(super) enum InteractiveRowKind {
     Split,
     Pick,
     Reword,
+    EditAuthor,
     Squash,
     Fixup,
     Drop,
@@ -43,6 +44,7 @@ impl InteractiveRowKind {
             Self::Split => tr!(TOOLS_SPLIT),
             Self::Pick => "Pick",
             Self::Reword => "Reword",
+            Self::EditAuthor => tr!(TOOLS_EDIT_AUTHOR),
             Self::Squash => "Squash",
             Self::Fixup => "Fixup",
             Self::Drop => "Drop",
@@ -54,7 +56,9 @@ impl InteractiveRowKind {
             Self::Modify | Self::Split | Self::Pick => {
                 (theme().accent_bg, theme().accent_border, theme().link)
             }
-            Self::Reword => (theme().success_bg, theme().success_border, theme().success),
+            Self::Reword | Self::EditAuthor => {
+                (theme().success_bg, theme().success_border, theme().success)
+            }
             Self::Squash | Self::Fixup => (
                 theme().remote_bg,
                 theme().remote_border,
@@ -72,7 +76,46 @@ pub(super) struct InteractiveRow {
     pub(super) message_input: Option<Entity<TextField>>,
 }
 
+enum Rewrite {
+    Plan,
+    Author,
+    Drag { source: String, destination: String },
+}
+
+fn author_field(
+    commit: &githalo::history::Commit,
+    cx: &mut Context<DesktopView>,
+) -> Entity<TextField> {
+    cx.new(|cx| {
+        TextField::new(
+            msg::TOOLS_AUTHOR_VALUE,
+            format!("{} <{}>", commit.author, commit.author_email),
+            false,
+            cx,
+        )
+    })
+}
+
+fn reorder(
+    rows: &mut Vec<InteractiveRow>,
+    source: &str,
+    destination: &str,
+    combine: bool,
+) -> Option<usize> {
+    let from = rows.iter().position(|r| r.oid == source)?;
+    let to = rows.iter().position(|r| r.oid == destination)?;
+    if from == to {
+        return None;
+    }
+    let row = rows.remove(from);
+    // Squash always folds the next pick into the destination.
+    let index = to + usize::from(combine && from > to);
+    rows.insert(index, row);
+    Some(index)
+}
+
 pub(super) struct InteractiveRebaseDialog {
+    intent: Rewrite,
     pub(super) target: WorktreeTarget,
     pub(super) from_oid: String,
     pub(super) loaded_preview_id: u64,
@@ -116,8 +159,36 @@ impl DesktopView {
                 message_input: None,
             })
             .collect();
-        if preview.auto_fixup {
-            auto_fixup(&mut form.rows);
+        match &form.intent {
+            Rewrite::Plan if preview.auto_fixup => auto_fixup(&mut form.rows),
+            Rewrite::Author => {
+                if let Some((row, commit)) = form
+                    .rows
+                    .iter_mut()
+                    .zip(preview.commits())
+                    .find(|(row, _)| row.oid == form.from_oid)
+                    && commit.parents.len() <= 1
+                {
+                    row.kind = InteractiveRowKind::EditAuthor;
+                    row.message_input = Some(author_field(commit, cx));
+                } else {
+                    form.rows.clear();
+                    form.error = Some(tr!(TOOLS_AUTHOR_RANGE).into());
+                }
+            }
+            Rewrite::Drag {
+                source,
+                destination,
+            } if preview.flattens_merges
+                || source == destination
+                || ![source, destination]
+                    .iter()
+                    .all(|oid| form.rows.iter().any(|r| &r.oid == *oid)) =>
+            {
+                form.rows.clear();
+                form.error = Some(tr!(TOOLS_DRAG_RANGE).into());
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -152,6 +223,76 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_rewrite(from_oid, Rewrite::Plan, window, cx);
+    }
+
+    pub(super) fn open_author(&mut self, oid: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_rewrite(oid, Rewrite::Author, w, cx);
+    }
+
+    pub(super) fn open_graph_rewrite(
+        &mut self,
+        source: String,
+        destination: String,
+        source_older: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let from = if source_older { &source } else { &destination };
+        self.open_rewrite(
+            from.clone(),
+            Rewrite::Drag {
+                source,
+                destination,
+            },
+            w,
+            cx,
+        );
+    }
+
+    fn choose_graph_action(&mut self, combine: bool, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) = &mut self.overlay else {
+            return;
+        };
+        let Rewrite::Drag {
+            source,
+            destination,
+        } = &form.intent
+        else {
+            return;
+        };
+        let Some(index) = reorder(&mut form.rows, source, destination, combine) else {
+            return;
+        };
+        if combine {
+            let message = format!(
+                "{}\n\n{}",
+                form.rows[index - 1].original_subject,
+                form.rows[index].original_subject
+            );
+            let row = &mut form.rows[index];
+            row.kind = InteractiveRowKind::Squash;
+            row.message_input = Some(cx.new(|cx| {
+                let mut field = TextField::multiline(msg::REBASE_NEW_MESSAGE, cx);
+                field.restore_text(message, cx);
+                field.set_height(Some(px(80.)), cx);
+                field
+            }));
+        }
+        form.intent = Rewrite::Plan;
+        cx.notify();
+    }
+
+    fn open_rewrite(
+        &mut self,
+        from_oid: String,
+        intent: Rewrite,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_start_repo_op() {
             return;
         }
@@ -160,6 +301,7 @@ impl DesktopView {
         };
         self.open_confirmation(
             Dialog::InteractiveRebase(InteractiveRebaseDialog {
+                intent,
                 target: target.clone(),
                 from_oid: from_oid.clone(),
                 loaded_preview_id: 0,
@@ -802,6 +944,90 @@ impl DesktopView {
             )
     }
 
+    fn set_interactive_kind(
+        &mut self,
+        idx: usize,
+        kind: InteractiveRowKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) = &mut self.overlay
+            && let Some(r) = form.rows.get_mut(idx)
+        {
+            if r.kind == kind {
+                return;
+            }
+            r.message_input = match kind {
+                InteractiveRowKind::EditAuthor => {
+                    let Some(RepoOpPreview::InteractiveRebase(p)) =
+                        &self.workspace.repo_ops.preview
+                    else {
+                        return;
+                    };
+                    let Some(commit) = p.commits().iter().find(|c| c.oid == r.oid) else {
+                        return;
+                    };
+                    Some(author_field(commit, cx))
+                }
+                InteractiveRowKind::Reword | InteractiveRowKind::Squash => Some(cx.new(|cx| {
+                    TextField::new(
+                        msg::REBASE_NEW_MESSAGE,
+                        r.original_subject.clone(),
+                        false,
+                        cx,
+                    )
+                })),
+                _ => None,
+            };
+            r.kind = kind;
+            form.error = None;
+            cx.notify();
+        }
+    }
+
+    fn graph_choice(form: &InteractiveRebaseDialog, cx: &mut Context<Self>) -> Div {
+        let Rewrite::Drag {
+            source,
+            destination,
+        } = &form.intent
+        else {
+            return div();
+        };
+        let label = |oid: &str| {
+            form.rows
+                .iter()
+                .find(|r| r.oid == oid)
+                .map(|r| format!("{}  {}", short_oid(oid), r.original_subject))
+                .unwrap_or_default()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(elide(format!(
+                "{}  →  {}",
+                label(source),
+                label(destination)
+            )))
+            .child(tr!(TOOLS_DRAG_HINT))
+            .child(
+                div().flex().gap(px(8.)).children(
+                    [(false, tr!(TOOLS_MOVE_COMMIT)), (true, tr!(TOOLS_COALESCE))]
+                        .into_iter()
+                        .map(|(combine, label)| {
+                            command_button(
+                                ("graph-rewrite", usize::from(combine)),
+                                label,
+                                false,
+                                true,
+                            )
+                            .on_click(
+                                cx.listener(move |v, _, _, cx| v.choose_graph_action(combine, cx)),
+                            )
+                        }),
+                ),
+            )
+    }
+
     pub(super) fn interactive_rebase_dialog(
         &self,
         form: &InteractiveRebaseDialog,
@@ -818,112 +1044,115 @@ impl DesktopView {
         let total = form.rows.len();
         let autostash = form.autostash;
 
-        let body = if ready {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme().muted))
-                        .child(tr!(REBASE_DIALOG_COMMITS_RUN_OLDEST_NEWEST_REORDER_THEM_OR)),
-                )
-                .child(
-                    div().flex().gap(px(4.)).children(
-                        [
-                            (tr!(TOOLS_TOP), SquashMode::Top),
-                            (tr!(TOOLS_NEIGHBORS), SquashMode::Neighbors),
-                            (tr!(TOOLS_BOTTOM), SquashMode::Bottom),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (label, mode))| {
-                            command_button(
-                                ("autosquash", i),
-                                label,
-                                false,
-                                form.rows.iter().all(|r| r.kind == InteractiveRowKind::Pick),
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) =
-                                        &mut view.overlay
-                                    {
-                                        auto_squash(&mut form.rows, mode);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .id("interactive-rebase-rows")
-                        .max_h((viewport_height * 0.48).clamp(px(160.), px(400.)))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .children(form.rows.iter().enumerate().map(|(idx, row)| {
-                            let (bg, border, fg) = row.kind.colors();
-                            let kinds = [
-                                InteractiveRowKind::Modify,
-                                InteractiveRowKind::Split,
-                                InteractiveRowKind::Pick,
-                                InteractiveRowKind::Reword,
-                                InteractiveRowKind::Squash,
-                                InteractiveRowKind::Fixup,
-                                InteractiveRowKind::Drop,
-                            ];
-                            div()
-                                .p(px(7.))
-                                .rounded(px(6.))
-                                .bg(rgb(theme().panel))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .min_w_0()
-                                        .child(
-                                            command_button(("ir-up", idx), "↑", false, idx > 0)
+        let pending = ready && matches!(form.intent, Rewrite::Drag { .. });
+        let ready = ready && !pending;
+        let body =
+            if ready {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(REBASE_DIALOG_COMMITS_RUN_OLDEST_NEWEST_REORDER_THEM_OR)),
+                    )
+                    .child(
+                        div().flex().gap(px(4.)).children(
+                            [
+                                (tr!(TOOLS_TOP), SquashMode::Top),
+                                (tr!(TOOLS_NEIGHBORS), SquashMode::Neighbors),
+                                (tr!(TOOLS_BOTTOM), SquashMode::Bottom),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (label, mode))| {
+                                command_button(
+                                    ("autosquash", i),
+                                    label,
+                                    false,
+                                    form.rows.iter().all(|r| r.kind == InteractiveRowKind::Pick),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        if let Some(Overlay::Dialog(Dialog::InteractiveRebase(
+                                            form,
+                                        ))) = &mut view.overlay
+                                        {
+                                            auto_squash(&mut form.rows, mode);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("interactive-rebase-rows")
+                            .max_h((viewport_height * 0.48).clamp(px(160.), px(400.)))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .children(form.rows.iter().enumerate().map(|(idx, row)| {
+                                let (bg, border, fg) = row.kind.colors();
+                                let kinds = [
+                                    InteractiveRowKind::Modify,
+                                    InteractiveRowKind::Split,
+                                    InteractiveRowKind::Pick,
+                                    InteractiveRowKind::Reword,
+                                    InteractiveRowKind::EditAuthor,
+                                    InteractiveRowKind::Squash,
+                                    InteractiveRowKind::Fixup,
+                                    InteractiveRowKind::Drop,
+                                ];
+                                div()
+                                    .p(px(7.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme().panel))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                command_button(("ir-up", idx), "↑", false, idx > 0)
+                                                    .h(px(22.))
+                                                    .px(px(6.))
+                                                    .when(idx > 0, |btn| {
+                                                        btn.on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                if let Some(Overlay::Dialog(
+                                                                    Dialog::InteractiveRebase(form),
+                                                                )) = &mut view.overlay
+                                                                    && idx > 0
+                                                                    && idx < form.rows.len()
+                                                                {
+                                                                    form.rows.swap(idx - 1, idx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                command_button(
+                                                    ("ir-down", idx),
+                                                    "↓",
+                                                    false,
+                                                    idx + 1 < total,
+                                                )
                                                 .h(px(22.))
                                                 .px(px(6.))
-                                                .when(idx > 0, |btn| {
-                                                    btn.on_click(cx.listener(
-                                                        move |view, _, _, cx| {
-                                                            if let Some(Overlay::Dialog(
-                                                                Dialog::InteractiveRebase(form),
-                                                            )) = &mut view.overlay
-                                                                && idx > 0
-                                                                && idx < form.rows.len()
-                                                            {
-                                                                form.rows.swap(idx - 1, idx);
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                                }),
-                                        )
-                                        .child(
-                                            command_button(
-                                                ("ir-down", idx),
-                                                "↓",
-                                                false,
-                                                idx + 1 < total,
-                                            )
-                                            .h(px(22.))
-                                            .px(px(6.))
-                                            .when(
-                                                idx + 1 < total,
-                                                |btn| {
+                                                .when(idx + 1 < total, |btn| {
                                                     btn.on_click(cx.listener(
                                                         move |view, _, _, cx| {
                                                             if let Some(Overlay::Dialog(
@@ -936,120 +1165,97 @@ impl DesktopView {
                                                             }
                                                         },
                                                     ))
-                                                },
-                                            ),
-                                        )
-                                        .child(pill(row.kind.label(), bg, border, fg))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_color(rgb(theme().link))
-                                                .text_size(px(11.5))
-                                                .child(short_oid(&row.oid).to_owned()),
-                                        )
-                                        .child(
-                                            elide(row.original_subject.clone())
-                                                .flex_1()
-                                                .text_color(rgb(
-                                                    if row.kind == InteractiveRowKind::Drop {
-                                                        theme().subtle
-                                                    } else {
-                                                        theme().text
-                                                    },
-                                                )),
-                                        )
-                                        .child(div().flex().gap(px(3.)).children(
-                                            kinds.into_iter().enumerate().map(|(k_idx, kind)| {
-                                                let active = row.kind == kind;
-                                                command_button(
-                                                    ("ir-kind", idx * 10 + k_idx),
-                                                    kind.label(),
-                                                    active,
-                                                    true,
-                                                )
-                                                .h(px(21.))
-                                                .px(px(6.))
-                                                .text_size(px(10.5))
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    if let Some(Overlay::Dialog(
-                                                        Dialog::InteractiveRebase(form),
-                                                    )) = &mut view.overlay
-                                                        && let Some(r) = form.rows.get_mut(idx)
-                                                    {
-                                                        r.kind = kind;
-                                                        if matches!(
-                                                            kind,
-                                                            InteractiveRowKind::Reword
-                                                                | InteractiveRowKind::Squash
-                                                        ) {
-                                                            if r.message_input.is_none() {
-                                                                let initial =
-                                                                    r.original_subject.clone();
-                                                                r.message_input =
-                                                                    Some(cx.new(|cx| {
-                                                                        TextField::new(
-                                                                            msg::REBASE_NEW_MESSAGE,
-                                                                            initial,
-                                                                            false,
-                                                                            cx,
-                                                                        )
-                                                                    }));
-                                                            }
+                                                }),
+                                            )
+                                            .child(pill(row.kind.label(), bg, border, fg))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(theme().link))
+                                                    .text_size(px(11.5))
+                                                    .child(short_oid(&row.oid).to_owned()),
+                                            )
+                                            .child(
+                                                elide(row.original_subject.clone())
+                                                    .flex_1()
+                                                    .text_color(rgb(
+                                                        if row.kind == InteractiveRowKind::Drop {
+                                                            theme().subtle
                                                         } else {
-                                                            r.message_input = None;
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                            }),
-                                        )),
-                                )
-                                .children(row.message_input.clone())
-                        }))
-                        .keyboard_scroll(),
+                                                            theme().text
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(div().flex().flex_wrap().gap(px(4.)).children(
+                                        kinds.into_iter().enumerate().map(|(k_idx, kind)| {
+                                            let active = row.kind == kind;
+                                            command_button(
+                                                ("ir-kind", idx * 10 + k_idx),
+                                                kind.label(),
+                                                active,
+                                                true,
+                                            )
+                                            .h(px(21.))
+                                            .px(px(6.))
+                                            .text_size(px(10.5))
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
+                                                    view.set_interactive_kind(idx, kind, cx)
+                                                }),
+                                            )
+                                        }),
+                                    ))
+                                    .children(row.message_input.clone())
+                            }))
+                            .keyboard_scroll(),
+                    )
+                    .child(
+                        div()
+                            .id("interactive-rebase-autostash")
+                            .role(Role::CheckBox)
+                            .aria_label(tr!(REBASE_AUTOSTASH))
+                            .aria_toggled(if autostash {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .rounded(px(4.))
+                            .px(px(4.))
+                            .py(px(3.))
+                            .button_feedback()
+                            .child(check_indicator(autostash))
+                            .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) =
+                                    &mut view.overlay
+                                {
+                                    form.autostash = !form.autostash;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            } else if pending {
+                Self::graph_choice(form, cx)
+            } else if form.error.is_some() {
+                div()
+            } else {
+                div().text_color(rgb(theme().subtle)).child(
+                    if state.preparing {
+                        tr!(REBASE_DIALOG_LOADING_COMMITS_REWRITE_ACTION)
+                    } else {
+                        state
+                            .error
+                            .as_deref()
+                            .unwrap_or(tr!(REBASE_DIALOG_FAILED_READ_INTERACTIVE_REBASE_RANGE))
+                    }
+                    .to_owned(),
                 )
-                .child(
-                    div()
-                        .id("interactive-rebase-autostash")
-                        .role(Role::CheckBox)
-                        .aria_label(tr!(REBASE_AUTOSTASH))
-                        .aria_toggled(if autostash {
-                            Toggled::True
-                        } else {
-                            Toggled::False
-                        })
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .rounded(px(4.))
-                        .px(px(4.))
-                        .py(px(3.))
-                        .button_feedback()
-                        .child(check_indicator(autostash))
-                        .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) =
-                                &mut view.overlay
-                            {
-                                form.autostash = !form.autostash;
-                                cx.notify();
-                            }
-                        })),
-                )
-        } else {
-            div().text_color(rgb(theme().subtle)).child(
-                if state.preparing {
-                    tr!(REBASE_DIALOG_LOADING_COMMITS_REWRITE_ACTION)
-                } else {
-                    state
-                        .error
-                        .as_deref()
-                        .unwrap_or(tr!(REBASE_DIALOG_FAILED_READ_INTERACTIVE_REBASE_RANGE))
-                }
-                .to_owned(),
-            )
-        };
+            };
 
         div()
             .flex()
@@ -1100,13 +1306,37 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) = &mut self.overlay else {
             return;
         };
-        if active_target.as_ref() != Some(&form.target) {
+        if active_target.as_ref() != Some(&form.target)
+            || form.rows.is_empty()
+            || matches!(form.intent, Rewrite::Drag { .. })
+            || form.loaded_preview_id != self.workspace.repo_ops.preview_id
+        {
             return;
         }
         let mut first_kept: Option<InteractiveRowKind> = None;
         for row in &form.rows {
             if row.kind != InteractiveRowKind::Drop && first_kept.is_none() {
                 first_kept = Some(row.kind);
+            }
+            if row.kind == InteractiveRowKind::EditAuthor
+                && !row
+                    .message_input
+                    .as_ref()
+                    .is_some_and(|f| githalo::rebase_ops::parse_author(f.read(cx).text()).is_ok())
+            {
+                form.error = Some(tr!(TOOLS_AUTHOR_INVALID).into());
+                cx.notify();
+                return;
+            }
+            if row.kind == InteractiveRowKind::Squash
+                && row
+                    .message_input
+                    .as_ref()
+                    .is_some_and(|f| f.read(cx).text().trim().is_empty())
+            {
+                form.error = Some(tr!(TOOLS_JOINED_MESSAGE).into());
+                cx.notify();
+                return;
             }
             if row.kind == InteractiveRowKind::Reword {
                 let msg = row
@@ -1148,6 +1378,14 @@ impl DesktopView {
                     InteractiveRowKind::Modify => RebaseTodoAction::Modify,
                     InteractiveRowKind::Split => RebaseTodoAction::Split,
                     InteractiveRowKind::Pick => RebaseTodoAction::Pick,
+                    InteractiveRowKind::EditAuthor => RebaseTodoAction::EditAuthor(
+                        row.message_input
+                            .as_ref()
+                            .unwrap()
+                            .read(cx)
+                            .text()
+                            .to_owned(),
+                    ),
                     InteractiveRowKind::Reword => {
                         let msg = row
                             .message_input
@@ -1303,6 +1541,36 @@ fn auto_squash(rows: &mut Vec<InteractiveRow>, mode: SquashMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_move_and_coalesce_respect_direction_and_reject_missing_commits() {
+        for (src, dst, combine, expected, index) in [
+            ("a", "c", false, "bcad", Some(2)),
+            ("d", "b", false, "adbc", Some(1)),
+            ("a", "c", true, "bcad", Some(2)),
+            ("d", "b", true, "abdc", Some(2)),
+            ("a", "b", true, "bacd", Some(1)),
+            ("b", "a", true, "abcd", Some(1)),
+            ("b", "b", true, "abcd", None),
+            ("b", "z", false, "abcd", None),
+            ("z", "c", true, "abcd", None),
+        ] {
+            let mut rows: Vec<_> = ["a", "b", "c", "d"]
+                .into_iter()
+                .map(|s| InteractiveRow {
+                    oid: s.into(),
+                    original_subject: s.into(),
+                    kind: InteractiveRowKind::Pick,
+                    message_input: None,
+                })
+                .collect();
+            assert_eq!(reorder(&mut rows, src, dst, combine), index);
+            assert_eq!(
+                rows.iter().map(|r| r.oid.as_str()).collect::<String>(),
+                expected
+            );
+        }
+    }
     #[test]
     fn enabled_fixups_only_attach_to_matching_neighbors() {
         let mut rows = [
@@ -1511,3 +1779,6 @@ fn native_split_restart_and_abort() {
         });
     assert_eq!(done.load(Ordering::Relaxed), if start { 4 } else { 6 });
 }
+
+#[cfg(all(test, windows))]
+mod native_test;

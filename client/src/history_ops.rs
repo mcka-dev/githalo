@@ -1350,6 +1350,29 @@ fn read_raw_commit_meta(checkout: &Checkout, oid: &str) -> Result<RawCommitMeta,
     })
 }
 
+/// Prepare a replacement object without moving any reference or touching the index.
+pub(crate) fn with_author(
+    target: &WorktreeTarget,
+    commit: &Commit,
+    name: &str,
+    email: &str,
+) -> Result<String, String> {
+    if commit.parents.len() > 1 || history::is_shallow_boundary(&target.root, &commit.oid) {
+        return Err(tr!(TOOLS_AUTHOR_RANGE).into());
+    }
+    let checkout = Checkout::read(target)?;
+    let mut meta = read_raw_commit_meta(&checkout, &commit.oid)?;
+    meta.author_name = name.to_owned();
+    meta.author_email = email.to_owned();
+    commit_tree_with_meta(
+        &checkout,
+        &meta.tree_oid,
+        commit.parents.first().map(String::as_str),
+        &meta,
+        None,
+    )
+}
+
 fn commit_tree_with_meta(
     checkout: &Checkout,
     tree_oid: &str,

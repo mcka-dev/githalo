@@ -868,7 +868,10 @@ fn split_nul(data: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 pub(crate) fn diff_tree(root: &Path) -> Command {
-    let mut cmd = read_command(root);
+    diff_tree_from(read_command(root))
+}
+
+fn diff_tree_from(mut cmd: Command) -> Command {
     cmd.args([
         "-c",
         "diff.suppressBlankEmpty=false",
@@ -908,6 +911,10 @@ fn missing_parent_error() -> String {
 }
 
 fn comparison_view(root: &Path, oid: &str) -> Result<Comparison, String> {
+    comparison_using(root, oid, read_command(root))
+}
+
+fn comparison_using(root: &Path, oid: &str, cmd: Command) -> Result<Comparison, String> {
     if !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
@@ -916,7 +923,7 @@ fn comparison_view(root: &Path, oid: &str) -> Result<Comparison, String> {
         .split(|b| *b == b'\n')
         .take_while(|line| !line.is_empty())
         .find_map(|line| line.strip_prefix(b"parent "));
-    let mut cmd = diff_tree(root);
+    let mut cmd = diff_tree_from(cmd);
     if let Some(raw) = parent {
         let parent =
             std::str::from_utf8(raw).map_err(|_| tr!(REVISION_INVALID_PARENT_COMMIT_ID))?;
@@ -1485,39 +1492,38 @@ pub fn file_diff_for_commits_with_options(
     let oldest = oids.last().expect("at least two oids");
     let oldest_parent = meta.first_parents.get(oldest).and_then(|p| p.as_deref());
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
-        let mut cmd = diff_tree(root);
-        cmd.args([&base, &oids[0]]);
-        return file_diff_from_with_options(root, &mut cmd, file, options);
+        return compare_file_diff_with_options(root, &base, &oids[0], file, options);
     }
     // 非连续多提交聚合（每个提交各自独立输出补丁，不适用单一旧/新整文件上下文）。
     let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
-    let mut cmd = read_command(root);
-    cmd.args([
-        "-c",
-        "diff.suppressBlankEmpty=false",
-        "diff-tree",
-        "--root",
-        "-r",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--ignore-submodules=none",
-        "--find-renames",
-        "--format=commit %h",
-        "--stdin",
-    ]);
-    let raw = file_diff_from_with_stdin(
-        root,
-        &mut cmd,
-        file,
-        Some(&stdin_data),
-        DiffQueryOptions {
-            full_context: false,
-            ignore_whitespace: options.ignore_whitespace,
-        },
-    )?;
+    let raw = explicit_read(root, |mut cmd| {
+        cmd.args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff-tree",
+            "--root",
+            "-r",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--ignore-submodules=none",
+            "--find-renames",
+            "--format=commit %h",
+            "--stdin",
+        ]);
+        file_diff_from_with_stdin(
+            root,
+            &mut cmd,
+            file,
+            Some(&stdin_data),
+            DiffQueryOptions {
+                full_context: false,
+                ignore_whitespace: options.ignore_whitespace,
+            },
+        )
+    })?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -1605,7 +1611,15 @@ pub fn file_diff_with_options(
     file: &ChangedFile,
     options: DiffQueryOptions,
 ) -> Result<String, String> {
-    file_diff_from_with_options(root, &mut comparison(root, oid)?, file, options)
+    if !is_oid(oid.as_bytes()) {
+        return Err(tr!(INVALID_COMMIT_ID).into());
+    }
+    explicit_read(root, |cmd| {
+        let Comparison::Ready(mut cmd) = comparison_using(root, oid, cmd)? else {
+            return Err(missing_parent_error());
+        };
+        file_diff_from_with_options(root, &mut cmd, file, options)
+    })
 }
 
 // A literal Git path also matches its descendants. Escape the first byte of the basename
@@ -1909,9 +1923,9 @@ pub fn compare_revisions(
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
         return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
-    let mut cmd = diff_tree(root);
-    cmd.args([from_oid, to_oid]);
-    changed_files_from(&mut cmd)
+    explicit_read(root, |cmd| {
+        changed_files_from(diff_tree_from(cmd).args([from_oid, to_oid]))
+    })
 }
 
 /// Read the unified diff for a single file between two arbitrary commits (`from_oid` -> `to_oid`).
@@ -1953,16 +1967,20 @@ pub fn compare_file_diff_with_options(
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
         return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
-    let mut cmd = diff_tree(root);
-    cmd.args([from_oid, to_oid]);
-    file_diff_from_with_options(root, &mut cmd, file, options)
+    explicit_read(root, |cmd| {
+        file_diff_from_with_options(
+            root,
+            diff_tree_from(cmd).args([from_oid, to_oid]),
+            file,
+            options,
+        )
+    })
 }
 
-fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String> {
+fn diff_working_tree_cmd(mut cmd: Command, from_oid: &str) -> Result<Command, String> {
     if !is_oid(from_oid.as_bytes()) {
         return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
-    let mut cmd = read_command(root);
     cmd.args([
         "-c",
         "diff.suppressBlankEmpty=false",
@@ -1981,8 +1999,9 @@ fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String>
 
 /// List files differing between commit `from_oid` and the current working tree.
 pub fn compare_with_working_tree(root: &Path, from_oid: &str) -> Result<Vec<ChangedFile>, String> {
-    let mut cmd = diff_working_tree_cmd(root, from_oid)?;
-    changed_files_from(&mut cmd)
+    explicit_read(root, |cmd| {
+        changed_files_from(&mut diff_working_tree_cmd(cmd, from_oid)?)
+    })
 }
 
 /// Read the unified diff for a single file between commit `from_oid` and the current working tree.
@@ -2000,8 +2019,14 @@ pub fn compare_working_tree_file_diff_with_options(
     file: &ChangedFile,
     options: DiffQueryOptions,
 ) -> Result<String, String> {
-    let mut cmd = diff_working_tree_cmd(root, from_oid)?;
-    file_diff_from_with_options(root, &mut cmd, file, options)
+    explicit_read(root, |cmd| {
+        file_diff_from_with_options(
+            root,
+            &mut diff_working_tree_cmd(cmd, from_oid)?,
+            file,
+            options,
+        )
+    })
 }
 
 /// Return all parents of `oid` in stored commit header order.
@@ -2086,9 +2111,7 @@ pub fn file_diff_to_parent_with_options(
     if !is_oid(parent_oid.as_bytes()) || !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
-    let mut cmd = diff_tree(root);
-    cmd.args([parent_oid, oid]);
-    file_diff_from_with_options(root, &mut cmd, file, options)
+    compare_file_diff_with_options(root, parent_oid, oid, file, options)
 }
 
 /// Load aggregated changed files with optional per-parent groups for merge commits.
@@ -2131,6 +2154,85 @@ pub(crate) fn revision_has_file(root: &Path, oid: &str, path: &Path) -> Result<b
     Ok(out.status.success())
 }
 
+// Only explicit reads may fetch promised objects. Rebuild the command for each attempt.
+fn explicit_read<T>(root: &Path, read: impl Fn(Command) -> Result<T, String>) -> Result<T, String> {
+    match read(read_command(root)) {
+        Ok(data) => Ok(data),
+        Err(original) => retry_promised(root, read)?.ok_or(original),
+    }
+}
+
+// A missing path and a missing promised blob need different recovery.
+fn tree_has_blob(root: &Path, revision: &str, path: &Path) -> Result<bool, String> {
+    let entry = run(read_command(root)
+        .args(["ls-tree", "-z", revision, "--"])
+        .arg(path))?;
+    Ok(entry.split(|b| *b == b' ').nth(1) == Some(b"blob"))
+}
+
+pub(crate) enum BlobFailure {
+    Missing(String),
+    Download(String),
+}
+
+pub(crate) fn explicit_blob<T>(
+    root: &Path,
+    revision: &str,
+    path: &Path,
+    read: impl Fn(Command) -> Result<T, String>,
+) -> Result<T, BlobFailure> {
+    let original = match read(read_command(root)) {
+        Ok(data) => return Ok(data),
+        Err(e) => e,
+    };
+    if !tree_has_blob(root, revision, path).unwrap_or(false) {
+        return Err(BlobFailure::Missing(original));
+    }
+    retry_promised(root, read)
+        .map_err(BlobFailure::Download)?
+        .ok_or(BlobFailure::Missing(original))
+}
+
+fn retry_promised<T>(
+    root: &Path,
+    read: impl Fn(Command) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let config = git::run(read_command(root).args([
+        "config",
+        "--bool",
+        "--get-regexp",
+        r"^remote\..+\.promisor$",
+    ]))?;
+    let Some(remote) = config.stdout.split(|b| *b == b'\n').find_map(|row| {
+        std::str::from_utf8(row)
+            .ok()?
+            .strip_prefix("remote.")?
+            .strip_suffix(".promisor true")
+    }) else {
+        return Ok(None);
+    };
+    let identity = git::worktree_identity(root)?;
+    let attempt = || {
+        let mut cmd = git::read_remote_command(root, OsStr::new(remote))?;
+        cmd.env("GIT_NO_LAZY_FETCH", "0");
+        read(cmd)
+    };
+    if let Ok(data) = attempt() {
+        return Ok(Some(data));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if identity != git::worktree_identity(root)? {
+        return Err(tr!(TOOLS_BLOB_RETRY).into());
+    }
+    attempt().map(Some).map_err(|error| {
+        format!(
+            "{} {}",
+            tr!(TOOLS_BLOB_RETRY),
+            git::redact_urls_in_text(&error)
+        )
+    })
+}
+
 /// Read a file's snapshot content at a specific commit OID (read-only, capped at `MAX_PREVIEW_BYTES`).
 pub fn file_content_at_revision(
     root: &Path,
@@ -2142,71 +2244,21 @@ pub fn file_content_at_revision(
     }
     let spec = git_path_spec_arg(oid, path)?;
     // Check object size first to avoid buffering gigantic blobs.
-    let mut size_out = read_command(root)
-        .args(["cat-file", "-s"])
-        .arg(&spec)
-        .git_output()
-        .map_err(|e| e.to_string())?;
-    // Only explicit file opens may contact a promisor. Keep background scans local.
-    if !size_out.status.success() {
-        let entry = git::run(
-            read_command(root)
-                .args(["ls-tree", "-z", oid, "--"])
-                .arg(path),
-        )?;
-        let mut fields = entry.stdout.split(|b| b.is_ascii_whitespace());
-        let mode = fields.next();
-        if entry.status.success()
-            && matches!(mode, Some(b"100644" | b"100755" | b"120000"))
-            && fields.next() == Some(b"blob".as_slice())
-            && let Some(id) = fields.next().filter(|id| git::is_oid(id))
-            && let Some(remote) = git::run(read_command(root).args([
-                "config",
-                "--get-regexp",
-                r"^remote\..+\.promisor$",
-            ]))?
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|row| {
-                std::str::from_utf8(row)
-                    .ok()?
-                    .strip_prefix("remote.")?
-                    .strip_suffix(".promisor true")
-            })
-            .next()
-        {
-            let identity = git::worktree_identity(root)?;
-            let id = git::object_id(id)?;
-            for attempt in 0..2 {
-                let mut cmd =
-                    git::worktree_command_for_remote(root, &identity.git_dir, OsStr::new(remote))?;
-                size_out = git::run(
-                    cmd.env("GIT_NO_LAZY_FETCH", "0")
-                        .args(["cat-file", "-s", &id]),
-                )?;
-                if size_out.status.success() {
-                    break;
-                }
-                if attempt == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-            if !size_out.status.success() {
-                return Err(git::redact_urls_in_text(&git::failure(
-                    tr!(TOOLS_BLOB_RETRY),
-                    &size_out,
-                )));
-            }
+    let size_out = explicit_blob(root, oid, path, |mut cmd| {
+        let out = git::run(cmd.args(["cat-file", "-s"]).arg(&spec))?;
+        if !out.status.success() {
+            let task = tr_format!(
+                RevisionDoesNotContainFile,
+                value = oid.get(..8).unwrap_or(oid),
+                path = path.display()
+            );
+            return Err(git::failure(&task, &out));
         }
-    }
-    if !size_out.status.success() {
-        let task = tr_format!(
-            RevisionDoesNotContainFile,
-            value = oid.get(..8).unwrap_or(oid),
-            path = path.display()
-        );
-        return Err(crate::git::failure(&task, &size_out));
-    }
+        Ok(out)
+    })
+    .map_err(|error| match error {
+        BlobFailure::Missing(e) | BlobFailure::Download(e) => e,
+    })?;
     let total_bytes: u64 = String::from_utf8_lossy(&size_out.stdout)
         .trim()
         .parse()
@@ -2237,8 +2289,16 @@ pub(crate) fn read_blob_bounded(
     spec: &OsString,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    read_blob_command(read_command(root), spec, max_bytes)
+}
+
+pub(crate) fn read_blob_command(
+    mut cmd: Command,
+    spec: &OsString,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     crate::git::read_bounded(
-        read_command(root).args(["cat-file", "blob"]).arg(spec),
+        cmd.args(["cat-file", "blob"]).arg(spec),
         max_bytes,
         tr!(GIT_HISTORY_READ_FAILED),
     )
@@ -2433,7 +2493,7 @@ pub fn diff_commit_file_with_local_with_options(
     };
 
     let left_exists = match left_oid.as_deref() {
-        Some(oid) => revision_has_file(root, oid, &left_path)?,
+        Some(oid) => tree_has_blob(root, oid, &left_path)?,
         None => false,
     };
 
@@ -2474,13 +2534,12 @@ pub fn diff_commit_file_with_local_with_options(
     let diff = if left_exists && left_path == local_path {
         // Fast path: direct `git diff <rev> -- <path>` with zero temp files.
         let oid = left_oid.as_deref().expect("left exists");
-        let mut cmd = diff_working_tree_cmd(root, oid)?;
         let probe = ChangedFile {
             path: left_path.clone(),
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from_with_options(root, &mut cmd, &probe, options)?
+        compare_working_tree_file_diff_with_options(root, oid, &probe, options)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,
@@ -2494,7 +2553,7 @@ pub fn diff_commit_file_with_local_with_options(
         // Rename where disk only has the other path: materialize the blob to a secure temp file with 2 MiB cap.
         let oid = left_oid.as_deref().expect("left exists");
         let spec = git_path_spec_arg(oid, &left_path)?;
-        let blob = read_blob_bounded(root, &spec, MAX_PREVIEW_BYTES)?;
+        let blob = explicit_read(root, |cmd| read_blob_command(cmd, &spec, MAX_PREVIEW_BYTES))?;
         let mut tmp_file = tempfile::NamedTempFile::new()
             .map_err(|e| tr_format!(RevisionFailedCreateTemporaryComparisonFile, e))?;
         tmp_file

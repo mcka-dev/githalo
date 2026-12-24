@@ -867,6 +867,24 @@ fn interrupted_partial_clone_retries_only_the_requested_file() {
     );
     assert!(read().unwrap_err().contains("reopen"));
     git(&root, &["remote", "set-url", "origin", &original_url]);
+    interrupt_pack(&dir, &root);
+    let history_data = read().unwrap();
+    assert_pack_retried(&dir);
+    let githalo::project_files::ProjectFileContent::Text {
+        content,
+        total_bytes,
+        ..
+    } = history_data
+    else {
+        panic!()
+    };
+    assert_eq!(total_bytes, data.len() as u64);
+    assert!(data.starts_with(&content) && !content.is_empty());
+    assert_eq!(fs::read(root.join("large file")).unwrap(), b"small");
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+}
+
+fn interrupt_pack(dir: &TempDir, root: &Path) {
     // Interrupt the first pack stream after negotiation. The second attempt must start cleanly.
     let script = dir.path().join("interrupted-upload-pack");
     fs::write(
@@ -888,14 +906,16 @@ exit 1
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     }
     assert!(
-        git_cmd(&root)
+        git_cmd(root)
             .args(["config", "remote.origin.uploadpack"])
             .arg(githalo::platform::git_path(&script))
             .status()
             .unwrap()
             .success()
     );
-    let history_data = read().unwrap();
+}
+
+fn assert_pack_retried(dir: &TempDir) {
     assert!(
         fs::read(dir.path().join("partial.pack"))
             .unwrap()
@@ -903,16 +923,204 @@ exit 1
             .any(|s| s == b"PACK")
     );
     assert!(dir.path().join("retry").exists());
-    let githalo::project_files::ProjectFileContent::Text {
-        content,
-        total_bytes,
-        ..
-    } = history_data
-    else {
-        panic!()
+}
+
+fn filtered_repo(dir: &TempDir, server: &Path) -> PathBuf {
+    use githalo::repo_admin::{CloneLimits, clone_repository_with_options};
+    git(server, &["config", "uploadpack.allowFilter", "true"]);
+    clone_repository_with_options(
+        server.to_str().unwrap(),
+        &dir.path().join("filtered"),
+        None,
+        None,
+        false,
+        CloneLimits::parse("", "1", false).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn interrupted_revision_compare_refetches_both_sides_without_touching_index() {
+    use githalo::history;
+    for mode in ["versions", "working", "local", "single", "parent"] {
+        let working = matches!(mode, "working" | "local");
+        let dir = tempfile::tempdir().unwrap();
+        let (_, server) = init_repo(&dir, "upload");
+        let file = "версии файл.txt";
+        let middle = (0..165000).map(|i| format!("{i:06}\n")).collect::<String>();
+        let a = commit_file(&server, file, &format!("old\n{middle}"), "first");
+        let b = commit_file(&server, file, &format!("new\n{middle}"), "second");
+        commit_file(&server, file, "work\n", "small");
+        let root = filtered_repo(&dir, &server);
+        interrupt_pack(&dir, &root);
+        if working {
+            fs::write(root.join(file), format!("work\n{middle}")).unwrap();
+        }
+        let original = fs::read(root.join(file)).unwrap();
+        let before = git(&root, &["write-tree"]);
+        let files = history::compare_revisions(&root, &a, &b).unwrap();
+        assert_eq!(files.len(), 1);
+        let patch = match mode {
+            "working" => history::compare_working_tree_file_diff(&root, &a, &files[0]),
+            "local" => history::diff_commit_file_with_local(
+                &root,
+                std::slice::from_ref(&b),
+                &files[0],
+                true,
+                None,
+            )
+            .map(|p| p.diff),
+            "single" => history::file_diff(&root, &b, &files[0]),
+            "parent" => history::file_diff_to_parent(&root, &a, &b, &files[0]),
+            _ => history::compare_file_diff(&root, &a, &b, &files[0]),
+        }
+        .unwrap();
+        assert!(patch.contains("-old") && patch.contains(if working { "+work" } else { "+new" }));
+        assert_pack_retried(&dir);
+        assert_eq!(git(&root, &["write-tree"]), before);
+        assert_eq!(fs::read(root.join(file)).unwrap(), original);
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn interrupted_image_compare_preserves_exact_bytes_and_pixels() {
+    use githalo::image_diff::{Side, Version};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, server) = init_repo(&dir, "upload");
+    let file = "картинка.bmp";
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    let original = image::RgbImage::from_fn(704, 512, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    });
+    original
+        .write_to(&mut bmp, image::ImageFormat::Bmp)
+        .unwrap();
+    let image = bmp.into_inner();
+    assert!(image.len() > 1024 * 1024);
+    fs::write(server.join(file), &image).unwrap();
+    git(&server, &["add", "--", file]);
+    git(&server, &["commit", "-m", "image"]);
+    let a = git(&server, &["rev-parse", "HEAD"]);
+    let b = commit_file(&server, file, "small", "other");
+    let root = filtered_repo(&dir, &server);
+    let original_url = git(&root, &["remote", "get-url", "origin"]);
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            dir.path().join("offline").to_str().unwrap(),
+        ],
+    );
+    let mut side = Side {
+        version: Version::Commit(a.clone()),
+        path: "missing.bmp".into(),
     };
-    assert_eq!(total_bytes, data.len() as u64);
-    assert!(data.starts_with(&content) && !content.is_empty());
-    assert_eq!(fs::read(root.join("large file")).unwrap(), b"small");
+    assert_eq!(
+        side.read_bytes(&root).unwrap_err(),
+        githalo::image_diff::Problem::Missing
+    );
+    side.path = file.into();
+    assert_eq!(
+        side.read_bytes(&root).unwrap_err(),
+        githalo::image_diff::Problem::Download
+    );
+    git(&root, &["remote", "set-url", "origin", &original_url]);
+    interrupt_pack(&dir, &root);
+    for version in [Version::Parent(b, 1), Version::Commit(a)] {
+        let side = Side {
+            version,
+            path: file.into(),
+        };
+        assert_eq!(side.read_bytes(&root).unwrap().as_slice(), image.as_slice());
+        let pic = side.load(&root).unwrap();
+        assert_eq!((pic.width, pic.height), original.dimensions());
+        for (src, dst) in original.pixels().zip(pic.pixels.pixels()) {
+            assert_eq!(dst.0, [src[2], src[1], src[0], 255]);
+        }
+    }
+    assert_pack_retried(&dir);
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn edit_author_preserves_message_tree_date_and_rejects_stale_plan() {
+    for root_commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, root) = init_repo(&dir, "author");
+        if !root_commit {
+            commit_file(&root, "zero", "zero", "base");
+        }
+        let first = commit_file(&root, "a", "A", "Заголовок\n\nBody");
+        let last = commit_file(&root, "b", "B", "last");
+        let snapshot = git(&root, &["show", "-s", "--format=%T %ai %B", &first]);
+        let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+        let preview = rebase_ops::preview_interactive(&target, &first).unwrap();
+        let plan = |author: &str| {
+            [
+                RebaseTodoItem {
+                    oid: first.clone(),
+                    action: RebaseTodoAction::EditAuthor(author.into()),
+                },
+                RebaseTodoItem {
+                    oid: last.clone(),
+                    action: RebaseTodoAction::Pick,
+                },
+            ]
+        };
+        for bad in ["", "a <a>", "<a@b>", "a\nexec true <a@b>", "a <b> <c@d>"] {
+            assert!(rebase_ops::execute_interactive(&preview, &plan(bad), false).is_err());
+            assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+        }
+        let author = "Иван O'Neil & team <ivan@example.test>";
+        assert!(matches!(
+            rebase_ops::execute_interactive(&preview, &plan(author), false).unwrap(),
+            RebaseOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            git(&root, &["show", "-s", "--format=%an <%ae>", "HEAD^"]),
+            author
+        );
+        assert_eq!(
+            git(&root, &["show", "-s", "--format=%T %ai %B", "HEAD^"]),
+            snapshot
+        );
+        assert_eq!(git(&root, &["rev-parse", "HEAD^{tree}"]), tree);
+        assert!(rebase_ops::execute_interactive(&preview, &plan(author), false).is_err());
+        assert!(git(&root, &["status", "--porcelain"]).is_empty());
+    }
+}
+
+#[test]
+fn edit_author_refusal_preserves_partial_index_worktree_and_external_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "locked");
+    git(&root, &["config", "githalo.autostash", "false"]);
+    git(&root, &["config", "rebase.autoStash", "false"]);
+    let file = "файл.txt";
+    let oid = commit_file(&root, file, "base\r\n", "base");
+    let preview = rebase_ops::preview_interactive(&target, &oid).unwrap();
+    let plan = [RebaseTodoItem {
+        oid: oid.clone(),
+        action: RebaseTodoAction::EditAuthor("Other <other@example.test>".into()),
+    }];
+    fs::write(root.join(file), b"staged\r\n").unwrap();
+    git(&root, &["add", "--", file]);
+    fs::write(root.join(file), b"working\r\n").unwrap();
+    let lock = root.join(".git/index.lock");
+    for locked in [false, true] {
+        if locked {
+            fs::write(&lock, b"other process").unwrap();
+        }
+        assert!(rebase_ops::execute_interactive(&preview, &plan, false).is_err());
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), oid);
+        assert_eq!(git(&root, &["show", &format!(":{file}")]), "staged");
+        assert_eq!(fs::read(root.join(file)).unwrap(), b"working\r\n");
+        assert!(rebase_ops::read_state(&target).unwrap().is_none());
+        if locked {
+            assert_eq!(fs::read(&lock).unwrap(), b"other process");
+        }
+    }
 }

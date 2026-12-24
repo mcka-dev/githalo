@@ -1723,6 +1723,7 @@ impl MenuHost for Inspector {
             | Item::LogPick
             | Item::LogRevert
             | Item::LogReset
+            | Item::LogAuthor
             | Item::LogRebase
             | Item::LogTag
             | Item::LogBranch

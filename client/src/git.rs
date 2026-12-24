@@ -929,7 +929,7 @@ pub(crate) fn merge_file_command(root: &Path) -> Command {
     command
 }
 
-fn read_remote_command(root: &Path, remote: &OsStr) -> Result<Command, String> {
+pub(crate) fn read_remote_command(root: &Path, remote: &OsStr) -> Result<Command, String> {
     let mut command = remote_git_command(root, remote)?;
     command.arg("--git-dir=.git");
     Ok(command)

@@ -35,7 +35,19 @@ pub(in crate::ui) fn preserve_top(
     ));
 }
 
+struct DraggedCommit {
+    page: Weak<Vec<Commit>>,
+    source: usize,
+}
+
 pub(in crate::ui) trait LogHost: Sized + 'static {
+    fn log_drop(
+        &mut self,
+        source: usize,
+        destination: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
     fn log_page(&self) -> Option<&Arc<Vec<Commit>>>;
 
     fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>);
@@ -178,10 +190,51 @@ impl<T: LogHost> LogRow<'_, T> {
                 }),
             )
             .on_context_menu(self.context_menu(source, None))
+            .when(commit.stash.is_none() && commit.parents.len() <= 1, |row| {
+                row.on_drag(
+                    DraggedCommit {
+                        source,
+                        page: self.page.clone(),
+                    },
+                    |drag, offset, _, cx| {
+                        let subject = drag
+                            .page
+                            .upgrade()
+                            .map(|p| p[drag.source].subject.clone())
+                            .unwrap_or_default();
+                        cx.new(|_| crate::ui::sidebar::DragLabel(subject, offset))
+                    },
+                )
+                .drag_over::<DraggedCommit>(|style, _, _, _| style.bg(rgb(theme().brand_bg)))
+                .on_drop::<DraggedCommit>(self.listener(
+                    move |v, drag: &DraggedCommit, w, cx| {
+                        if drag.source != source && same_page(&drag.page, v.log_page()) {
+                            v.log_drop(drag.source, source, w, cx);
+                        }
+                    },
+                ))
+            })
     }
 }
 
 impl LogHost for DesktopView {
+    fn log_drop(
+        &mut self,
+        source: usize,
+        destination: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = &self.workspace.commits;
+        self.open_graph_rewrite(
+            page[source].oid.clone(),
+            page[destination].oid.clone(),
+            source > destination,
+            w,
+            cx,
+        );
+    }
+
     fn auto_page(&mut self, direction: HistoryMove, cx: &mut Context<Self>) {
         if !self.workspace.history_loading
             && !self.workspace.history_page_failed

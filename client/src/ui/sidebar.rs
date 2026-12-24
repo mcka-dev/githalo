@@ -402,9 +402,9 @@ fn outbound_repo_drag_payload(path: &Path, verified_dir: bool) -> Option<Externa
     )])))
 }
 
-struct DragRepoBadge(String, gpui::Point<Pixels>);
+pub(super) struct DragLabel(pub(super) String, pub(super) gpui::Point<Pixels>);
 
-impl Render for DragRepoBadge {
+impl Render for DragLabel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         // GPUI anchors the drag view at the source row's origin. Offset the
         // label past the pointer so neither the target name nor its edge is hidden.
@@ -2320,7 +2320,7 @@ impl DesktopView {
                         id,
                         name: group_title.clone(),
                     },
-                    |group, offset, _, cx| cx.new(|_| DragRepoBadge(group.name.clone(), offset)),
+                    |group, offset, _, cx| cx.new(|_| DragLabel(group.name.clone(), offset)),
                 )
             })
             .role(Role::Button)
@@ -3429,7 +3429,7 @@ impl DesktopView {
                             Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed)
                         ),
                 },
-                |dragged, offset, _, cx| cx.new(|_| DragRepoBadge(dragged.name.clone(), offset)),
+                |dragged, offset, _, cx| cx.new(|_| DragLabel(dragged.name.clone(), offset)),
             )
             .external_drag_payload(|dragged: &DraggedRepo, _, _| {
                 outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)

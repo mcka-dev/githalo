@@ -383,6 +383,7 @@ fn message(problem: Problem) -> &'static str {
     match problem {
         Problem::TooLarge => tr!(IMAGE_DIFF_TOO_LARGE),
         Problem::Missing => tr!(IMAGE_DIFF_MISSING),
+        Problem::Download => tr!(TOOLS_BLOB_RETRY),
         Problem::Invalid => tr!(IMAGE_DIFF_INVALID),
         Problem::Unsupported => tr!(IMAGE_DIFF_UNSUPPORTED),
         Problem::Lfs => tr!(IMAGE_DIFF_LFS),
